@@ -31,7 +31,13 @@ jobs:
         os: [windows-2025, ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
+    env:
+      # The usual 1 MB of Microsoft's linker is too little for a debug build; the download, made with another
+      # linker, has more. The other systems give 8 MB, too.
+      RUSTFLAGS: ${{ matrix.os == 'windows-2025' && '-C link-arg=/STACK:8388608' || '' }}
     steps:
+      # Windows would change the ends of lines, also in test data and in files that become part of the program.
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -92,6 +98,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      # A new machine has no such folder yet, and mac.sh makes a link to it.
+      - run: mkdir -p "$HOME/.cargo"
       - run: dev/packaging/mac.sh "" "$RUNNER_TEMP/out"
       - run: .github/try-download.sh "$RUNNER_TEMP"/out/*.zip
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -126,6 +134,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

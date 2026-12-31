@@ -15,7 +15,7 @@ case "$file" in
     *.tar.gz) tar -xzf "$file" -C "$work"; program="$(echo "$work"/*/clearpipe)" ;;
     *macos*) ditto -x -k "$file" "$work"; app="$work/ClearPipe ETL.app"; program="$app/Contents/MacOS/clearpipe"
         codesign --verify --strict "$app" ;;
-    *windows*) unzip -q "$file" -d "$work"; program="$work/ClearPipe ETL.exe" ;;
+    *windows*) powershell -NoProfile -Command "Expand-Archive -LiteralPath '$(cygpath -w "$file")' -DestinationPath '$(cygpath -w "$work")'"; program="$work/ClearPipe ETL.exe" ;;
     *) echo "what is $file?" >&2; exit 1 ;;
 esac
 for text in LICENSE NOTICE THIRD_PARTY_LICENSES.md; do
@@ -27,22 +27,26 @@ echo "$said"
 case "$said" in "$wanted"*) ;; *) echo "expected $wanted" >&2; exit 1 ;; esac
 
 echo "== pipelines"
+must() { "$program" "$@" > "$work/said" 2>&1 || { cat "$work/said"; exit 1; }; }
+cp -R "$root/demo" "$work/demo"
+mkdir -p "$work/demo/docs"
+cp -R "$root/docs/ai" "$work/demo/docs/"
+cd "$work/demo"
 if [[ "$file" = *windows* ]]; then
     # The whole guide has an external script, which is not supported on Windows.
-    cp -R "$root/demo" "$work/demo"
-    mkdir -p "$work/demo/docs"
-    cp -R "$root/docs/ai" "$work/demo/docs/"
-    cd "$work/demo"
     for f in flow nodes windows nodes-more waterfall formats subflow; do
-        for step in validate lint test; do "$program" $step "docs/ai/$f.md" > "$work/said" 2>&1 || { cat "$work/said"; exit 1; }; done
-        "$program" run "docs/ai/$f.md" -p biz_date=2026-12-22 > "$work/said" 2>&1 || { cat "$work/said"; exit 1; }
+        for step in validate lint test; do must $step "docs/ai/$f.md"; done
+        must run "docs/ai/$f.md" -p biz_date=2026-12-22
         echo "ok    $f.md: validate, lint, test, run"
     done
-    [ -n "$(find data/out -type f -size +0c)" ] || { echo "the runs wrote no file" >&2; exit 1; }
 else
     "$root/docs/ai/check.sh" "$program" > "$work/said" 2>&1 || { cat "$work/said"; exit 1; }
     tail -1 "$work/said"
 fi
+# A dimension with its history: it locks its folder, which is different on each system.
+for day in 2026-12-22 2026-12-23; do must run pipelines/bank_phase2_demo.pipe.md -p biz_date=$day; done
+[ -s data/out/dim_cust_scd2/active.parquet ] || { echo "the runs wrote no dimension" >&2; exit 1; }
+echo "ok    a dimension on two days"
 
 echo "== opened without a command"
 cd "$work"
