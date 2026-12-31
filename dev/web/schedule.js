@@ -176,12 +176,13 @@
     edit((s) => { job(b, s).after.push(a); }, tx`${job(b).name} waits for ${job(a).name}`);
   }
   async function addJob(kind, from, at) {
-    const isApi = kind === "api", base = isApi ? "call_" : kind ? "script_" : "job_";
+    const isApi = kind === "api", base = isApi ? "call_" : kind === "compare" ? "compare_" : kind ? "script_" : "job_";
     let n = 1;
     while (job(base + n)) n++;
     const id = base + n;
-    const j = { id, name: (isApi ? tx`New API call ` : kind ? tx`New command ` : tx`New job `) + n, note: "", after: from ? [from] : [], any: false, conditions: [], params: [], retry: null, wait: "no", repeatable: false, command: [], secret: [] };
+    const j = { id, name: (isApi ? tx`New API call ` : kind === "compare" ? tx`Compare old and new ` : kind ? tx`New command ` : tx`New job `) + n, note: "", after: from ? [from] : [], after_any: false, any: false, conditions: [], params: [], retry: null, wait: "no", repeatable: false, command: [], secret: [] };
     if (isApi) j.call = "POST https://example.com/hook";
+    else if (kind === "compare") j.compare = D.compares[0][0];
     else if (kind) j.command = ["script.sh"];
     else j.pipeline = D.pipes[0]?.file || "example.pipe.md";
     const p = from ? pos(from) : null;
@@ -210,17 +211,20 @@
   const shown = (p) => (p.list?.length ? p.list.join(tx`, `) : calc(p.value));
   const words = (t) => [...new Set(t.split(/[,\uff0c\u3001;\uff1b\n]/).map((x) => x.trim()).filter(Boolean))];
   function declared(j) {
-    const names = !j.pipeline ? ["biz_date", ...P().map((p) => p.name)] : (pipeOf(j)?.params || []).map((p) => p.name);
+    const names = j.compare ? ["biz_date"] : !j.pipeline ? ["biz_date", ...P().map((p) => p.name)] : (pipeOf(j)?.params || []).map((p) => p.name);
     return [...new Set([...names, ...j.params.map((p) => p.name)])];
   }
   function value(j, k, withOwn = true) {
-    const o = withOwn ? own(j, k) : undefined;
-    if (o !== undefined) return { v: calc(o), from: "job" };
+    const o = withOwn ? own(j, k) : undefined, has = pipeOf(j)?.params.find((x) => x.name === k);
+    // last_month_end_business and so on, as the day that they stand for.
+    const day = (t) => (has?.date && D.day_words?.[t]) || calc(t);
+    if (o !== undefined) return { v: day(o), from: "job" };
     const p = P().find((x) => x.name === k);
-    if (p) return { v: shown(p), from: "schedule" };
+    if (p) return { v: p.list?.length ? shown(p) : day(p.value), from: "schedule" };
     if (k === "biz_date" || (k === "run_time" && D.slots?.length > 1)) return { v: D.variables?.[k] || "", from: "schedule" };
-    const d = pipeOf(j)?.params.find((x) => x.name === k)?.default;
-    return d != null ? { v: d, from: "pipeline" } : { v: "", from: "none" };
+    if (has?.earlier) return { v: tx`from an earlier day`, from: "pipeline" };
+    const d = has?.default;
+    return d != null ? { v: day(d), from: "pipeline" } : { v: "", from: "none" };
   }
   // As the scheduler does it: a date is 20261222, or what the notation after the colon asks for.
   const writtenDay = (v, form) => {
@@ -241,8 +245,8 @@
   const conds = (id) => { const one = row(id)?.items?.[0] || id; return (D.batch?.conditions || []).filter((c) => c.job_id === one); };
   // Every machine with what it has to spare, when there are several.
   function machines() {
-    const state = { silent: tx`No answer`, lost: tx`Lost`, leaving: tx`Leaves when done`, reserved: tx`for its own jobs` }, gb = (mb) => (mb / 1024).toFixed(mb < 10240 ? 1 : 0);
-    const one = (m) => `<span class="machine s-${["silent", "lost"].includes(m.state) ? "failed" : m.jobs ? "running" : ""}">${tx`<b>${esc(m.name || "Master")}</b>${state[m.state] ? tx`(${state[m.state]})` : ""} ${m.jobs} jobs · ${Math.max(0, m.load.cores - m.load.busy).toFixed(0)}/${m.load.cores} cores free · RAM ${gb(m.load.spare_mb)}/${gb(m.load.total_mb)} GB`}</span>`;
+    const state = { silent: tx`No answer`, lost: tx`Lost`, leaving: tx`Leaves when done`, reserved: tx`for its own jobs`, starting: tx`Starting`, schedules: tx`Schedules only` }, gb = (mb) => (mb / 1024).toFixed(mb < 10240 ? 1 : 0);
+    const one = (m) => `<span class="machine s-${["silent", "lost"].includes(m.state) ? "failed" : m.jobs ? "running" : ""}">${tx`<b>${esc(m.name || "Master")}</b>${state[m.state] ? tx`(${state[m.state]})` : ""} ${m.jobs} jobs${m.queries ? tx` + ${m.queries} queries` : ""} · ${Math.max(0, m.load.cores - m.load.busy).toFixed(0)}/${m.load.cores} cores free · RAM ${gb(m.load.spare_mb)}/${gb(m.load.total_mb)} GB`}</span>`;
     return all.machines?.length ? `<div id="machines">${all.machines.map(one).join("")}</div>` : "";
   }
   const many = (n) => (n >= 1e4 ? n.toLocaleString(LANGUAGE.locale, { notation: "compact" }) : n);
@@ -298,7 +302,7 @@
   const NOT_MET = "The condition does not hold: {0}";
   const brief = (r) => (r.message || "").split((window.MESSAGES?.[NOT_MET] ?? NOT_MET).replace("{0}", "")).pop().replace(/\s*[(\uff08][^(\uff08]*[)\uff09]$/, "");
   const over = (r) => ["done", "skipped"].includes(r?.status);
-  const kind = (j) => (j.call ? "API" : j.command.length ? tx`Command` : j.backup ? tx`Backup` : "");
+  const kind = (j) => (j.call ? "API" : j.compare ? tx`Compare` : j.command.length ? tx`Command` : j.backup ? tx`Backup` : "");
   function why(j, id = j.id) {
     const r = row(id), usual = D.usual?.jobs[j.id];
     if (!r) return D.batch ? tx`This run does not have this job` : usual ? tx`usually ${mins(usual)}` : j.conditions.length ? tx`Waits: ${j.conditions.map((c) => ctext(c, j)).join(j.any ? tx` or ` : tx`, `)}` : tx`Not started`;
@@ -312,7 +316,7 @@
     if (r.status === "failed") return CLASS[r.class] || tx`Failed`;
     const up = upstream(j, id).flatMap((a) => row(a)?.items || [a]).filter((a) => !["done", "skipped"].includes(row(a)?.status));
     if (j.backup && !D.batch.batch.late_at) return tx`Runs only after the deadline`;
-    if (up.length) return tx`Waits: ${[...new Set(up.map((a) => (up.length > 3 ? job(a.split(":")[0])?.name : D.batch.names[a]) || a))].join(tx`, `)}`;
+    if (up.length && !(j.after_any && upstream(j, id).some((a) => row(a)?.status === "done"))) return tx`Waits: ${[...new Set(up.map((a) => (up.length > 3 ? job(a.split(":")[0])?.name : D.batch.names[a]) || a))].join(j.after_any ? tx` or ` : tx`, `)}`;
     const open = conds(j.id).filter((c) => !c.met_at);
     if (r.released || !open.length || (j.any && open.length < conds(j.id).length)) return tx`Ready, waits for a free place`;
     return tx`Waits: ${open.map((c) => c.detail || ctext(c, j)).map((t) => t.replace(/^\S+ \S*\//, "")).join(j.any ? tx` or ` : tx`, `)}`;
@@ -390,7 +394,7 @@
   function drawDays() {
     if (D.calendar_error) { $("facts").innerHTML = `<b style="color:#fda4af">${esc(D.calendar_error)}</b>`; $("strip").innerHTML = ""; return; }
     const f = D.facts, m = D.month.slice(0, 7).split("-");
-    $("facts").innerHTML = `<span id="month"><button class="mini" data-a="prevm" aria-label="${tx`Month before`}">‹</button>${tx`<b>${m[0]}-${+m[1]}</b>`}<button class="mini" data-a="nextm" aria-label="${tx`Next month`}">›</button></span><span>${tx`Calendar: <b>${esc(D.calendar_name)}</b>`}</span><span>${tx`Current: <b>${f.current || tx`none`}</b>`}</span><span>${tx`All done up to: <b>${f.through || tx`none`}</b>`}</span><span>${tx`Next to run: <b>${f.next || tx`none`}</b>`}</span>${away() ? `<span>${tx`Times in <b>${esc(D.timezone)}</b>`}</span>` : ""}<span>${S().previous === "required" ? tx`Waits for the day before to finish` : tx`Days do not wait for each other`}</span><button class="mini" data-a="auto">${D.enabled ? tx`Automatic start: on (from ${D.enabled})` : tx`Automatic start: off`}</button>`;
+    $("facts").innerHTML = `<span id="month"><button class="mini" data-a="prevm" aria-label="${tx`Month before`}">‹</button>${tx`<b>${m[0]}-${+m[1]}</b>`}<button class="mini" data-a="nextm" aria-label="${tx`Next month`}">›</button></span><span>${tx`Calendar: <b>${esc(D.calendar_name)}</b>`}</span><span>${tx`Current: <b>${f.current || tx`none`}</b>`}</span>${D.by_hand ? "" : `<span>${tx`All done up to: <b>${f.through || tx`none`}</b>`}</span><span>${tx`Next to run: <b>${f.next || tx`none`}</b>`}</span>`}${away() ? `<span>${tx`Times in <b>${esc(D.timezone)}</b>`}</span>` : ""}<span>${S().previous === "required" ? tx`Waits for the day before to finish` : tx`Days do not wait for each other`}</span>${D.by_hand ? `<span>${tx`Only starts by hand`}</span>` : `<button class="mini" data-a="auto">${D.enabled ? tx`Automatic start: on (from ${D.enabled})` : tx`Automatic start: off`}</button>`}`;
     const left = $("strip").scrollLeft;
     $("strip").style.setProperty("--n", D.days.length);
     $("strip").innerHTML = D.days.map((x) => {
@@ -406,7 +410,7 @@
   const going = () => D.batch?.jobs.some((r) => r.status === "run" && !r.stop);
   function drawBar() {
     if (mode === "edit") {
-      $("bar").innerHTML = `<button class="main" data-a="add">${sel ? tx`Add a pipeline after it` : tx`Add pipeline`}</button><button data-a="addapi">${sel ? tx`Add an API call after it` : tx`Add API call`}</button><button data-a="addcmd">${sel ? tx`Add a command after it` : tx`Add command`}</button><button data-a="tidy">${tx`Auto layout`}</button><button data-a="undo" ${undo.length ? "" : "disabled"}>${tx`Undo`}</button><button class="quiet" data-a="top">${tx`Schedule settings`}</button><span class="sp"></span><span class="cp-edit" style="color:var(--dim);font-size:13px">${tx`Changes go to the file at once. You can undo them`}</span>`;
+      $("bar").innerHTML = `<button class="main" data-a="add">${sel ? tx`Add a pipeline after it` : tx`Add pipeline`}</button><button data-a="addapi">${sel ? tx`Add an API call after it` : tx`Add API call`}</button><button data-a="addcmd">${sel ? tx`Add a command after it` : tx`Add command`}</button>${D.compares.length ? `<button data-a="addcmp">${sel ? tx`Add a comparison after it` : tx`Add comparison`}</button>` : ""}<button data-a="tidy">${tx`Auto layout`}</button><button data-a="undo" ${undo.length ? "" : "disabled"}>${tx`Undo`}</button><button class="quiet" data-a="top">${tx`Schedule settings`}</button><span class="sp"></span><span class="cp-edit" style="color:var(--dim);font-size:13px">${tx`Changes go to the file at once. You can undo them`}</span>`;
       return;
     }
     const b = D.batch?.batch, st = b?.status, block = D.blocked_by && !["running", "done", "paused"].includes(st) ? D.blocked_by : null;
@@ -440,13 +444,13 @@
       const mid = (p.y + q.y + H) / 2, hides = all.filter((n) => n !== p && n !== q && n.x > p.x + W && n.x + W < q.x && mid > n.y - 4 && mid < n.y + H + 4);
       const low = hides.length ? Math.max(...hides.map((n) => n.y)) + H + 16 : 0, x = p.x + W, y = p.y + H / 2, X = q.x - (run ? 6 : 11), Y = q.y + H / 2;
       const d = low ? `M${x} ${y}C${x + 30} ${y} ${x + 6} ${low} ${x + 44} ${low}L${X - 44} ${low}C${X - 6} ${low} ${X - 30} ${Y} ${X} ${Y}` : path([p.x, p.y], [q.x, q.y], run ? 6 : 11), k = run ? ([row(p.id), row(q.id)].some((r) => r?.status === "skipped") ? "no" : row(p.id)?.status === "done" ? "ok" : "") : sel === p.id || sel === q.id ? "lit" : "";
-      return `${run ? "" : `<path class="hit" d="${d}" data-cut="${p.id}|${q.id}"><title>${tx`Click to delete this connection`}</title></path>`}<path class="e ${k}" d="${d}" marker-end="url(#ar)"/>`;
+      return `${run ? "" : `<path class="hit" d="${d}" data-cut="${p.id}|${q.id}"><title>${tx`Click to delete this connection`}</title></path>`}<path class="e ${k}" d="${d}" ${q.j.after_any ? 'stroke-dasharray="6 5"' : ""} marker-end="url(#ar)"/>`;
     };
     const wires = all.flatMap((q) => upstream(q.j, q.id).flatMap((a) => all.filter((p) => p.id === a || (p.v && p.j.id === a)).map((p) => wire(p, q)))).join("");
     const lanes = bands.map((b) => `<div class="lane" style="left:${b.x}px;top:${b.y}px;width:${b.w}px;height:${b.h}px"><b>${esc(b.v)}</b></div>`).join("");
     const boxes = all.map(({ id, j, x, y, v }) => {
       const r = run ? row(id) : null, bad = problems(j.id), usual = D.usual?.jobs[id] ?? D.usual?.jobs[j.id];
-      const t = bad.length && !r ? bad[0].text : run ? why(j, id) : j.conditions.length ? tx`Waits: ${j.conditions.map((c) => ctext(c, j)).join(j.any ? tx` or ` : tx` and `)}` : j.run_if ? tx`If ${j.run_if}` : usual ? tx`usually ${mins(usual)}` : j.pipeline || j.call || j.command.join(" ");
+      const t = bad.length && !r ? bad[0].text : run ? why(j, id) : j.conditions.length ? tx`Waits: ${j.conditions.map((c) => ctext(c, j)).join(j.any ? tx` or ` : tx` and `)}` : j.run_if ? tx`If ${j.run_if}` : j.after_any ? tx`Starts when the first of ${j.after.length} is done` : usual ? tx`usually ${mins(usual)}` : j.pipeline || j.call || j.command.join(" ");
       const part = r?.status !== "run" ? 0 : r.items ? (r.done / r.items.length) * 100 : usual ? Math.min(97, (took(r) / usual) * 100) : r.progress ? ((r.progress.step - 1) / r.progress.steps) * 100 : 0;
       const on = sel === j.id && (!v || !item || item === id), n = values(j).length;
       return `<div class="job ${r ? r.status : run ? "wait" : ""} ${on ? "sel" : ""}" style="left:${x}px;top:${y}px" data-job="${esc(j.id)}" ${v ? `data-at="${esc(id)}"` : ""} tabindex="0" role="button" title="${esc(tx`${j.name}${v ? ` ${v}` : ""}: ${t}`)}"><b>${kind(j) ? `<i>${kind(j)}</i>` : ""}${esc(j.name)}${!v && n ? ` <i title="${tx`Once for each item`}">×${n}</i>` : ""}</b><em class="${bad.length && !r ? "x" : !run && j.conditions.length ? "c" : ""}">${esc(t)}</em>${v ? "" : tags(j)}${part ? `<u style="width:${part}%"></u>` : ""}${run ? "" : `<span class="port l"></span><span class="port r" data-port="${esc(j.id)}"></span>${sel === j.id ? `<button class="addn" data-a="add">${tx`Add next`}</button>` : ""}`}</div>`;
@@ -564,7 +568,7 @@
     if (!all.includes(item)) item = null;
     const id = item || j.id, r = row(id), b = D.batch?.batch, still = b && ["running", "paused"].includes(b.status);
     const latest = b && D.runs[D.runs.length - 1].run_no === b.run_no;
-    let o = `<h3>${esc(item ? D.batch.names[item] : j.name)}</h3><p>${j.call ? `${esc(j.call)}<br>${WAIT[j.wait]}` : j.command.length ? `scripts/${esc(j.command.join(" "))}` : `${esc(j.pipeline)}${openPipe(j)}`}</p>${warn(problems(j.id))}`;
+    let o = `<h3>${esc(item ? D.batch.names[item] : j.name)}</h3><p>${j.call ? `${esc(j.call)}<br>${WAIT[j.wait]}` : j.compare ? `<a class="open" href="/compare?id=${encodeURIComponent(j.compare)}">${esc(compareName(j))}</a>` : j.command.length ? `scripts/${esc(j.command.join(" "))}` : `${esc(j.pipeline)}${openPipe(j)}`}</p>${warn(problems(j.id))}`;
     if (all.length) {
       o += `<h3>${tx`List (${all.length} items${j.one_by_one ? tx`, one by one` : ""})`}</h3>` + all.map((x) => { const q = row(x); return `<button class="gt ${item === x ? "on" : ""}" data-item="${esc(x)}"><span>${esc(x.slice(j.id.length + 1))}</span><div style="background:none;height:auto;text-align:start" class="s-${q.status}">${esc(why(j, x).replace(/ [\d:]+$/, ""))}</div><span>${took(q) == null ? "" : mins(took(q))}</span></button>`; }).join("");
     }
@@ -576,6 +580,7 @@
     if (r) {
       o += line(tx`Start`, r.started_at ? stamp(r.started_at) : tx`Not started`) + line(r.status === "skipped" ? tx`Skipped` : tx`Done`, r.ended_at && over(r) ? stamp(r.ended_at) : tx`Not done`) + line(tx`Attempts`, r.attempt) + (r.worker ? line(tx`Machine`, r.worker) : "");
       if (r.rows != null) o += line(tx`Rows written`, r.rows.toLocaleString(LANGUAGE.locale));
+      if (r.usage?.peak_mb) o += line(tx`Most RAM used`, r.usage.peak_mb < 1024 ? `${r.usage.peak_mb} MB` : `${(r.usage.peak_mb / 1024).toFixed(1)} GB`);
     }
     if (D.usual?.jobs[j.id]) o += line(tx`Usual time`, mins(D.usual.jobs[j.id]));
     if (r?.status === "done" && j.pipeline && b) o += outputs(b.id, id);
@@ -641,19 +646,22 @@
       <label>${tx`Which parameter has a list`}<select id="each">${opts({ "": tx`No, run once`, ...names }, p?.name || "")}</select></label>
       ${p ? `<label>${tx`List (separated by commas)`}<input id="eachlist" value="${esc(p.list.join(", "))}"></label>${order()}` : ""}`;
   }
+  const compareName = (j) => D.compares.find((c) => c[0] === j.compare)?.[1] || j.compare;
   function jobForm(j) {
     const call = (j.call || "").split(" "), files = Object.fromEntries(D.pipes.map((p) => [p.file, p.file]));
     const type = j.call
       ? `<div class="two" style="grid-template-columns:96px 1fr"><label>${tx`Method`}<select id="method">${opts({ POST: "POST", GET: "GET", PUT: "PUT" }, call[0])}</select></label>${input("url", tx`Address`, call.slice(1).join(" "))}</div><label>${tx`When is it done`}<select id="wait">${opts(WAIT, j.wait)}</select></label>${j.wait === "poll" ? input("poll", tx`Address that tells the progress (the status_url in the reply when empty)`, j.poll) : ""}${input("secret", tx`Name of the secret (only the name; the value is in an environment variable)`, j.secret.join(", "))}<label class="ck"><input type="checkbox" id="repeatable" ${j.repeatable ? "checked" : ""}>${tx`The other side knows the request number, so it is safe to send again`}</label>`
+      : j.compare ? `<label>${tx`Comparison`}<select id="compare">${opts(Object.fromEntries([...(D.compares.some((c) => c[0] === j.compare) ? [] : [[j.compare, tx`${j.compare} (not found, or has errors)`]]), ...D.compares]), j.compare)}</select></label><a class="open" href="/compare?id=${encodeURIComponent(j.compare)}">${tx`Open the comparison`}</a>`
       : j.command.length ? `<label>${tx`Command (a file in the scripts folder)`}<input id="script" value="${esc(j.command[0])}"></label>
       <label>${tx`Arguments (one on each line; \${param.biz_date} can be used)`}<textarea id="args" rows="3" style="margin-top:4px;color:var(--ink);font-size:14px">${esc(j.command.slice(1).join("\n"))}</textarea></label>
       ${input("secret", tx`Secrets (separated by commas; only names of environment variables)`, j.secret.join(", "))}<label class="ck"><input type="checkbox" id="repeatable" ${j.repeatable ? "checked" : ""}>${tx`It may run twice without harm, so try again by itself after a failure`}</label>`
       : `<label>${tx`Pipeline file`}<select id="pipeline">${files[j.pipeline] ? "" : `<option value="${esc(j.pipeline)}" selected>${tx`${esc(j.pipeline)} (not found, or has errors)`}</option>`}${opts(files, j.pipeline)}</select></label>${openPipe(j)}`;
-    return `<h2>${esc(j.name)}</h2><p>${j.call ? tx`Calls another system so that it works along with this schedule.` : j.command.length ? tx`Runs a command file of the project. It has succeeded when the exit code is 0.` : tx`Runs a pipeline.`}</p>${warn(problems(j.id))}${input("name", tx`Name`, j.name)}${note(j.note)}${type}
+    return `<h2>${esc(j.name)}</h2><p>${j.call ? tx`Calls another system so that it works along with this schedule.` : j.compare ? tx`Compares old and new for the business date. Differences that nobody has explained are told, but the jobs after it go on.` : j.command.length ? tx`Runs a command file of the project. It has succeeded when the exit code is 0.` : tx`Runs a pipeline.`}</p>${warn(problems(j.id))}${input("name", tx`Name`, j.name)}${note(j.note)}${type}
       <h3>${tx`Comes after`}</h3>${j.after.map((a) => `<div class="li"><span>${esc(job(a).name)}</span><button class="quiet" data-cut="${esc(a)}|${esc(j.id)}">${tx`Delete`}</button></div>`).join("") || `<p>${tx`It comes after no other job.`}</p>`}
+      ${j.after.length > 1 ? `<label>${tx`When it can start`}<select id="after_any"><option value="">${tx`When all of them are done`}</option><option value="1" ${j.after_any ? "selected" : ""}>${tx`When the first of them is done`}</option></select></label>` : ""}
       <label>${tx`Add a job it comes after`}<select id="up"><option value="">${tx`Choose a job`}</option>${S().jobs.filter((q) => q !== j && !j.after.includes(q.id)).map((q) => `<option value="${esc(q.id)}">${esc(q.name)}</option>`).join("")}</select></label>
       <h3>${tx`Whether this branch runs`}</h3>${input("run_if", tx`Condition. When it does not hold, this job and those that only follow it are skipped (always runs when empty)`, j.run_if, `placeholder="param.region = 'HK'"`)}
-      <p style="font-size:13px">${tx`You can use ${S().whens.length ? tx`<code>when</code>, ` : ""}<code>param.name</code>, <code>schedule.biz_date</code>${j.after.length ? tx`, <code>${esc(j.after[0])}.rows</code>, <code>${esc(j.after[0])}.status</code>` : ""}.`}</p>
+      <p style="font-size:13px">${tx`You can use ${S().whens.length ? tx`<code>when</code>, ` : ""}<code>param.name</code>, <code>schedule.biz_date</code>${j.after.length && !j.after_any ? tx`, <code>${esc(j.after[0])}.rows</code>, <code>${esc(j.after[0])}.status</code>` : ""}.`}</p>
       ${hasDeadline() || j.backup || j.late_ok ? `<h3>${tx`Deadline`}</h3><label>${tx`this job`}<select id="role">${opts({ "": tx`Must finish before the deadline`, late_ok: tx`May be late`, backup: tx`Backup: runs only when the deadline has passed` }, j.backup ? "backup" : j.late_ok ? "late_ok" : "")}</select></label>` : ""}
       <h3>${tx`Parameters`}</h3><p style="font-size:13px">${tx`${j.call ? tx`Also sent to the other side.` : j.command.length ? tx`Given to the command as environment variables PARAM_name.` : ""}When empty, the value of the schedule is used, and then the pipeline default.`}</p>
       ${declared(j).filter((k) => k !== ownList(j)?.name).map((k) => { const v = value(j, k), i = value(j, k, false); return `<div class="li ${v.from === "none" ? "bad" : ""}"><span style="display:grid;grid-template-columns:1fr 1fr;gap:2px 8px;align-items:center;padding-inline-end:7px"><b style="font-family:var(--mono);font-size:13px;text-align:start">${esc(k)}</b><input data-jp="${esc(k)}" aria-label="${tx`From ${esc(k)}`}" value="${esc(own(j, k) ?? "")}" placeholder="${esc(i.v || tx`to be filled in`)}"><small style="grid-column:1/3;color:${v.from === "none" ? "#fda4af" : v.from === "job" ? "#fcd34d" : "var(--dim)"}">${v.from === "none" ? tx`This value is missing, so it cannot start` : tx`From the ${FROM[v.from]}`}</small></span></div>`; }).join("")}
@@ -662,6 +670,7 @@
       <h3>${tx`When it fails`}</h3><label>${tx`Try again after machine or network problems, at most${retrySelect("retry", j.retry, D.above.job.retry)}`}</label>
       <p>${j.command.length ? tx`Exit code 75 means “try again later” and is tried again by itself. Any other code stops and waits for someone, unless it may run twice (above).` : j.call ? tx`A retry carries the same request number. When it is not known whether the other side got the request, and it does not know request numbers, the job stops and waits for someone to confirm.` : tx`Problems in the data or settings are not tried again; they wait for someone. When memory runs out it tries once more with twice the memory.`}</p>
       ${input("timeout", j.call ? tx`Wait for the other side at most (e.g. 30m; ${D.above.job.timeout.value || tx`12 hours`} when empty)` : tx`Run at most (e.g. 2h; ${D.above.job.timeout.value ? ` ${D.above.job.timeout.value}` : tx`no limit`} when empty)`, j.timeout)}
+      ${j.pipeline ? `<h3>${tx`Size`}</h3><div class="two">${input("memory_mb", tx`RAM (MB)`, j.memory_mb, 'type="number" min="1"')}${input("cores", tx`CPU cores`, j.cores, 'type="number" min="1"')}</div><p style="font-size:13px">${tx`Usually left empty. The size of a Worker that Kubernetes opens then comes from the last runs.`}</p>` : ""}
       <button data-a="del" style="margin-top:16px">${tx`Delete this job`}</button>`;
   }
   const hasDeadline = () => !!S().deadline || S().whens.some((w) => w.deadline);
@@ -674,7 +683,7 @@
     const list = s.whens.map((w, n) => `<div class="li" style="display:block"><div class="two"><label>${tx`Id`}<input data-w="${n}" data-f="id" value="${esc(w.id)}"></label><label>${tx`Name`}<input data-w="${n}" data-f="name" value="${esc(w.name)}"></label></div>${startFields(w, n)}
       <label>${tx`Parameters only for this start`}<input data-w="${n}" data-f="params" value="${esc(w.params.map((p) => `${p.name}=${p.list?.length ? p.list.join("|") : p.value}`).join(", "))}" placeholder="report=monthly"></label><button class="quiet" data-delw="${n}">${tx`Delete`}</button></div>`).join("");
     return `<h3>${tx`When it starts`}</h3>${s.whens.length ? list : startFields(s, "")}
-      <p style="font-size:13px">${tx`Days can be <code>20</code>, <code>mon, fri</code>, <code>month_end - 1</code> (business days) or <code>month_end - 1d</code> (calendar days). Times can be <code>10:00, 14:00</code> or <code>09:00-17:00/30m</code>.`}</p>
+      <p style="font-size:13px">${tx`Days can be <code>20</code>, <code>mon, fri</code>, <code>month_end - 1</code> (business days) or <code>month_end - 1d</code> (calendar days). Times can be <code>10:00, 14:00</code> or <code>09:00-17:00/30m</code>; <code>manual</code> starts only by hand.`}</p>
       <button data-a="addw">${s.whens.length ? tx`Add a start` : tx`Use several starts, each with its own parameters`}</button>${upcoming()}`;
   }
   const retrySelect = (id, now, usual) => `<select id="${id}"><option value="">${tx`${usual.value} times (${esc(usual.from)})`}</option>${[...new Set([0, 1, 2, 3, 5, 10, now ?? 0])].sort((a, b) => a - b).map((n) => `<option value="${n}" ${n === now ? "selected" : ""}>${tx`${n} times`}</option>`).join("")}</select>`;
@@ -806,6 +815,7 @@
     add: () => addJob("", sel),
     addapi: () => addJob("api", sel),
     addcmd: () => addJob("command", sel),
+    addcmp: () => addJob("compare", sel),
     addw: () => edit((s) => {
       let n = Math.max(2, s.whens.length + 1);
       while (s.whens.some((w) => w.id === `start_${n}`)) n++;
@@ -887,6 +897,8 @@
       if (cv != null) { if (!v) { say(tx`The condition cannot be empty`); return false; } j.conditions[+cv].value = v; return; }
       if (id === "method" || id === "url") { j.call = `${$("method").value} ${$("url").value.trim()}`; return; }
       if (id === "any") { j.any = !!v; return; }
+      if (id === "after_any") { j.after_any = !!v; return; }
+      if (id === "memory_mb" || id === "cores") { j[id] = +v || null; return; }
       if (id === "retry") { j.retry = v === "" ? null : +v; return; }
       if (id === "s_retry") { s.retry = v === "" ? null : +v; return; }
       if (id === "s_timeout") { s.timeout = v || null; return; }

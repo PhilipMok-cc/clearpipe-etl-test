@@ -159,7 +159,7 @@ async fn computed(ir: &PipelineIR, resolved: &ResolvedParams, s: &StageNode, tab
 fn any_value(t: &FieldType) -> &'static str {
     match t {
         FieldType::String => "",
-        FieldType::Int64 | FieldType::Decimal { .. } => "0",
+        FieldType::Int64 | FieldType::Decimal { .. } | FieldType::Double => "0",
         FieldType::Boolean => "false",
         FieldType::Date => "2000-01-01",
         FieldType::Timestamp => "2000-01-01 00:00:00",

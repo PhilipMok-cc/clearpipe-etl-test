@@ -25,6 +25,7 @@ use crate::compiler::{invalid, parse_frontmatter, FlowInput, Frontmatter, InputC
 use crate::dataset::day_param;
 use crate::defaults::ProjectDefaults;
 use crate::params::ParamDef;
+use crate::unfinished::Todo;
 use crate::IrError;
 
 /// What a `subflow` node says.
@@ -210,6 +211,7 @@ impl Expanded {
         let day = day_param(&inner);
         // Its parameters: given here, taken from the pipeline by name, or its own default.
         let mut own_names = HashMap::new();
+        let before = self.params.len();
         for p in inner.params {
             let given = settings.params.iter().find(|(n, _)| *n == p.name).map(|(_, v)| v.as_str());
             let passed_on = match given {
@@ -228,17 +230,22 @@ impl Expanded {
                 if let Some(v) = given.filter(|v| parameters().is_match(v)) {
                     return Err(invalid(&id, &format!("params.{} = \"{v}\" mixes text and parameters; give a plain value or only \"$name\"", p.name)));
                 }
-                if given.is_none() && p.required && p.default.is_none() {
+                if given.is_none() && p.required && p.is_open() {
                     return Err(invalid(&id, &format!("'{file}' needs parameter '{}'; set it in [params]", p.name)));
                 }
                 let name = format!("{id}__{}", p.name);
+                let from = p.from.filter(|_| given.is_none());
                 let default = given.map(String::from).or(p.default);
-                self.params.push(ParamDef { name: name.clone(), param_type: p.param_type, required: p.required, default });
+                self.params.push(ParamDef { name: name.clone(), param_type: p.param_type, required: p.required, default, from });
                 name
             };
             own_names.insert(p.name, name);
         }
 
+        for from in self.params[before..].iter_mut().filter_map(|p| p.from.as_mut()) {
+            from.day = own_names.get(&from.day).cloned().unwrap_or_default();
+            from.part = from.part.take().map(|t| rename_params(&t, &own_names));
+        }
         let day = day.and_then(|d| own_names.get(&d).cloned());
         let mut doc = parse_pipe_md(&rename_params(&raw, &own_names)).map_err(|e| inside(e.into()))?;
         let prefix = format!("{id}__");
@@ -407,6 +414,17 @@ impl Expanded {
             Some(e) => Err(e),
             None => Ok(text.into_owned()),
         }
+    }
+
+    /// What is still to be done in the files of the subflows. The node is that of the subflow with its file.
+    pub fn unfinished(&self) -> Result<Vec<Todo>, IrError> {
+        let mut out = Vec::new();
+        for (at, scope) in self.scopes.iter().enumerate() {
+            let Some((id, file)) = &scope.at else { continue };
+            let all = crate::unfinished::unfinished(&scope.doc).map_err(|e| self.located(at, e))?;
+            out.extend(all.into_iter().map(|t| Todo { node: Some([Some(format!("{id} ({file})")), t.node].into_iter().flatten().collect::<Vec<_>>().join(": ")), text: t.text }));
+        }
+        Ok(out)
     }
 
     /// Say in which file an error is.

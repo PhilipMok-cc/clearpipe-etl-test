@@ -51,6 +51,8 @@ BEGIN
 END
 RC
 (cd "$work" && $tool-windres icon.rc -O coff -o icon.o)
+# CMake remembers the compiler script of the last build, which is gone by now.
+find "$built/$target/release/build" -type d -path '*rdkafka-sys*/out/build' -prune -exec rm -rf {} + 2>/dev/null || true
 cargo rustc --locked --release -p cli --bin clearpipe --target $target -- -C link-arg="$work/icon.o"
 program="$built/$target/release/clearpipe.exe"
 if strings -a "$program" | grep -F -e "$HOME/" -e "$cargo" -e "$PWD" -e "$built" -e "$work" | cut -c1-200 | head -5 | grep .; then

@@ -8,7 +8,7 @@ use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringArray, StringBuil
 use datafusion::arrow::csv::writer::Terminator;
 use datafusion::arrow::csv::reader::Format;
 use datafusion::arrow::csv::{QuoteStyle, ReaderBuilder, WriterBuilder};
-use datafusion::arrow::datatypes::{Date32Type, Decimal128Type, TimeUnit, TimestampNanosecondType};
+use datafusion::arrow::datatypes::{Date32Type, Decimal128Type, TimeUnit, TimestampMicrosecondType, TimestampNanosecondType};
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::execution::SendableRecordBatchStream;
 use futures::StreamExt;
@@ -128,11 +128,16 @@ fn dates_as_text(batch: RecordBatch, how: &CsvOutput, before: u64) -> Written<Re
                 let days = c.as_primitive::<Date32Type>();
                 Some(in_pattern(c, p, f.name(), before, |r| days.value_as_datetime(r))?)
             }
+            (DataType::Timestamp(TimeUnit::Nanosecond, None), _, Some(p)) => {
+                let at = c.as_primitive::<TimestampNanosecondType>();
+                Some(in_pattern(c, p, f.name(), before, |r| at.value_as_datetime(r))?)
+            }
+            // Microseconds reach the year 9999, nanoseconds do not.
             (DataType::Timestamp(_, None), _, Some(p)) => {
                 let exact = datafusion::arrow::compute::CastOptions { safe: false, ..Default::default() };
-                let to = DataType::Timestamp(TimeUnit::Nanosecond, None);
+                let to = DataType::Timestamp(TimeUnit::Microsecond, None);
                 let at = datafusion::arrow::compute::cast_with_options(c, &to, &exact)?;
-                let at = at.as_primitive::<TimestampNanosecondType>();
+                let at = at.as_primitive::<TimestampMicrosecondType>();
                 Some(in_pattern(c, p, f.name(), before, |r| at.value_as_datetime(r))?)
             }
             _ => None,
@@ -384,6 +389,34 @@ pub(super) fn read_undescribed(
         }
     }
     out.finish()
+}
+
+/// The columns of CSV files that nobody has described, all as text. Every file must have the same.
+pub(super) fn all_text(paths: &[PathBuf], has_header: bool, how: &CsvFormat) -> Result<Vec<ColumnSpec>> {
+    let mut first: Option<Vec<String>> = None;
+    for p in paths {
+        let mut reader = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .delimiter(how.delimiter.unwrap_or(b','))
+            .from_reader(BufReader::new(how.open(p, BadText::Refuse)?));
+        let line = reader.records().next().transpose().with_context(|| format!("cannot read '{}'", p.display()))?;
+        let line = line.with_context(|| format!("EMPTY_FILE: '{}' has no header", p.display()))?;
+        let names: Vec<String> = match has_header {
+            true => line.iter().map(|n| n.trim_start_matches('\u{feff}').trim().to_string()).collect(),
+            false => (1..=line.len()).map(|n| format!("column_{n}")).collect(),
+        };
+        if let Some(n) = names.iter().enumerate().find(|(i, n)| names[..*i].iter().any(|m| m.eq_ignore_ascii_case(n))) {
+            bail!("'{}' has the column '{}' twice", p.display(), n.1);
+        }
+        let sorted = |n: &[String]| n.iter().map(|n| n.to_lowercase()).collect::<std::collections::BTreeSet<_>>();
+        match &first {
+            None => first = Some(names),
+            Some(f) if sorted(f) != sorted(&names) => bail!("'{}' has other columns than '{}'", p.display(), paths[0].display()),
+            Some(_) => {}
+        }
+    }
+    let names = first.unwrap_or_default();
+    Ok(names.into_iter().map(|name| ColumnSpec { name, field_type: FieldType::String, nullable: true, pii: false }).collect())
 }
 
 /// The type that holds the values of both.

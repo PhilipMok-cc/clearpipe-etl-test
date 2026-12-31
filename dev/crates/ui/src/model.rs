@@ -117,6 +117,8 @@ pub struct GraphNodeDto {
     pub input_columns: HashMap<String, Vec<String>>,
     /// What the file of a `subflow` node asks for.
     pub subflow: Option<SubflowDto>,
+    /// The file with the rules that a source follows.
+    pub rules: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -133,6 +135,9 @@ pub struct ParamDto {
     pub param_type: String,
     pub required: bool,
     pub default: Option<String>,
+    /// `state.load_orders.last_ts`, when an earlier day gives the value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -238,6 +243,10 @@ pub fn save_layout(flow_file: &Path, layout: &LayoutFile) -> Result<()> {
 
 /// List all `.pipe.md` pipelines under `<project_root>/pipelines`.
 pub fn list_pipelines(project_root: &Path, defaults: &ProjectDefaults) -> Result<Vec<PipelineListItem>> {
+    ir::dataset::remember(|| all_pipelines(project_root, defaults))
+}
+
+fn all_pipelines(project_root: &Path, defaults: &ProjectDefaults) -> Result<Vec<PipelineListItem>> {
     let dir = project_root.join("pipelines");
     if !dir.is_dir() {
         return Ok(Vec::new());
@@ -620,10 +629,10 @@ fn build_graph(
                     Vec::new(),
                     None,
                 ),
-                StageKind::SourceExcel { uri, sheet, .. } => (
+                StageKind::SourceExcel { uri, sheets, .. } => (
                     stage.kind.type_name(),
                     "source",
-                    sheet.clone().unwrap_or_else(|| "Excel".to_string()),
+                    if *sheets == ir::excel::ExcelSheets::Only { "Excel".to_string() } else { sheets.to_string() },
                     Some(uri.clone()),
                     None,
                     None,
@@ -1052,6 +1061,7 @@ fn build_graph(
             config: serde_json::Value::Null,
             input_columns: HashMap::new(),
             subflow: None,
+            rules: stage.rules.as_ref().map(|r| r.path.clone()),
         });
     }
 
@@ -1077,6 +1087,7 @@ fn build_graph(
                 param_type: field_type_shorthand(&p.param_type, false),
                 required: p.required,
                 default: p.default,
+                from: p.from.map(|f| format!("{}.{}", f.dataset, f.column)),
             })
             .collect(),
         connections: Vec::new(),
@@ -1753,6 +1764,7 @@ fn field_type_shorthand(ft: &FieldType, nullable: bool) -> String {
         FieldType::Date => "date".to_string(),
         FieldType::Timestamp => "timestamp".to_string(),
         FieldType::Decimal { precision, scale } => format!("decimal({precision}, {scale})"),
+        FieldType::Double => "double".to_string(),
     };
     if nullable {
         format!("{base}?")
@@ -1829,6 +1841,7 @@ fn build_draft_graph_from_doc(
             config: serde_json::Value::Null,
             input_columns: HashMap::new(),
             subflow: None,
+            rules: None,
         });
     }
     let mut edges = Vec::new();
@@ -2115,7 +2128,26 @@ fn build_draft_graph_from_doc(
             config: serde_json::Value::Null,
             input_columns: HashMap::new(),
             subflow: None,
+            rules: None,
         });
+    }
+
+    // What is marked `unfinished` shows on its node, with its text.
+    let open = ir::unfinished::unfinished(doc).unwrap_or_default();
+    let lint: Vec<LintDto> = open
+        .iter()
+        .map(|t| LintDto {
+            code: "UNFINISHED".to_string(),
+            severity: "ERROR".to_string(),
+            stage: t.node.clone().unwrap_or_else(|| "pipeline".to_string()),
+            message: t.text.clone(),
+            suggestion: "When it is done, delete the setting 'unfinished'".to_string(),
+        })
+        .collect();
+    for n in &mut nodes {
+        let count = open.iter().filter(|t| t.node.as_deref() == Some(n.id.as_str())).count();
+        n.lint_count += count;
+        n.lint_error |= count > 0;
     }
 
     PipelineGraphResponse {
@@ -2127,11 +2159,11 @@ fn build_draft_graph_from_doc(
         raw_md,
         nodes,
         edges,
-        lint: Vec::new(),
+        lint,
         pii_enabled: true,
         pii_lineage: HashMap::new(),
         layout_exists,
-        parse_error: Some(format!("Draft mode — {compile_err}")),
+        parse_error: Some(if open.is_empty() { format!("Draft mode — {compile_err}") } else { compile_err }),
         params: Vec::new(),
         connections: Vec::new(),
         exits: exits_of(doc, layout),

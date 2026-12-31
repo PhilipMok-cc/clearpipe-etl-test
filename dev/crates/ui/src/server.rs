@@ -26,7 +26,7 @@ use crate::assets::{
     ICON,
     LOGIN_CSS, LOGIN_HTML, LOGIN_JS, USERS_HTML, USERS_JS,
     APP_JS, INDEX_HTML, SCHEDULE_CSS, SCHEDULE_HTML, SCHEDULE_JS, SERVICE_HTML, SERVICE_JS, SETTINGS_JS, STYLES_CSS, TEXT_JS, LANG_JS, LANG_ZH, LANG_JA, DATASET_HTML,
-    DATASET_JS, FORMAT_HTML, FORMAT_JS, HISTORY_CSS, HISTORY_HTML, HISTORY_JS, RELEASE_HTML, RELEASE_JS, GRID_JS, PROJECT_HTML, PROJECT_JS, CONNECTION_HTML, CONNECTION_JS, PARAMS_HTML, PARAMS_JS, CALENDAR_HTML, CALENDAR_JS, CHECKS_HTML, CHECKS_JS, DICTIONARY_HTML, DICTIONARY_JS, ICONS_JS, MAP_JS, MONITOR_HTML, MONITOR_JS, SENT_JS, PAGE_CSS, SOURCE_JS, FORM_CSS, SHELL_CSS, SHELL_JS, TESTS_JS,
+    DATASET_JS, FORMAT_HTML, FORMAT_JS, HISTORY_CSS, HISTORY_HTML, HISTORY_JS, RELEASE_HTML, RELEASE_JS, GRID_JS, PROJECT_HTML, PROJECT_JS, CONNECTION_HTML, CONNECTION_JS, PARAMS_HTML, PARAMS_JS, CALENDAR_HTML, CALENDAR_JS, CHECKS_HTML, CHECKS_JS, COMPARE_HTML, COMPARE_JS, COMPARE_CSS, DICTIONARY_HTML, DICTIONARY_JS, ICONS_JS, MAP_JS, MONITOR_HTML, MONITOR_JS, SENT_JS, PAGE_CSS, SOURCE_JS, FORM_CSS, OVERVIEW_JS, SHELL_CSS, SHELL_JS, TESTS_JS,
 };
 use crate::model::{
     build_pipeline_graph, compute_auto_layout, parquet_without_columns, list_pipelines, load_layout, remember_source_columns,
@@ -183,6 +183,11 @@ struct TryReq {
 }
 
 #[derive(Deserialize)]
+struct UseReq {
+    id: String,
+}
+
+#[derive(Deserialize)]
 struct SwitchReq {
     id: String,
     on: bool,
@@ -212,6 +217,17 @@ struct PeekReq {
     env: String,
     #[serde(default)]
     params: HashMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AddChecksReq {
+    file: String,
+    /// The source, or one of its outputs.
+    target: String,
+    checks: Vec<crate::overview::Check>,
+    /// Into the rules of the dataset or table, for every pipeline that reads it.
+    #[serde(default)]
+    everywhere: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -343,16 +359,21 @@ pub async fn serve_ui(project_root: PathBuf, host: &str, port: u16, accounts: Op
     let mut free = None;
     if let Some(o) = &open {
         let root = project_root.clone();
-        let there = tokio::task::spawn_blocking(move || running::address(&root)).await?;
+        let there = tokio::task::spawn_blocking(move || running::there(&root)).await?;
         let place = match there {
-            Some(url) => running::Place::Served(url),
+            Some(note) => running::Place::Served(note),
             None if o.other_port => running::place(&project_root, host, port).await?,
             None => running::Place::Free(TcpListener::bind(&addr).await.with_context(|| format!("failed to bind UI server on '{addr}'"))?),
         };
         match place {
-            running::Place::Served(url) => {
-                engine::tell!("ClearPipe is running already: {url}");
-                show(o, &url);
+            running::Place::Served(there) => {
+                engine::tell!("ClearPipe is running already: {}", there.url);
+                show(o, &there.url);
+                // Otherwise somebody looks for what is new in the pages of the old one.
+                if there.version != *crate::VERSION {
+                    let old = if there.version.is_empty() { "an older version" } else { &there.version };
+                    bail!("another version of ClearPipe is still running, and its pages were opened: {old}. This one is {}. To use this one, press \"Quit ClearPipe\" at the bottom left of those pages, then open it again", *crate::VERSION);
+                }
                 return Ok(());
             }
             running::Place::Free(l) => {
@@ -367,6 +388,7 @@ pub async fn serve_ui(project_root: PathBuf, host: &str, port: u16, accounts: Op
     }
     let scheduler = Scheduler::for_project(project)?;
     scheduler.run_apart(scheduler::program::this_program()?);
+    tokio::task::spawn_blocking(engine::look::sweep);
     // Before anything is served: orders given here would not reach a master with another state file.
     let s = Arc::clone(&scheduler);
     tokio::task::spawn_blocking(move || s.check_alone()).await??;
@@ -378,6 +400,8 @@ pub async fn serve_ui(project_root: PathBuf, host: &str, port: u16, accounts: Op
     let _ = RUNNING.set((note.id.clone(), open.is_some()));
     // Only a second start needs it, so a folder that cannot be written does not stop this one.
     let written = note.write(&project_root).map_err(|e| engine::log!("{e:#}")).ok();
+    // Before any job can start.
+    let asked = service::serve::asked_by_system();
     scheduler.spawn();
     let (stop, stopped) = std::sync::mpsc::channel::<()>();
     let mut keeper = service::serve::Keeper::new(&project_root)?;
@@ -389,6 +413,9 @@ pub async fn serve_ui(project_root: PathBuf, host: &str, port: u16, accounts: Op
         }
         keeper.stop();
     });
+    let (rest, rested) = std::sync::mpsc::channel::<()>();
+    let (s, root, program) = (Arc::clone(&scheduler), project_root.clone(), scheduler::program::this_program()?);
+    let housekeeper = std::thread::spawn(move || housekeeping::auto::watch(&root, &program, &|| s.in_charge(), &rested));
     let (halt, halted) = std::sync::mpsc::channel::<()>();
     let versions = std::thread::spawn(move || history::watch(&project_root, &halted));
     engine::tell!("ClearPipe master running at {scheme}://{bound}");
@@ -399,7 +426,7 @@ pub async fn serve_ui(project_root: PathBuf, host: &str, port: u16, accounts: Op
         show(o, &note.url);
     }
     tokio::select! {
-        _ = service::serve::asked_by_system() => {
+        _ = asked => {
             handle.abort();
         }
         _ = QUIT.notified() => {
@@ -407,9 +434,11 @@ pub async fn serve_ui(project_root: PathBuf, host: &str, port: u16, accounts: Op
         }
         _ = &mut handle => {}
     }
-    drop((stop, halt, written));
+    STOPPING.send_replace(true);
+    drop((stop, halt, rest, written));
+    crate::data::end().await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(30), PAGE_RUNS.write()).await;
-    let _ = tokio::task::spawn_blocking(move || (watcher.join(), versions.join())).await;
+    let _ = tokio::task::spawn_blocking(move || (watcher.join(), versions.join(), housekeeper.join())).await;
     Ok(())
 }
 
@@ -417,14 +446,70 @@ pub async fn serve_ui(project_root: PathBuf, host: &str, port: u16, accounts: Op
 /// page as a script would so not run, and no other site can show the pages inside its own.
 const CONTENT_RULES: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'";
 
-/// Send an answer and close. `headers` are those that it needs besides the usual ones.
+/// Send an answer and close. `headers` are those that it needs besides the usual ones. A browser
+/// keeps nothing of it.
 async fn send(stream: &mut (impl AsyncWrite + Unpin), status: &str, content_type: &str, headers: &str, body: &[u8]) -> Result<()> {
+    send_as(stream, status, content_type, headers, "no-store", body).await
+}
+
+/// A name for the content of a script or a style sheet. They are part of the program and hold no
+/// data, so a browser may keep them; it asks each time whether its copy is still the one, and gets
+/// the file again only after the program was replaced by one where it differs.
+fn content_name(body: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(body);
+    format!("\"{}\"", d[..12].iter().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+/// Is this answer a file of the program that a browser may keep?
+fn may_be_kept(method: &str, status: &str, content_type: &str) -> bool {
+    method == "GET" && status == "200 OK" && ["application/javascript", "text/css"].iter().any(|t| content_type.starts_with(t))
+}
+
+/// Send a script or a style sheet, or only the word that the browser's copy is still right.
+async fn send_kept(stream: &mut (impl AsyncWrite + Unpin), content_type: &str, has: &str, body: &[u8]) -> Result<()> {
+    let name = content_name(body);
+    let headers = format!("ETag: {name}\r\n");
+    // A browser may send several names, or mark one as weak.
+    if has.split(',').any(|h| h.trim().trim_start_matches("W/") == name) {
+        return send_as(stream, "304 Not Modified", content_type, &headers, "no-cache", &[]).await;
+    }
+    send_as(stream, "200 OK", content_type, &headers, "no-cache", body).await
+}
+
+async fn send_as(stream: &mut (impl AsyncWrite + Unpin), status: &str, content_type: &str, headers: &str, cache: &str, body: &[u8]) -> Result<()> {
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{headers}Content-Security-Policy: {CONTENT_RULES}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{headers}Content-Security-Policy: {CONTENT_RULES}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\nCache-Control: {cache}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(body).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+/// What is sent piece by piece instead of a body.
+enum Download {
+    File(fs::File),
+    /// Made while it is sent, so nobody knows its size before.
+    Pieces(tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>),
+}
+
+/// When making it fails, the end is missing, so that the browser does not take it for complete.
+async fn send_pieces(stream: &mut (impl AsyncWrite + Unpin), content_type: &str, headers: &str, mut pieces: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>) -> Result<()> {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\n{headers}Content-Security-Policy: {CONTENT_RULES}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await?;
+    while let Some(piece) = pieces.recv().await {
+        let piece = piece.context("the download could not be made")?;
+        if piece.is_empty() {
+            continue;
+        }
+        let whole = [format!("{:x}\r\n", piece.len()).as_bytes(), &piece, b"\r\n"].concat();
+        tokio::time::timeout(REQUEST_WAIT, stream.write_all(&whole)).await.context("the download was not taken")??;
+    }
+    stream.write_all(b"0\r\n\r\n").await?;
     stream.flush().await?;
     Ok(())
 }
@@ -455,7 +540,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, sch
         return Ok(());
     };
     let own_page = is_own_page(&req, from.local);
-    let HttpRequest { method, target, cookies, bearer, body, .. } = req;
+    let HttpRequest { method, target, cookies, bearer, body, has, .. } = req;
     let (path, query) = split_query(&target);
     // Before anything else is looked at. What is refused here never reaches the list below.
     let mut me = None;
@@ -502,15 +587,26 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, sch
         }
     }
     let sight = Sight::of(me.as_ref());
+    // Without accounts, only whoever sits at this machine may change the passwords it keeps.
+    if path == "/api/connection/password" && me.is_none() && !(from.local && from.peer.is_loopback()) {
+        let why = serde_json::json!({ "error": "a password can only be typed on the machine itself while ClearPipe has no accounts" });
+        return send(&mut stream, "403 Forbidden", "application/json", "", why.to_string().as_bytes()).await;
+    }
     // It is large, so it is kept off the stack.
     let mut file = None;
     let work = Box::pin(answer_call(&scheduler, own_page, sight, me.as_ref(), &method, path, &query, &body, &mut file));
     let (status, content_type, headers, answer) = crate::signin::as_person(me.clone(), work).await;
     if me.is_some() && access::is_recorded(&method, path) {
-        gate.note(record(me.as_ref(), from, &scheduler, path, access::item(path, &query, &body), status == "200 OK")).await;
+        let item = match path {
+            "/api/data/download" => query.get("id").map(|id| crate::data::about(id)).unwrap_or_default(),
+            _ => access::item(path, &query, &body),
+        };
+        gate.note(record(me.as_ref(), from, &scheduler, path, item, status == "200 OK")).await;
     }
     match file {
-        Some(file) => send_file(&mut stream, content_type, &headers, file).await,
+        Some(Download::Pieces(pieces)) => send_pieces(&mut stream, content_type, &headers, pieces).await,
+        Some(Download::File(file)) => send_file(&mut stream, content_type, &headers, file).await,
+        None if may_be_kept(&method, status, content_type) && headers.is_empty() => send_kept(&mut stream, content_type, &has, &answer).await,
         None => send(&mut stream, status, content_type, &headers, &answer).await,
     }
 }
@@ -531,7 +627,7 @@ async fn answer_call(
     query: &HashMap<String, String>,
     body: &[u8],
     // A file to send instead of the body, which is then empty.
-    file: &mut Option<fs::File>,
+    file: &mut Option<Download>,
 ) -> (&'static str, &'static str, String, Vec<u8>) {
     let mut headers = String::new();
     let project = scheduler.project();
@@ -597,12 +693,17 @@ async fn answer_call(
         ("GET", "/page.css") => ("200 OK", "text/css; charset=utf-8", PAGE_CSS.as_bytes().to_vec()),
         ("GET", "/shell.css") => ("200 OK", "text/css; charset=utf-8", SHELL_CSS.as_bytes().to_vec()),
         ("GET", "/shell.js") => ("200 OK", "application/javascript; charset=utf-8", SHELL_JS.as_bytes().to_vec()),
+        ("GET", "/alldata.js") => ("200 OK", "application/javascript; charset=utf-8", crate::assets::ALLDATA_JS.as_bytes().to_vec()),
+        ("GET", "/overview.js") => ("200 OK", "application/javascript; charset=utf-8", OVERVIEW_JS.as_bytes().to_vec()),
         ("GET", "/icons.js") => ("200 OK", "application/javascript; charset=utf-8", ICONS_JS.as_bytes().to_vec()),
         ("GET", "/monitor") => ("200 OK", "text/html; charset=utf-8", MONITOR_HTML.as_bytes().to_vec()),
         ("GET", "/monitor.js") => ("200 OK", "application/javascript; charset=utf-8", MONITOR_JS.as_bytes().to_vec()),
         ("GET", "/map.js") => ("200 OK", "application/javascript; charset=utf-8", MAP_JS.as_bytes().to_vec()),
         ("GET", "/checks") => ("200 OK", "text/html; charset=utf-8", CHECKS_HTML.as_bytes().to_vec()),
         ("GET", "/checks.js") => ("200 OK", "application/javascript; charset=utf-8", CHECKS_JS.as_bytes().to_vec()),
+        ("GET", "/compare") => ("200 OK", "text/html; charset=utf-8", COMPARE_HTML.as_bytes().to_vec()),
+        ("GET", "/compare.js") => ("200 OK", "application/javascript; charset=utf-8", COMPARE_JS.as_bytes().to_vec()),
+        ("GET", "/compare.css") => ("200 OK", "text/css; charset=utf-8", COMPARE_CSS.as_bytes().to_vec()),
         ("GET", "/dictionary") => ("200 OK", "text/html; charset=utf-8", DICTIONARY_HTML.as_bytes().to_vec()),
         ("GET", "/dictionary.js") => ("200 OK", "application/javascript; charset=utf-8", DICTIONARY_JS.as_bytes().to_vec()),
         ("GET", "/format") => ("200 OK", "text/html; charset=utf-8", FORMAT_HTML.as_bytes().to_vec()),
@@ -664,7 +765,7 @@ async fn answer_call(
         ("POST", "/api/baseline") => match serde_json::from_slice::<serde_json::Value>(body) {
             Ok(r) => {
                 let named = r["name"].as_str().map(|n| (n.trim(), r["note"].as_str().unwrap_or_default()));
-                json_result(crate::release::baseline(root, &project.settings.env, named).await)
+                json_result(Box::pin(crate::release::baseline(root, &project.settings.env, named)).await)
             }
             Err(e) => err_json(400, format!("invalid request: {e}")),
         },
@@ -676,6 +777,14 @@ async fn answer_call(
             let is = |k: &str| query.get(k).map(String::as_str).unwrap_or_default();
             json_result(crate::given::keep(root, is("name"), body, is("replace") == "1"))
         }
+        ("POST", "/api/file/look") => match serde_json::from_slice::<serde_json::Value>(body) {
+            Ok(r) => json_result(crate::given::look(root, r["uri"].as_str().unwrap_or_default())),
+            Err(e) => err_json(400, format!("invalid JSON: {e}")),
+        },
+        ("POST", "/api/file/overview") => match serde_json::from_slice(body) {
+            Ok(r) => json_result(Box::pin(crate::overview::of_file(root, &defaults, r, engine::OVERVIEW_ROWS)).await),
+            Err(e) => err_json(400, format!("invalid JSON: {e}")),
+        },
         ("POST", "/api/file/columns") => match serde_json::from_slice::<serde_json::Value>(body) {
             Ok(r) => json_result(crate::given::columns(root, r["uri"].as_str().unwrap_or_default())),
             Err(e) => err_json(400, format!("invalid JSON: {e}")),
@@ -688,7 +797,7 @@ async fn answer_call(
                 _ => versions::Package::read(body),
             };
             match p {
-                Ok(p) => json_result(crate::release::install(scheduler, &project.settings.env, &p, query.get("agreed").map(String::as_str)).await),
+                Ok(p) => json_result(Box::pin(crate::release::install(scheduler, &project.settings.env, &p, query.get("agreed").map(String::as_str))).await),
                 Err(e) => err_json(400, format!("{e:#}")),
             }
         }
@@ -715,8 +824,13 @@ async fn answer_call(
             Err(e) => err_json(400, format!("invalid JSON: {e}")),
         },
         ("POST", "/api/connection/try") => match serde_json::from_slice::<serde_json::Value>(body) {
-            Ok(r) => json_result(crate::config::try_connection(&scheduler.project(), r["id"].as_str().unwrap_or_default()).await),
+            Ok(r) => json_result(Box::pin(crate::config::try_connection(&scheduler.project(), r["id"].as_str().unwrap_or_default())).await),
             Err(e) => err_json(400, format!("invalid JSON: {e}")),
+        },
+        ("POST", "/api/connection/password") => match serde_json::from_slice::<serde_json::Value>(body) {
+            Ok(r) => json_result(crate::config::change_password(&scheduler.project(), r["id"].as_str().unwrap_or_default(), r["password"].as_str().map(String::from)).await),
+            // The answer must not repeat what was sent.
+            Err(_) => err_json(400, "invalid JSON".to_string()),
         },
         ("POST", p @ ("/api/connection/tables" | "/api/connection/columns")) => match serde_json::from_slice::<serde_json::Value>(body) {
             Ok(r) => {
@@ -729,6 +843,8 @@ async fn answer_call(
             }
             Err(e) => err_json(400, format!("invalid JSON: {e}")),
         },
+        ("GET", "/api/databases") => json_result(crate::config::databases(&scheduler.project())),
+        ("POST", "/api/connection/overview") => json_result(Box::pin(crate::overview::of_table(&scheduler.project(), &defaults, body, sight)).await),
         ("GET", "/api/params") => json_result(crate::tables::params(root, &defaults, query.get("id").map(String::as_str).unwrap_or_default())),
         ("POST", "/api/params") => match serde_json::from_slice(body) {
             Ok(r) => json_result(crate::tables::change_params(root, &defaults, r)),
@@ -741,6 +857,13 @@ async fn answer_call(
         },
         ("GET", "/api/dictionary") => json_result(crate::dictionary::find(root, &scheduler.project().settings.env, &defaults).await),
         ("GET", "/api/checks") => json_result(crate::checks::day(root, &scheduler.project().settings.env, &defaults, query.get("date").map(String::as_str))),
+        ("GET", "/api/compares") => json_result(crate::compares::list(scheduler, sight)),
+        (_, p) if p == "/api/compare" || p.starts_with("/api/compare/") => {
+            match Box::pin(crate::compares::answer(scheduler, method, p, query, body, sight, me)).await {
+                Ok((kind, bytes)) => ("200 OK", kind, bytes),
+                Err(e) => err_json(400, format!("{e:#}")),
+            }
+        }
         ("GET", "/api/sent") => json_result(crate::sent::list(&project, sight)),
         ("POST", "/api/sent/arrived" | "/api/sent/again") => match serde_json::from_slice(body) {
             Ok(r) => json_result(crate::sent::settle(&project, r, path.ends_with("/arrived"), me)),
@@ -754,20 +877,20 @@ async fn answer_call(
             let env = query.get("env").map_or("dev", String::as_str);
             json_result(engine::query::list_datasets(&engine::query::Datasets { root, defaults: &defaults, env, personal: Default::default() }))
         }
-        ("POST", "/api/dataset/query") => match serde_json::from_slice(body) {
-            Ok(r) => json_result(crate::query::run(root, r, sight.personal).await),
-            Err(e) => err_json(400, format!("invalid JSON: {e}")),
-        },
-        ("POST", "/api/dataset/stop") => match serde_json::from_slice(body) {
-            Ok(r) => json_result(Ok(json!({ "stopped": crate::query::stop(&r) }))),
-            Err(e) => err_json(400, format!("invalid JSON: {e}")),
-        },
+        ("POST", "/api/data/ask" | "/api/data/rows" | "/api/data/stop" | "/api/data/close") => {
+            let what = path.rsplit('/').next().unwrap_or_default();
+            json_result(Box::pin(crate::data::answer(what, scheduler, root, &defaults, body, sight, me.map(|a| a.name.as_str()))).await)
+        }
         ("GET", "/api/services") => json_result(service::view::overview(root)),
         ("GET", "/api/service") => {
             json_result(service::view::detail(root, query.get("id").map(String::as_str).unwrap_or_default()))
         }
         ("POST", "/api/service/switch") => match serde_json::from_slice::<SwitchReq>(body) {
             Ok(r) => json_result(service::view::switch(root, &r.id, r.on, true).map(|()| json!({ "ok": true }))),
+            Err(e) => err_json(400, format!("invalid JSON: {e}")),
+        },
+        ("POST", "/api/service/use") => match serde_json::from_slice::<UseReq>(body) {
+            Ok(r) => json_result(service::view::use_new(root, &r.id).map(|()| json!({ "ok": true }))),
             Err(e) => err_json(400, format!("invalid JSON: {e}")),
         },
         ("POST", "/api/service/map") => match serde_json::from_slice::<MapReq>(body) {
@@ -873,7 +996,7 @@ async fn answer_call(
         }
         ("POST", "/api/output/preview") => {
             match serde_json::from_slice::<OutputPreviewReq>(body) {
-                Ok(req) => json_result(handle_output_preview(root, req, &defaults, sight).await),
+                Ok(req) => json_result(Box::pin(handle_output_preview(root, req, &defaults, sight)).await),
                 Err(e) => err_json(400, format!("invalid JSON: {e}")),
             }
         }
@@ -881,33 +1004,54 @@ async fn answer_call(
             let req_path = query.get("path").map(|s| s.as_str()).unwrap_or("");
             match sight.may_download(root, &defaults, req_path).and_then(|()| handle_output_download(root, req_path)) {
                 Ok((filename, ctype, open)) => {
-                    // A name on the disk can hold anything, also the end of a line.
-                    let filename: String = filename.chars().map(|c| if c.is_control() { '_' } else { c }).collect();
-                    headers = format!("Content-Disposition: attachment; filename=\"{filename}\"\r\n");
-                    *file = Some(open);
+                    headers = named(&filename);
+                    *file = Some(Download::File(open));
                     ("200 OK", ctype, Vec::new())
                 }
                 Err(e) => err_json(400, e.to_string()),
             }
         }
+        ("GET", "/api/data/download") => match crate::data::download(root, query, sight, me.map(|a| a.name.as_str())).await {
+            Ok((filename, ctype, pieces)) => {
+                headers = named(&filename);
+                *file = Some(Download::Pieces(pieces));
+                ("200 OK", ctype, Vec::new())
+            }
+            Err(e) => err_json(400, e.to_string()),
+        },
         ("POST", "/api/pipeline/tests") => match serde_json::from_slice::<TestsReq>(body) {
-            Ok(req) => json_result(handle_tests(root, req, &defaults).await),
+            Ok(req) => json_result(Box::pin(handle_tests(root, req, &defaults)).await),
             Err(e) => err_json(400, format!("invalid JSON: {e}")),
         },
         ("POST", "/api/pipeline/test") => match serde_json::from_slice::<FileReq>(body) {
-            Ok(req) => json_result(handle_test(root, req, &defaults).await),
+            Ok(req) => json_result(Box::pin(handle_test(root, req, &defaults)).await),
             Err(e) => err_json(400, format!("invalid JSON: {e}")),
         },
         ("POST", "/api/pipeline/run") => match serde_json::from_slice::<RunReq>(body) {
-            Ok(req) => json_result(handle_run(root, req, &defaults).await),
+            Ok(req) => json_result(Box::pin(handle_run(root, req, &defaults)).await),
             Err(e) => err_json(400, format!("invalid JSON: {e}")),
         },
         ("POST", "/api/pipeline/peek") => match serde_json::from_slice::<PeekReq>(body) {
-            Ok(req) => json_result(handle_peek(root, req, &defaults, sight).await),
+            Ok(req) => json_result(Box::pin(handle_peek(root, req, &defaults, sight)).await),
+            Err(e) => err_json(400, format!("invalid JSON: {e}")),
+        },
+        ("POST", "/api/pipeline/overview") => match serde_json::from_slice::<PeekReq>(body) {
+            Ok(r) => json_result(match resolve_pipeline_file(root, &r.file) {
+                Ok(p) => Box::pin(crate::overview::of_source(root, &defaults, &p, &r.target, &r.env, r.params, sight)).await,
+                Err(e) => Err(e),
+            }),
+            Err(e) => err_json(400, format!("invalid JSON: {e}")),
+        },
+        ("POST", "/api/pipeline/add-checks") => match serde_json::from_slice::<AddChecksReq>(body) {
+            Ok(req) => json_result(handle_add_checks(root, req, &defaults)),
             Err(e) => err_json(400, format!("invalid JSON: {e}")),
         },
         ("POST", "/api/pipeline/columns") => match serde_json::from_slice::<ColumnsReq>(body) {
-            Ok(req) => json_result(handle_columns(root, req, &defaults, sight).await),
+            Ok(req) => json_result(Box::pin(handle_columns(root, req, &defaults, sight)).await),
+            Err(e) => err_json(400, format!("invalid JSON: {e}")),
+        },
+        ("POST", "/api/pipeline/dates") => match serde_json::from_slice::<ColumnsReq>(body) {
+            Ok(req) => json_result(handle_dates(root, req, &defaults)),
             Err(e) => err_json(400, format!("invalid JSON: {e}")),
         },
         (_, p) if p.starts_with("/api/schedule") => {
@@ -1150,6 +1294,39 @@ fn handle_connect(
     build_pipeline_graph(root, &req.file, &p, defaults)
 }
 
+/// A step below the source that collects the rows which break a check, and the check that there are
+/// none; or rules that every pipeline follows.
+fn handle_add_checks(root: &Path, req: AddChecksReq, defaults: &ProjectDefaults) -> Result<crate::model::PipelineGraphResponse> {
+    let p = resolve_pipeline_file(root, &req.file)?;
+    let doc = parse_pipe_md(&fs::read_to_string(&p)?)?;
+    let source = req.target.split('.').next().unwrap_or_default();
+    if doc.find_node(source).is_none() || !req.target.chars().all(|c| c.is_ascii_alphanumeric() || "_.".contains(c)) {
+        bail!("there is no node '{}'", req.target);
+    }
+    if req.everywhere {
+        crate::rules::add(root, defaults, &doc, source, &req.checks)?;
+        return build_pipeline_graph(root, &req.file, &p, defaults);
+    }
+    let stem = format!("chk_{}", req.target.replace('.', "_").trim_start_matches("src_"));
+    let id = (1..).map(|n| if n == 1 { stem.clone() } else { format!("{stem}_{n}") }).find(|i| doc.find_node(i).is_none()).expect("a free name");
+    let text = doc.append_node_block(&crate::overview::step(&id, &req.target, &req.checks)?)?;
+
+    let (mut layout, _) = load_layout(&p);
+    if let Ok(ir) = compile_outline(&doc, defaults) {
+        for (n, at) in compute_auto_layout(&ir) {
+            layout.positions.entry(n).or_insert(at);
+        }
+    }
+    let (x, mut y) = layout.positions.get(source).map_or((80.0, 80.0), |s| (s.x + 60.0, s.y + 150.0));
+    while layout.positions.values().any(|o| (o.x - x).abs() < 240.0 && (o.y - y).abs() < 130.0) {
+        y += 40.0;
+    }
+    atomic_write(&p, text.as_bytes())?;
+    layout.positions.insert(id, NodePosition { x, y });
+    save_layout(&p, &layout)?;
+    build_pipeline_graph(root, &req.file, &p, defaults)
+}
+
 fn handle_add_node(
     root: &Path,
     req: AddNodeReq,
@@ -1316,6 +1493,13 @@ async fn preview_rows(req: &OutputPreviewReq, abs: &Path, hidden: &HashSet<Strin
     }))
 }
 
+/// The header that makes a file of the answer.
+fn named(filename: &str) -> String {
+    // A name on the disk can hold anything, also the end of a line.
+    let filename: String = filename.chars().map(|c| if c.is_control() || c == '"' { '_' } else { c }).collect();
+    format!("Content-Disposition: attachment; filename=\"{filename}\"\r\n")
+}
+
 /// The file is opened here, after it was checked, and sent piece by piece: it can be larger than
 /// the memory.
 fn handle_output_download(root: &Path, req_path: &str) -> Result<(String, &'static str, fs::File)> {
@@ -1431,7 +1615,7 @@ async fn handle_test(
 }
 
 /// The page always sends its business date; pipelines without that parameter ignore it.
-fn known_params(ir: &ir::PipelineIR, mut params: HashMap<String, String>) -> HashMap<String, String> {
+pub(crate) fn known_params(ir: &ir::PipelineIR, mut params: HashMap<String, String>) -> HashMap<String, String> {
     if !ir.params.iter().any(|p| p.name == "biz_date") {
         params.remove("biz_date");
     }
@@ -1442,6 +1626,10 @@ fn known_params(ir: &ir::PipelineIR, mut params: HashMap<String, String>) -> Has
 /// can delete their temporary files.
 static PAGE_RUNS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
+/// Becomes true when the master ends, and stays so. A run that would wait for the signal of the
+/// system itself misses one that came just before it began to wait, and then publishes after all.
+static STOPPING: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> = std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(false));
+
 async fn handle_run(
     root: &Path,
     req: RunReq,
@@ -1451,9 +1639,12 @@ async fn handle_run(
     let raw = fs::read_to_string(&p)?;
     let doc = parse_pipe_md(&raw)?;
     let ir = compile_pipeline(&doc, defaults)?;
-    let resolved = resolve_params(root, &ir.param_sets, &ir.params, &req.env, &known_params(&ir, req.params), None)?;
+    let resolved = engine::with_remembered(&ir, resolve_params(root, &ir.param_sets, &ir.params, &req.env, &known_params(&ir, req.params), None)?)?;
     let _running = PAGE_RUNS.read().await;
-    let stop = service::serve::asked_by_system();
+    let mut stopping = STOPPING.subscribe();
+    let stop = async {
+        let _ = stopping.wait_for(|s| *s).await;
+    };
     let summary = run_pipeline_until(&ir, &resolved, &EngineConfig::default(), stop).await?;
     Ok(json!({
         "pipeline_id": summary.pipeline_id,
@@ -1496,7 +1687,7 @@ async fn handle_peek(
     let ir = compile_pipeline(&doc, defaults)?;
     let params = known_params(&ir, req.params);
     sight.may_peek(&ir, &params)?;
-    let resolved = resolve_params(root, &ir.param_sets, &ir.params, &req.env, &params, None)?;
+    let resolved = engine::with_remembered(&ir, resolve_params(root, &ir.param_sets, &ir.params, &req.env, &params, None)?)?;
     let cfg = EngineConfig { personal: sight.personal, ..EngineConfig::default() };
     let res = sight.words(peek_pipeline_stage(&ir, &resolved, &cfg, &req.target, req.limit).await)?;
     Ok(json!({
@@ -1525,6 +1716,27 @@ async fn read_parquet_columns(root: &Path, p: &Path, env: &str, defaults: &Proje
             remember_source_columns(p, &ir.stages[&id], cols);
         }
     }
+}
+
+/// The days that `previous`, `last_month_end_business` and so on stand for, before a run.
+fn handle_dates(root: &Path, req: ColumnsReq, defaults: &ProjectDefaults) -> Result<serde_json::Value> {
+    let ir = compile_pipeline(&parse_pipe_md(&fs::read_to_string(resolve_pipeline_file(root, &req.file)?)?)?, defaults)?;
+    // The others may still be missing.
+    let biz: Vec<ir::ParamDef> = ir.params.iter().filter(|p| p.name == "biz_date").map(|p| ir::ParamDef { required: false, ..p.clone() }).collect();
+    let given = req.params.iter().filter(|(k, v)| !biz.is_empty() && *k == "biz_date" && !v.trim().is_empty()).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let resolved = resolve_params(root, &[], &biz, &req.env, &given, None)?;
+    let mut dates = serde_json::Map::new();
+    for p in ir.params.iter().filter(|p| p.param_type == ir::FieldType::Date) {
+        let value = req.params.get(&p.name).filter(|v| !v.trim().is_empty()).or(p.default.as_ref());
+        if let (Some(word), Some(days)) = (value.and_then(|v| ir::calendar::DayWord::parse(v)), &resolved.workdays) {
+            let day = match (p.name.as_str(), resolved.params.get("biz_date")) {
+                ("biz_date", Some(d)) => json!({ "day": d.value }),
+                _ => days.day(word).map_or_else(|e| json!({ "problem": e }), |d| json!({ "day": d })),
+            };
+            dates.insert(p.name.clone(), day);
+        }
+    }
+    Ok(json!({ "dates": dates }))
 }
 
 /// Look up the columns of sources that do not declare them, for the settings forms.
@@ -1613,7 +1825,7 @@ fn render_new_node_section(id: &str, stage_type: &str) -> String {
     }
 }
 
-fn resolve_pipeline_file(root: &Path, rel: &str) -> Result<PathBuf> {
+pub(crate) fn resolve_pipeline_file(root: &Path, rel: &str) -> Result<PathBuf> {
     if rel.is_empty() || !rel.ends_with(".pipe.md") {
         bail!("invalid pipeline path '{rel}'");
     }
@@ -1684,6 +1896,8 @@ struct HttpRequest {
     origin: Option<String>,
     cookies: String,
     bearer: String,
+    /// The names of the copies the browser has of what it asks for (`If-None-Match`).
+    has: String,
     body: Vec<u8>,
 }
 
@@ -1736,6 +1950,7 @@ async fn read_http_request(stream: &mut (impl AsyncRead + Unpin)) -> Result<Opti
     let mut origin = None;
     let mut cookies = String::new();
     let mut bearer = String::new();
+    let mut has = String::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
@@ -1746,6 +1961,8 @@ async fn read_http_request(stream: &mut (impl AsyncRead + Unpin)) -> Result<Opti
                 origin = Some(v.trim().to_ascii_lowercase());
             } else if k.trim().eq_ignore_ascii_case("cookie") {
                 cookies = v.trim().to_string();
+            } else if k.trim().eq_ignore_ascii_case("if-none-match") {
+                has = v.trim().to_string();
             } else if k.trim().eq_ignore_ascii_case("authorization") {
                 bearer = v.trim().strip_prefix("Bearer ").unwrap_or_default().trim().to_string();
             }
@@ -1769,7 +1986,7 @@ async fn read_http_request(stream: &mut (impl AsyncRead + Unpin)) -> Result<Opti
     }
     body.truncate(content_length);
 
-    Ok(Some(HttpRequest { method, target, host, origin, cookies, bearer, body }))
+    Ok(Some(HttpRequest { method, target, host, origin, cookies, bearer, has, body }))
 }
 
 fn split_query(target: &str) -> (&str, HashMap<String, String>) {
@@ -1882,6 +2099,39 @@ mod tests {
         assert_eq!(v["rows"].as_array().unwrap().len(), MOST_PREVIEW_ROWS);
     }
 
+    /// A script is sent once; after that the browser is only told that its copy is still right.
+    /// Whatever holds data is never kept.
+    #[tokio::test]
+    async fn a_browser_keeps_scripts_and_never_data() {
+        async fn sent(content_type: &str, has: &str, body: &[u8]) -> String {
+            let mut out = Vec::new();
+            send_kept(&mut out, content_type, has, body).await.unwrap();
+            String::from_utf8(out).unwrap()
+        }
+        let js = "application/javascript; charset=utf-8";
+        let first = sent(js, "", b"let a = 1;").await;
+        assert!(first.starts_with("HTTP/1.1 200 OK") && first.ends_with("\r\n\r\nlet a = 1;"), "{first}");
+        assert!(first.contains("Cache-Control: no-cache\r\n") && !first.contains("no-store"), "{first}");
+        let name = first.lines().find_map(|l| l.strip_prefix("ETag: ")).unwrap().to_string();
+
+        for has in [name.clone(), format!("W/{name}"), format!("\"other\", {name}")] {
+            let again = sent(js, &has, b"let a = 1;").await;
+            assert!(again.starts_with("HTTP/1.1 304 Not Modified") && again.contains("Content-Length: 0\r\n"), "{again}");
+            assert!(again.ends_with("\r\n\r\n") && again.contains(&format!("ETag: {name}\r\n")), "{again}");
+        }
+        // After the program was replaced, the content has another name and is sent whole.
+        let new = sent(js, &name, b"let a = 2;").await;
+        assert!(new.starts_with("HTTP/1.1 200 OK") && new.ends_with("let a = 2;") && !new.contains(&name), "{new}");
+
+        assert!(may_be_kept("GET", "200 OK", js) && may_be_kept("GET", "200 OK", "text/css; charset=utf-8"));
+        for (method, status, content_type) in [("GET", "200 OK", "application/json; charset=utf-8"), ("GET", "200 OK", "text/html; charset=utf-8"), ("POST", "200 OK", js), ("GET", "404 Not Found", js), ("GET", "200 OK", "text/csv")] {
+            assert!(!may_be_kept(method, status, content_type), "{method} {status} {content_type}");
+        }
+        let mut data = Vec::new();
+        send(&mut data, "200 OK", "application/json", "", b"{}").await.unwrap();
+        assert!(String::from_utf8(data).unwrap().contains("Cache-Control: no-store\r\n"));
+    }
+
     #[test]
     fn only_the_designers_own_page_may_call_the_api() {
         let ok = |host: &str, origin: Option<&str>, loopback: bool| {
@@ -1890,7 +2140,7 @@ mod tests {
                 target: "/api/pipeline/run".into(),
                 host: host.into(),
                 origin: origin.map(String::from),
-                cookies: String::new(), bearer: String::new(),
+                cookies: String::new(), bearer: String::new(), has: String::new(),
                 body: Vec::new(),
             };
             is_own_page(&req, loopback)

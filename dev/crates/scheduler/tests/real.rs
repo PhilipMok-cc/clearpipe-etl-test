@@ -189,6 +189,44 @@ fn days_of_a_dimension_can_be_filled_in_and_corrected_later() {
 }
 
 #[test]
+fn old_and_new_are_compared_by_a_schedule() {
+    let t = project();
+    fs::create_dir_all(t.path().join("compares")).unwrap();
+    let at = t.path().join("data");
+    let side = |s: &str| format!("[{s}]\nuri = \"{}/{s}_${{param.biz_date}}.csv\"\n", at.to_str().unwrap().replace('\\', "/"));
+    fs::write(t.path().join("compares/loans.compare.md"), format!("# Loans\n\n~~~~toml compare\nid = \"loans\"\nkey = [\"id\"]\n{}{}~~~~\n", side("old"), side("new"))).unwrap();
+    schedule(t.path(), "both", "calendar = \"daily\"", &["id = \"one\"\ncompare = \"loans\""]);
+    let put = |side: &str, day: &str, amount: &str| fs::write(at.join(format!("{side}_{day}.csv")), format!("id,amount\n1,{amount}\n2,5\n")).unwrap();
+    put("old", "20261221", "3");
+    put("new", "20261221", "3.00");
+    put("old", "20261222", "3");
+    put("new", "20261222", "4");
+    let mut p = Project::open(t.path()).unwrap();
+    p.settings = settings(t.path());
+    let s = Scheduler::with(p, Arc::new(LocalRunner), Box::new(|| hk("2026-12-23 23:00"))).unwrap();
+    s.take_over().unwrap();
+    let run = |day: &str| {
+        s.start("both", d(day), None, &[], true, "me").unwrap();
+        let job = || s.detail("both", None, Some(d(day)), None, None).unwrap()["batch"]["jobs"][0].clone();
+        until(&s, day, |_| ["done", "failed"].contains(&job()["status"].as_str().unwrap()));
+        job()
+    };
+    let same = run("2026-12-21");
+    assert_eq!(same["status"], "done", "{same:#}");
+    // A difference is a result, not a failure: whatever comes after goes on.
+    let other = run("2026-12-22");
+    assert_eq!(other["status"], "done", "{other:#}");
+    assert!(other["message"].as_str().unwrap().contains('1'), "{other:#}");
+    // Without the data there is nothing to say.
+    let none = run("2026-12-23");
+    assert_eq!(none["status"], "failed", "{none:#}");
+    let p = s.project();
+    let place = compare::Place { design: &p.design, defaults: &p.defaults, env: &p.settings.env };
+    let passed: Vec<bool> = place.kept("loans").unwrap().history(9).unwrap().values().map(|(_, v)| v.passed).collect();
+    assert_eq!(passed, [true, false, false]);
+}
+
+#[test]
 fn a_missing_source_file_stops_without_pointless_retries() {
     let t = project();
     schedule(t.path(), "eod", "calendar = \"hkg\"", &["id = \"one\"\npipeline = \"a.pipe.md\""]);
@@ -412,6 +450,38 @@ fn a_real_run_shows_its_progress_and_can_be_stopped() {
     assert_eq!((p.stage.as_str(), p.step, p.steps), ("snk", 2, 2));
     s.stop(id, Some("load")).unwrap();
     until(&s, "stopped", |s| job(s).status == "failed");
+    assert_eq!(job(&s).class.as_deref(), Some("stopped"));
+    assert!(!t.path().join("data/out/a_XX_20261222.csv").exists());
+}
+
+/// Stops the job when it is ready to publish, just before that is on record.
+#[derive(Default)]
+struct StopsLate(std::sync::OnceLock<Arc<Scheduler>>);
+
+impl scheduler::runner::Runner for StopsLate {
+    fn run(&self, t: scheduler::runner::Task, phase: &dyn Fn(&str)) -> scheduler::runner::Outcome {
+        let batch = t.batch_id;
+        LocalRunner.run(t, &|p| {
+            if p == "publishing" {
+                self.0.get().unwrap().stop(batch, Some("load")).unwrap();
+            }
+            phase(p);
+        })
+    }
+}
+
+#[test]
+fn a_job_that_was_told_to_stop_does_not_publish_after_all() {
+    let t = project();
+    fs::write(t.path().join("data/in_20261222.csv"), "id,amount\n1,10.00\n").unwrap();
+    schedule(t.path(), "eod", "calendar = \"hkg\"", &["id = \"load\"\npipeline = \"a.pipe.md\""]);
+    let runner = Arc::new(StopsLate::default());
+    let s = Scheduler::with(Project::open(t.path()).unwrap(), runner.clone(), Box::new(|| hk("2026-12-22 23:00"))).unwrap();
+    assert!(runner.0.set(s.clone()).is_ok());
+    assert!(s.take_over().unwrap());
+    let id = s.start("eod", d("2026-12-22"), None, &[], false, "me").unwrap();
+    let job = |s: &Scheduler| scheduler::state::job_by_id(&s.db(), id, "load").unwrap().unwrap();
+    until(&s, "ended", |s| ["failed", "done"].contains(&job(s).status.as_str()));
     assert_eq!(job(&s).class.as_deref(), Some("stopped"));
     assert!(!t.path().join("data/out/a_XX_20261222.csv").exists());
 }

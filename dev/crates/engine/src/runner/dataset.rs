@@ -1,6 +1,7 @@
 //! The files of datasets: which days there are, which file a node takes, and what is deleted.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
 
 use datafusion::common::config::TableParquetOptions;
 use ir::dataset::{dataset_nodes, is_part, LATEST};
@@ -62,27 +63,119 @@ fn names_in(folder: &Path) -> Result<Vec<String>> {
     }
 }
 
-/// The folder that holds the datasets of an environment.
-pub fn dataset_root(defaults: &ProjectDefaults, resolved: &ResolvedParams) -> Result<PathBuf> {
-    let dir = &defaults.dataset.dir;
-    let base = expand_uri_template(dir, resolved)?;
-    let base = if dir.starts_with("${") { PathBuf::from(base) } else { ir::project_of(&defaults.root).join(base) };
-    Ok(base.join(resolved.sys.get("env").map_or("dev", String::as_str)))
+/// Where the datasets of an environment are. Each prefix can have a folder of its own.
+pub struct DatasetPlaces<'a> {
+    settings: &'a ir::DatasetSettings,
+    /// By what is written in `clearpipe.toml`. One that needs a parameter which this pipeline does not
+    /// have only matters to those who use it.
+    roots: BTreeMap<String, Result<PathBuf, String>>,
+    /// Where datasets were written before, or are when nobody says it.
+    others: BTreeSet<PathBuf>,
 }
 
-/// Every dataset with files below `root`, by name.
-pub fn datasets_in(root: &Path) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    for prefix in names_in(root)? {
-        for name in names_in(&root.join(&prefix)).unwrap_or_default() {
-            let full = format!("{prefix}.{name}");
-            if ir::dataset::is_name(&full) && !dataset_days(&root.join(&prefix).join(&name)).unwrap_or_default().is_empty() {
-                out.push(full);
-            }
+/// The folders in which datasets were written so far, in the state of the environment. Without it,
+/// nobody would notice days that stay behind when `dir` is changed.
+const WRITTEN: &str = "dataset_folders.json";
+
+fn written_before(state: &Path) -> BTreeSet<PathBuf> {
+    fs::read_to_string(state.join(WRITTEN)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+impl<'a> DatasetPlaces<'a> {
+    pub fn new(defaults: &'a ProjectDefaults, resolved: &ResolvedParams) -> Self {
+        let project = ir::project_of(&defaults.root);
+        let env = resolved.sys.get("env").map_or("dev", String::as_str);
+        let root = |dir: &str| {
+            let base = expand_uri_template(dir, resolved).map_err(|e| e.to_string())?;
+            Ok(if dir.starts_with("${") { PathBuf::from(base) } else { project.join(base) }.join(env))
+        };
+        let roots: BTreeMap<_, _> = defaults.dataset.dirs().map(|d| (d.to_string(), root(d))).collect();
+        let mut others: BTreeSet<PathBuf> = roots.values().filter_map(|r| r.as_ref().ok().cloned()).collect();
+        others.insert(project.join(ir::dataset::DIR).join(env));
+        if !resolved.state_dir.as_os_str().is_empty() {
+            others.extend(written_before(&resolved.state_dir));
+        }
+        Self { settings: &defaults.dataset, roots, others }
+    }
+
+    /// The folder for all datasets with the prefix of `name`.
+    pub fn root(&self, name: &str) -> Result<&Path> {
+        let dir = self.settings.dir_of(name);
+        match self.roots.get(dir) {
+            Some(Ok(p)) => Ok(p),
+            Some(Err(e)) => bail!("[dataset] dir = \"{dir}\": {e}"),
+            None => bail!("[dataset] dir = \"{dir}\" is not known"),
         }
     }
-    out.sort();
-    Ok(out)
+
+    pub fn folder(&self, name: &str) -> Result<PathBuf> {
+        Ok(self.root(name)?.join(name.replace('.', "/")))
+    }
+
+    /// Every dataset with files where they belong, by name.
+    pub fn names(&self) -> Result<Vec<String>> {
+        let mut out = BTreeSet::new();
+        for (dir, root) in &self.roots {
+            let root = root.as_ref().map_err(|e| anyhow::anyhow!("[dataset] dir = \"{dir}\": {e}"))?;
+            for prefix in names_in(root)?.into_iter().filter(|p| self.root(p).is_ok_and(|r| r == root)) {
+                for name in names_in(&root.join(&prefix)).unwrap_or_default() {
+                    let full = format!("{prefix}.{name}");
+                    if ir::dataset::is_name(&full) && !dataset_days(&root.join(&prefix).join(&name)).unwrap_or_default().is_empty() {
+                        out.insert(full);
+                    }
+                }
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    /// Days of a dataset that lie in another folder and not where it is read, as after a change of `dir`.
+    pub fn left_behind(&self, name: &str) -> Vec<(PathBuf, Vec<String>)> {
+        let Ok(folder) = self.folder(name) else { return Vec::new() };
+        let here: BTreeSet<String> = dataset_days(&folder).unwrap_or_default().into_iter().map(|d| d.day).collect();
+        let place = |root: &PathBuf| {
+            let other = root.join(name.replace('.', "/"));
+            // The same folder can be written in two ways.
+            if other == folder || ir::canonical(&other).ok().is_some_and(|o| ir::canonical(&folder).is_ok_and(|f| f == o)) {
+                return None;
+            }
+            let days: Vec<String> = dataset_days(&other).ok()?.into_iter().map(|d| d.day).filter(|d| !here.contains(d)).collect();
+            (!days.is_empty()).then_some((other, days))
+        };
+        self.others.iter().filter_map(place).collect()
+    }
+
+    /// The same for people. `None`: nothing was left behind.
+    pub fn left_behind_note(&self, name: &str) -> Option<String> {
+        let all = self.left_behind(name);
+        let (from, days) = all.first()?;
+        let to = self.folder(name).ok()?;
+        Some(format!(
+            "dataset '{name}': {} days are still in '{}' and are not read; move them to '{}'",
+            days.len(),
+            from.display(),
+            to.display()
+        ))
+    }
+}
+
+/// Remember where the datasets of this run went.
+pub(super) fn remember_folders(ir: &PipelineIR, resolved: &ResolvedParams) -> Result<()> {
+    let places = DatasetPlaces::new(&ir.defaults, resolved);
+    let known = written_before(&resolved.state_dir);
+    let mut all = known.clone();
+    for d in ir.stages.values().filter(|s| s.kind.is_sink()).filter_map(|s| s.dataset.as_ref()) {
+        all.insert(places.root(&d.name)?.to_path_buf());
+    }
+    if all.len() == known.len() || resolved.state_dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(&resolved.state_dir)?;
+    // Another run may write it too; what one of them loses is added by its next run.
+    let mut file = tempfile::NamedTempFile::new_in(&resolved.state_dir)?;
+    file.write_all(serde_json::to_string_pretty(&all)?.as_bytes())?;
+    file.persist(resolved.state_dir.join(WRITTEN))?;
+    Ok(())
 }
 
 /// A path that a dataset node stands for, taken apart.
@@ -166,11 +259,18 @@ pub(super) fn check_target(d: &DatasetUse, path: &str) -> Result<()> {
 
 /// Delete the days that are more than `keep` days older than the newest one. The day just written
 /// stays, however old it is.
+///
+/// A day after today does not count as the newest: one run with a mistyped year would otherwise
+/// delete the whole history. Tomorrow still counts, for a machine in another time zone.
 pub(super) fn delete_old_days(d: &DatasetUse, path: &str, keep: u32) -> Result<()> {
+    delete_days_before(d, path, keep, chrono::Local::now().date_naive() + chrono::Days::new(1))
+}
+
+fn delete_days_before(d: &DatasetUse, path: &str, keep: u32, latest: chrono::NaiveDate) -> Result<()> {
     let place = Place::of(d, path)?;
     let days = dataset_days(place.folder)?;
     let date = |x: &DatasetDay| ir::dates::parse_day(&x.day);
-    let Some(newest) = days.iter().filter_map(date).max() else { return Ok(()) };
+    let Some(newest) = days.iter().filter_map(date).filter(|d| *d <= latest).max() else { return Ok(()) };
     for old in days.iter().filter(|x| x.day != place.day && date(x).is_some_and(|d| (newest - d).num_days() > i64::from(keep))) {
         for (_, f) in &old.files {
             fs::remove_file(f).with_context(|| format!("cannot delete '{}'", f.display()))?;
@@ -234,7 +334,7 @@ pub(super) fn lineage(ir: &PipelineIR, resolved: &ResolvedParams) -> PiiLineageR
 
 /// The newest file of a dataset in any environment, to tell its columns before a run.
 fn newest_file(name: &str, defaults: &ProjectDefaults) -> Option<Footer> {
-    let dir = &defaults.dataset.dir;
+    let dir = defaults.dataset.dir_of(name);
     if dir.contains("${") {
         return None;
     }
@@ -266,8 +366,7 @@ pub(super) fn check_datasets(p: &PipelineIR, resolved: &ResolvedParams) -> Resul
         let Some(d) = s.dataset.as_ref().filter(|_| s.kind.is_source()) else { continue };
         let known = known.get_or_insert_with(|| dataset_nodes(&p.defaults));
         if known.get(&d.name).is_none_or(|n| n.writers.is_empty()) {
-            let place = d.name.replace('.', "/");
-            let days = dataset_root(&p.defaults, resolved).and_then(|r| dataset_days(&r.join(place)));
+            let days = DatasetPlaces::new(&p.defaults, resolved).folder(&d.name).and_then(|f| dataset_days(&f));
             if days.is_ok_and(|x| x.is_empty()) {
                 let names: Vec<&str> = known.iter().filter(|(_, n)| !n.writers.is_empty()).map(|(n, _)| n.as_str()).collect();
                 let names = if names.is_empty() { "none".to_string() } else { names.join(", ") };

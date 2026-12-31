@@ -31,6 +31,10 @@ pub fn run(cmd: DatasetCommand, root: &Path, defaults: &ProjectDefaults) -> Resu
         println!("{}", d.name);
         println!("  written by: {}", nodes(&d.writers));
         println!("  read by:    {}", nodes(&d.readers));
+        println!("  folder:     {}", d.folder);
+        for (from, n) in &d.left_behind {
+            println!("  not read:   {n} more days in {from}; move them to the folder above");
+        }
         match d.days.len() {
             0 => println!("  days:       none yet"),
             n => println!("  days:       {n}, newest {}", d.days.iter().take(5).cloned().collect::<Vec<_>>().join(", ")),

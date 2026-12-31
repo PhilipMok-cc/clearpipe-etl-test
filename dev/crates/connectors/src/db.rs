@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{bail, Context, Result};
@@ -15,8 +16,8 @@ use datafusion::arrow::array::{
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType};
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
-use ir::{ColumnSpec, Connection, DbKind, FieldType, ParamValue};
-use regex::{Captures, Regex};
+use ir::{ColumnSpec, Connection, DbKind, FieldType, ParamValue, ResolvedParams};
+use regex::Regex;
 
 use crate::rules::{ColumnRule, Limit, TableRules};
 use crate::{db2, mssql, mysql, oracle, postgres};
@@ -37,6 +38,8 @@ pub enum WriteMode {
     Truncate,
     /// Insert new keys, update existing ones.
     Merge,
+    /// Change the rows with the given keys and add none.
+    Update,
     /// Delete the rows with the given keys; the input has only the key columns.
     Delete,
 }
@@ -44,7 +47,23 @@ pub enum WriteMode {
 impl WriteMode {
     /// Are rows of the table found by their key?
     pub fn by_key(self) -> bool {
-        matches!(self, Self::Merge | Self::Delete)
+        matches!(self, Self::Merge | Self::Update | Self::Delete)
+    }
+
+    /// Are rows of the table changed? Then each key must mean one row.
+    pub(crate) fn changes_rows(self) -> bool {
+        matches!(self, Self::Merge | Self::Update)
+    }
+
+    /// The setting that asks for it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Insert => "insert",
+            Self::Truncate => "truncate",
+            Self::Merge => "merge",
+            Self::Update => "update",
+            Self::Delete => "delete_when",
+        }
     }
 }
 
@@ -55,12 +74,55 @@ pub struct TableWrite {
     pub keys: Vec<String>,
 }
 
+impl TableWrite {
+    /// Are rows changed by known keys? Without keys the table is only asked for its primary key.
+    pub(crate) fn goes_by_key(&self) -> bool {
+        self.mode.changes_rows() && !self.keys.is_empty()
+    }
+}
+
 /// What a write did, for the run record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Written {
     /// Of the input; for [`WriteMode::Delete`] the rows that were in the table.
     pub rows: u64,
     pub method: String,
+    /// With [`WriteMode::Update`]: rows of the input whose key the table does not have.
+    pub missing: Option<Missing>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Missing {
+    pub rows: u64,
+    /// The key of one of them.
+    pub example: String,
+}
+
+impl Missing {
+    pub(crate) fn of(rows: u64, example: String) -> Option<Self> {
+        (rows > 0).then_some(Self { rows, example })
+    }
+}
+
+/// The first of `rows` rows that a statement finds no row for, when it found fewer than it was sent.
+/// `found` runs it again for some of them, which changes nothing any more.
+pub(crate) fn first_missing(rows: usize, mut found: impl FnMut(Range<usize>) -> Result<u64>) -> Result<usize> {
+    let (mut from, mut to) = (0, rows);
+    while to - from > 1 {
+        let half = from + (to - from) / 2;
+        if found(from..half)? < (half - from) as u64 { to = half } else { from = half }
+    }
+    Ok(from)
+}
+
+/// The key of a row, for a message.
+pub(crate) fn key_of(b: &RecordBatch, keys: &[String], row: usize) -> Result<String> {
+    let options = FormatOptions::default();
+    let mut out = Vec::new();
+    for c in keys.iter().filter_map(|k| b.column_by_name(k)) {
+        out.push(ArrayFormatter::try_new(c.as_ref(), &options)?.value(row).to_string());
+    }
+    Ok(out.join(", "))
 }
 
 /// An open connection. Dropping it without [`Database::commit`] undoes what was written.
@@ -94,6 +156,14 @@ impl Database {
             Self::SqlServer(c) => c.query_columns(query).await,
             Self::Oracle(c) => c.query_columns(query).await,
             Self::Db2(c) => c.query_columns(query).await,
+        }
+    }
+
+    /// Columns that are read as text but are not equal to that text for the server.
+    pub async fn text_in_name_only(&mut self, query: &BoundSql) -> Result<Vec<String>> {
+        match self {
+            Self::MySql(c) => c.json_columns(query).await,
+            _ => Ok(Vec::new()),
         }
     }
 
@@ -202,15 +272,38 @@ pub fn select_all(kind: DbKind, table: &str) -> String {
     }
 }
 
+/// The name of a column as the statements of this server need it.
+fn quoted(kind: DbKind, column: &str) -> String {
+    match kind {
+        DbKind::Postgres => postgres::quote(column),
+        DbKind::MySql => mysql::quote(column),
+        DbKind::SqlServer => mssql::quote(column),
+        DbKind::Oracle | DbKind::Db2 => crate::upper::quote(column),
+    }
+}
+
+/// The same for a column that was read before, by the name that it got in the pipeline.
+pub fn quoted_shown(kind: DbKind, column: &str) -> String {
+    match kind {
+        DbKind::Oracle | DbKind::Db2 => crate::upper::quote_shown(column),
+        _ => quoted(kind, column),
+    }
+}
+
+/// Only the first rows of a query that starts with `SELECT *` and has no limit of its own, so that
+/// the database can stop as well.
+pub fn first_rows(kind: DbKind, select: &str, most: u64) -> String {
+    // The line break ends a trailing `--` comment.
+    match kind {
+        DbKind::Postgres | DbKind::MySql => format!("{select}\nLIMIT {most}"),
+        DbKind::SqlServer => select.replacen("SELECT *", &format!("SELECT TOP ({most}) *"), 1),
+        DbKind::Oracle | DbKind::Db2 => format!("{select}\nFETCH FIRST {most} ROWS ONLY"),
+    }
+}
+
 /// The statement that deletes the rows of `table` whose `columns` are `$k0`, `$k1` and so on.
 pub fn delete_part(kind: DbKind, table: &str, columns: &[String], rules: Option<&TableRules>) -> String {
-    let quote: fn(&str) -> String = match kind {
-        DbKind::Postgres => postgres::quote,
-        DbKind::MySql => mysql::quote,
-        DbKind::SqlServer => mssql::quote,
-        DbKind::Oracle | DbKind::Db2 => crate::upper::quote,
-    };
-    let name = |c: &String| rules.and_then(|r| r.quoted(c)).cloned().unwrap_or_else(|| quote(c));
+    let name = |c: &String| rules.and_then(|r| r.quoted(c)).cloned().unwrap_or_else(|| quoted(kind, c));
     let each: Vec<String> = columns.iter().enumerate().map(|(i, c)| format!("{} = $k{i}", name(c))).collect();
     let from = select_all(kind, table).replacen("SELECT *", "DELETE", 1);
     format!("{from} WHERE {}", each.join(" AND "))
@@ -274,20 +367,21 @@ pub fn ends_transaction(kind: DbKind, sql: &str) -> bool {
     statements(sql).iter().any(ends) || commits("DBMS_STATS.") || commits("DBMS_MVIEW.")
 }
 
+/// A statement of the user, with its `$values` and the `${env.names}` of the run.
+pub fn statement(kind: DbKind, sql: &str, resolved: &ResolvedParams) -> Result<BoundSql> {
+    // The names come last, so that nothing in them is taken for a value.
+    let bound = bind_named(kind, sql, &resolved.params)?;
+    Ok(BoundSql { sql: ir::fill_names(&bound.sql, resolved, Some(kind))?, ..bound })
+}
+
 /// Replace `$name` with a parameter that has the declared type. Values never become SQL text.
 pub fn bind_named(kind: DbKind, sql: &str, params: &HashMap<String, ParamValue>) -> Result<BoundSql> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"\$([A-Za-z_][A-Za-z0-9_]*)").expect("valid param regex"));
     let numbered = matches!(kind, DbKind::Postgres | DbKind::SqlServer);
     let mut names: Vec<String> = Vec::new();
     let mut values = Vec::new();
-    // `ora$ptt_x` and `v$session` are names.
-    let inside_name = |c: &Captures| {
-        let before = sql[..c.get(0).map_or(0, |m| m.start())].chars().next_back();
-        before.is_some_and(|b| b.is_alphanumeric() || b == '_')
-    };
-    for c in re.captures_iter(sql).filter(|c| !inside_name(c)) {
-        let name = &c[1];
+    let places = ir::sql_names::values(sql);
+    for (_, name) in &places {
+        let name = *name;
         let p = params.get(name).with_context(|| format!("SQL references unknown parameter '${name}'"))?;
         // Servers whose placeholders have no number need the value again each time.
         if !numbered || !names.iter().any(|n| n == name) {
@@ -299,22 +393,26 @@ pub fn bind_named(kind: DbKind, sql: &str, params: &HashMap<String, ParamValue>)
         }
     }
     let at = |name: &str| names.iter().position(|n| n == name).unwrap_or_default() + 1;
-    let mut used = 0;
-    let sql = re.replace_all(sql, |c: &Captures| {
-        if inside_name(c) {
-            return c[0].to_string();
-        }
-        let ty = &params[&c[1]].param_type;
-        used += 1;
-        match kind {
-            DbKind::Postgres => format!("CAST(${}::text AS {})", at(&c[1]), ty.to_sql_type()),
-            DbKind::SqlServer => mssql::placeholder(at(&c[1]), ty),
+    let mut out = String::with_capacity(sql.len());
+    let mut last = 0;
+    for (i, (place, name)) in places.iter().enumerate() {
+        out.push_str(&sql[last..place.start]);
+        let ty = &params[*name].param_type;
+        out.push_str(&match kind {
+            DbKind::Postgres => {
+                // PostgreSQL has no type DOUBLE.
+                let shown = if *ty == FieldType::Double { "DOUBLE PRECISION".to_string() } else { ty.to_sql_type() };
+                format!("CAST(${}::text AS {shown})", at(name))
+            }
+            DbKind::SqlServer => mssql::placeholder(at(name), ty),
             DbKind::MySql => mysql::placeholder(ty),
-            DbKind::Oracle => oracle::placeholder(used, ty, &values[used - 1]),
-            DbKind::Db2 => db2::placeholder(ty, &values[used - 1]),
-        }
-    });
-    Ok(BoundSql { sql: sql.trim().trim_end_matches(';').to_string(), values })
+            DbKind::Oracle => oracle::placeholder(i + 1, ty, &values[i]),
+            DbKind::Db2 => db2::placeholder(ty, &values[i]),
+        });
+        last = place.end;
+    }
+    out.push_str(&sql[last..]);
+    Ok(BoundSql { sql: out.trim().trim_end_matches(';').to_string(), values })
 }
 
 // --- Reading ------------------------------------------------------------------------------------
@@ -471,7 +569,7 @@ pub(crate) fn declared_type(name: &str, natural: DataType, spec: Option<&ColumnS
             DataType::Decimal128(*precision, *scale)
         }
         (FieldType::Boolean, _) if may_be_bool => DataType::Boolean,
-        (FieldType::Date, DataType::Date32) | (FieldType::Timestamp, DataType::Timestamp(_, _)) => natural,
+        (FieldType::Double, DataType::Float64) | (FieldType::Date, DataType::Date32) | (FieldType::Timestamp, DataType::Timestamp(_, _)) => natural,
         (other, found) => bail!(
             "[schema] declares '{name}' as {}, but in the database it is {found}; convert it in the SQL",
             format!("{other:?}").to_ascii_lowercase()
@@ -570,10 +668,11 @@ pub(crate) fn check_fractions(b: &RecordBatch, kept: &[Option<u32>]) -> Result<(
 
 /// The same values in one of few types: text, 64-bit numbers, decimal, boolean or timestamp. For a
 /// text column everything becomes text, written the way it is elsewhere.
-pub(crate) fn simple(a: &ArrayRef, as_text: bool) -> Result<ArrayRef> {
+pub(crate) fn simple(a: &ArrayRef, to: Holds) -> Result<ArrayRef> {
     let to = match a.data_type() {
         DataType::Null | DataType::LargeUtf8 | DataType::Utf8View => DataType::Utf8,
-        _ if as_text => DataType::Utf8,
+        _ if to == Holds::Text => DataType::Utf8,
+        t if to == Holds::Float && t.is_numeric() => DataType::Float64,
         DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) => DataType::Timestamp(TimeUnit::Microsecond, None),
         DataType::UInt64 => DataType::Decimal128(20, 0),
         t if t.is_integer() => DataType::Int64,
@@ -610,24 +709,38 @@ pub(crate) fn compare_columns(
             None => problems.push(format!("the table has no column '{}'", f.name())),
             Some(c) if c.generated => problems.push(format!("'{}' is calculated by the database", c.name)),
             Some(c) => {
-                if let Some(why) = cannot_store(f.data_type(), c.holds, &c.shown_type) {
+                // A column of single precision keeps 7 digits, which is too few for exact numbers.
+                let single = matches!(c.limit, Limit::Float { max, .. } if max == f32::MAX as f64);
+                let whole_digits = match f.data_type() {
+                    _ if c.holds != Holds::Float || single => None,
+                    DataType::Decimal128(_, s) => Some(15 - (*s as i32).clamp(0, 2)),
+                    t => t.is_integer().then_some(15),
+                };
+                if let Some(why) = cannot_store(f.data_type(), c.holds, &c.shown_type).filter(|_| whole_digits.is_none()) {
                     problems.push(format!("'{}': {why}", c.name));
                 }
                 rules.columns.push(ColumnRule {
                     name: f.name().clone(),
-                    shown_type: c.shown_type.clone(),
+                    shown_type: match whole_digits {
+                        Some(_) => format!("the 15 digits of {}", c.shown_type),
+                        None => c.shown_type.clone(),
+                    },
                     not_null: c.not_null || (w.mode.by_key() && w.keys.contains(f.name())),
-                    limit: c.limit.clone(),
+                    // A double keeps 15 digits: more would lose cents, or whole units.
+                    limit: whole_digits.map_or_else(|| c.limit.clone(), |digits| Limit::Amount { digits, negative: true }),
                 });
             }
         }
     }
     let given = |c: &TargetColumn| input.fields().iter().any(|f| same(&c.name, f.name()));
-    for c in columns.iter().filter(|c| w.mode != WriteMode::Delete && c.required && !given(c)) {
+    for c in columns.iter().filter(|c| !matches!(w.mode, WriteMode::Delete | WriteMode::Update) && c.required && !given(c)) {
         problems.push(format!("'{}' must have a value, but the input has no such column", c.name));
     }
     for k in w.keys.iter().filter(|k| input.column_with_name(k).is_none()) {
         problems.push(format!("the input has no key column '{k}'"));
+    }
+    if w.mode == WriteMode::Update && input.fields().iter().all(|f| w.keys.contains(f.name())) {
+        problems.push("the input has no column to change, only the keys".to_string());
     }
     if !problems.is_empty() {
         bail!("{}", problems.join("; "));
@@ -721,6 +834,38 @@ fn escape(s: &str, out: &mut String) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c => out.push(c),
+        }
+    }
+}
+
+#[cfg(test)]
+mod first_rows_tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_row_is_found_by_halves() {
+        for n in 1..40usize {
+            for gone in 0..n {
+                let mut asked = 0;
+                let at = first_missing(n, |r| {
+                    asked += 1;
+                    Ok(r.filter(|i| *i != gone && (i * 7) % 11 != 3).count() as u64)
+                });
+                let first = (0..n).find(|i| *i == gone || (i * 7) % 11 == 3).unwrap();
+                assert_eq!(at.unwrap(), first);
+                assert!(asked <= 6);
+            }
+        }
+    }
+
+    #[test]
+    fn each_database_is_told_how_many_rows() {
+        let ask = |kind| first_rows(kind, &format!("{}\nWHERE a = 1 -- note", select_all(kind, "t")), 101);
+        assert_eq!(ask(DbKind::Postgres), "SELECT * FROM \"t\"\nWHERE a = 1 -- note\nLIMIT 101");
+        assert_eq!(ask(DbKind::MySql), "SELECT * FROM `t`\nWHERE a = 1 -- note\nLIMIT 101");
+        assert_eq!(ask(DbKind::SqlServer), "SELECT TOP (101) * FROM [t]\nWHERE a = 1 -- note");
+        for kind in [DbKind::Oracle, DbKind::Db2] {
+            assert_eq!(ask(kind), "SELECT * FROM \"T\"\nWHERE a = 1 -- note\nFETCH FIRST 101 ROWS ONLY");
         }
     }
 }

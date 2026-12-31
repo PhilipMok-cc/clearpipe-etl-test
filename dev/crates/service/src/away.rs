@@ -67,6 +67,9 @@ pub struct Welcome {
 pub struct Orders {
     /// Services, and when each was switched on.
     pub on: Vec<(String, i64)>,
+    /// Of those, the ones for which somebody chose the new design, and when.
+    #[serde(default)]
+    pub renew: Vec<(String, i64)>,
     /// The last [`News::number`] that arrived.
     pub got: u64,
 }
@@ -108,6 +111,7 @@ struct Machine {
 struct State {
     /// With the time at which each was switched on.
     wanted: HashMap<String, (Service, i64)>,
+    renew: Vec<(String, i64)>,
     machines: BTreeMap<String, Machine>,
     connections: usize,
     /// The last news of each program, which may connect again.
@@ -163,6 +167,10 @@ impl Gate {
     /// The services that run on workers, with the time at which each was switched on.
     pub fn want(&self, services: &[(Service, i64)]) {
         self.state().wanted = services.iter().map(|w| (w.0.id.clone(), w.clone())).collect();
+    }
+
+    pub fn renew(&self, chosen: Vec<(String, i64)>) {
+        self.state().renew = chosen;
     }
 
     pub fn wanted(&self, id: &str) -> Option<(Service, i64)> {
@@ -230,7 +238,8 @@ impl Gate {
         let mut got = self.state().got.get(program).copied().unwrap_or(0);
         loop {
             let on = self.state().wanted.iter().filter(|(_, (s, _))| s.worker.contains(name)).map(|(id, (_, since))| (id.clone(), *since)).collect();
-            let Ok(Ok(news)) = tokio::time::timeout(HELLO_LIMIT, order(to, &Orders { on, got })).await else { return };
+            let renew = self.state().renew.clone();
+            let Ok(Ok(news)) = tokio::time::timeout(HELLO_LIMIT, order(to, &Orders { on, renew, got })).await else { return };
             if news.number != got {
                 got = news.number;
                 self.state().got.insert(program.clone(), got);

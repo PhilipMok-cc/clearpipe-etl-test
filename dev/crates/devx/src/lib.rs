@@ -1,14 +1,15 @@
 pub mod fixture;
 pub mod format_draft;
 mod format_sample;
+pub mod guide;
+pub mod sheet_draft;
 pub mod lsp;
 pub mod mcp;
-pub mod parity;
 
 pub use fixture::capture_fixture_markdown;
 pub use lsp::{handle_lsp_message, run_lsp_stdio};
 pub use mcp::{handle_mcp_request, run_mcp_stdio};
-pub use parity::{verify_parity, ParityReport};
+pub use compare::{verify_parity, ParityReport};
 
 #[cfg(test)]
 mod tests {
@@ -64,6 +65,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 6);
+        let ask = |arguments| serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "clearpipe_guide", "arguments": arguments } });
+        let said = handle_mcp_request(&ask(serde_json::json!({ "page": "nodes", "section": "transform.join" })), &ir::ProjectDefaults::default()).await.unwrap();
+        assert!(said["result"]["content"][0]["text"].as_str().unwrap().starts_with("## transform.join"), "{said}");
+        let said = handle_mcp_request(&ask(serde_json::json!({})), &ir::ProjectDefaults::default()).await.unwrap();
+        assert_eq!(said["result"]["content"][0]["text"], guide::PROJECT);
     }
 }

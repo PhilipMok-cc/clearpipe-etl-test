@@ -51,6 +51,16 @@ impl Server {
         sql.replace('@', &format!("{}_", self.table))
     }
 
+    /// Drops the table `t` if it is there. Like `make`, it asks again when Db2's catalog is blocked.
+    async fn drop_t(&mut self) {
+        for _ in 0..5 {
+            match self.db.execute(&self.named("DROP TABLE @t")).await {
+                Err(e) if format!("{e:#}").contains("SQL0911N") => continue,
+                _ => return,
+            }
+        }
+    }
+
     async fn make(&mut self, sql: &str) {
         // Tests that create tables at the same time can block each other in Db2's catalog.
         for _ in 0..5 {
@@ -204,6 +214,45 @@ async fn replaces_the_part_of_the_table_that_the_input_is_about() {
 
 #[tokio::test]
 #[ignore = "needs a database server"]
+async fn an_update_changes_rows_and_adds_none() {
+    let mut s = server("update").await;
+    // The input lacks 'must', which only a new row would need.
+    s.create("@t", ", must int NOT NULL, PRIMARY KEY (id)").await;
+    s.sql("INSERT INTO @t (id, amt, note, must) VALUES (1, 1, 'old', 7)").await;
+    s.sql("INSERT INTO @t (id, amt, note, must) VALUES (3, 3, 'old', 7)").await;
+    s.sql("INSERT INTO @t (id, amt, note, must) VALUES (9, 9, 'keep', 7)").await;
+    let all = "SELECT id, amt, note, must FROM @t ORDER BY id";
+    let before = s.rows(all).await;
+    let input = |rows: &str| s.job().csv("s", "id = \"int\"\namt = \"decimal(18,2)?\"\nnote = \"string?\"", &format!("id,amt,note\n{rows}"));
+    let some = "1,10.50,new\n2,2.00,not there\n3,,\n4,4.00,not there\n";
+    let (stops, leaves, again) = (input(some), input(some), input("1,11.00,new\n9,9.00,keep\n"));
+    let (bare, by_note) = (s.job().csv("s", "id = \"int\"", "id\n1\n"), input("1,1.00,a\n"));
+
+    let e = s.sink(stops, "w", "@t", "mode = \"update\"\nkeys = [\"id\"]").error().await;
+    assert!(e.contains("ROWS_NOT_FOUND: 2 rows") && e.contains("'2'") && e.contains("nothing was changed"), "{e}");
+    assert_eq!(s.rows(all).await, before);
+
+    let j = s.sink(leaves, "w", "@t", "mode = \"update\"\non_miss = \"ignore\"");
+    let want = "1|10.50|new|7 3|NULL|NULL|7 9|9.00|keep|7";
+    for _ in 0..2 {
+        let done = j.run().await.unwrap();
+        println!("update: {}", method(&done));
+        assert!(done.warnings.iter().any(|w| w.contains("2 rows are not in") && w.contains("left out")), "{:?}", done.warnings);
+        assert_eq!(s.rows(all).await, want, "a rerun changes nothing");
+    }
+    // A row that is there and stays the same is not a missing one.
+    let done = s.sink(again, "w", "@t", "mode = \"update\"").run().await.unwrap();
+    assert!(!done.warnings.iter().any(|w| w.contains("rows are not in")), "{:?}", done.warnings);
+    assert_eq!(s.rows(all).await, want.replace("10.50", "11.00"));
+
+    let e = s.sink(bare, "w", "@t", "mode = \"update\"").error().await;
+    assert!(e.contains("no column to change"), "{e}");
+    let e = s.sink(by_note, "w", "@t", "mode = \"update\"\nkeys = [\"amt\"]").error().await;
+    assert!(e.contains("update needs a primary key or unique index"), "{e}");
+}
+
+#[tokio::test]
+#[ignore = "needs a database server"]
 async fn merge_without_keys_goes_by_the_primary_key() {
     let mut s = server("primary").await;
     s.create("@t", ", PRIMARY KEY (id)").await;
@@ -239,7 +288,7 @@ async fn replaces_and_merges_by_keys_of_every_type() {
     ];
     for (column, schema, [a, b]) in types {
         // The primary key is in another order than the columns, and one name has small letters.
-        let _ = s.db.execute(&s.named("DROP TABLE @t")).await;
+        s.drop_t().await;
         s.sql(&format!("CREATE TABLE @t (v {column} NOT NULL, n int, \"Part\" int NOT NULL, PRIMARY KEY (\"Part\", v))")).await;
         let input = |s: &Server, rows: String| s.job().csv("s", &format!("v = \"{schema}\"\nPart = \"int\"\nn = \"int\""), &format!("v,Part,n\n{rows}"));
         let two = format!("{a},1,1\n{b},1,2\n{a},2,3\n");
@@ -262,7 +311,7 @@ async fn replaces_and_merges_by_keys_of_every_type() {
     }
 
     // An empty text is a value for Db2, and NULL in Oracle, where no DELETE would find it again.
-    let _ = s.db.execute(&s.named("DROP TABLE @t")).await;
+    s.drop_t().await;
     s.sql("CREATE TABLE @t (id varchar(9), note varchar(9))").await;
     let empty = s.sink(s.texts("-,x"), "w", "@t", "mode = \"replace\"\nkeys = [\"id\"]");
     if oracle {
@@ -365,6 +414,46 @@ async fn reads_with_parameters_and_changes_nothing() {
     whole.run().await.unwrap();
     assert_eq!(whole.read("o").lines().count(), 20_001);
     assert_eq!(s.rows("SELECT max(id) AS n FROM @t WHERE id = (SELECT count(*) FROM @t)").await.split('.').next(), Some("20000"));
+}
+
+#[tokio::test]
+#[ignore = "needs a database server"]
+async fn names_in_sql_come_from_the_environment() {
+    let mut s = server("named").await;
+    s.create("@t", "").await;
+    s.create("@u", "").await;
+    s.sql("INSERT INTO @t (id, note) VALUES (1, 'a'), (2, 'b')").await;
+    let job = |s: &Server, schema: &str| {
+        let mut j = s.job();
+        fs::create_dir_all(j.path().join("params")).unwrap();
+        fs::write(j.path().join("params/db.toml"), format!("[dev]\nschema = \"{schema}\"\nprefix = \"{}\"\n", s.table)).unwrap();
+        j.sets = "param_sets = [\"db\"]\n".into();
+        j.node(
+            "s",
+            "source.db",
+            "connection = \"db\"\nsql = \"SELECT id, note FROM ${env.schema}.${env.prefix}_t WHERE $biz_date > '2026-01-01' ORDER BY id\"\n\
+             pre_sql = \"INSERT INTO ${env.schema}.${env.prefix}_u (id, d) VALUES (9, $biz_date)\"",
+        )
+        .out("o", "s")
+    };
+    // The schema of the connection, with which the server finds a name without one.
+    let own = match s.kind.as_str() {
+        "postgres" => "SELECT current_schema() AS n",
+        "sqlserver" => "SELECT SCHEMA_NAME() AS n",
+        "oracle" => "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AS n FROM dual",
+        "db2" => "SELECT RTRIM(CURRENT SCHEMA) AS n FROM sysibm.sysdummy1",
+        _ => "SELECT DATABASE() AS n",
+    };
+    let own = s.rows(own).await;
+    let j = job(&s, &own);
+    let (ir, _) = j.build().unwrap();
+    engine::check_env(j.path(), &ir, "dev").unwrap();
+    j.run().await.unwrap();
+    assert_eq!(j.read("o"), "id,note\n1,a\n2,b\n");
+    assert_eq!(s.rows("SELECT id FROM @u").await, "9");
+    let e = job(&s, &format!("{own}.x; DROP TABLE {own}")).error().await;
+    assert!(e.contains("${env.schema}") && e.contains("is not a name"), "{e}");
+    assert_eq!(s.rows("SELECT id FROM @t ORDER BY id").await, "1 2");
 }
 
 #[tokio::test]
@@ -536,7 +625,7 @@ async fn limits_are_those_of_the_server() {
     // Oracle has no small integers.
     let common = if s.kind == "oracle" { &[] } else { common };
     for (column, schema, fit, refused) in common.iter().chain(own) {
-        let _ = s.db.execute(&s.named("DROP TABLE @t")).await;
+        s.drop_t().await;
         s.sql(&format!("CREATE TABLE @t (n int, v {column})")).await;
         let rows: String = fit.iter().chain(*refused).enumerate().map(|(i, v)| format!("{i},{v}\n")).collect();
         // A CSV has no floating-point numbers, and would lose blanks at the end: `~`.
@@ -557,7 +646,7 @@ async fn limits_are_those_of_the_server() {
     }
 
     // Rows with an empty column in a unique key.
-    let _ = s.db.execute(&s.named("DROP TABLE @t")).await;
+    s.drop_t().await;
     s.sql("CREATE TABLE @t (n int, v int)").await;
     s.sql("CREATE UNIQUE INDEX @x ON @t (n, v)").await;
     let j = s.job().csv("s", "n = \"int?\"\nv = \"int?\"", "n,v\n1,\n1,\n2,2\n");
@@ -578,7 +667,7 @@ async fn limits_are_those_of_the_server() {
     }
     if s.kind == "oracle" {
         // An empty text is NULL: in a key, and where a value is needed.
-        let _ = s.db.execute(&s.named("DROP TABLE @t")).await;
+        s.drop_t().await;
         s.sql("CREATE TABLE @t (id varchar2(9) NOT NULL, note varchar2(9))").await;
         s.sql("CREATE UNIQUE INDEX @x ON @t (id, note)").await;
         let j = s.sink(s.texts("a,-\na,-\n-,x\nb,-\na,x"), "w", "@t", "").out("bad", "w.reject");
@@ -589,7 +678,7 @@ async fn limits_are_those_of_the_server() {
     }
 
     // An empty value stays empty where the column has a default.
-    let _ = s.db.execute(&s.named("DROP TABLE @t")).await;
+    s.drop_t().await;
     s.sql("CREATE TABLE @t (n int, v int DEFAULT 5)").await;
     s.sink(s.job().csv("s", "n = \"int?\"\nv = \"int?\"", "n,v\n1,\n"), "w", "@t", "").run().await.unwrap();
     assert_eq!(s.rows("SELECT * FROM @t").await, "1|NULL");
@@ -794,7 +883,7 @@ async fn sql_server_refuses_what_it_would_change() {
         ("int CHECK (v < 5)", "int", "6", "CHECK constraint"),
         ("varbinary(9)", "string", "zz", "cannot be loaded"),
     ] {
-        let _ = s.db.execute(&s.named("DROP TABLE @t")).await;
+        s.drop_t().await;
         s.sql(&format!("CREATE TABLE @t (v {column})")).await;
         let e = s.sink(s.job().csv("s", &format!("v = \"{schema}\""), &format!("v\n{value}\n")), "w", "@t", "").error().await;
         assert!(e.contains(says), "{column}: {e}");
@@ -1111,7 +1200,7 @@ async fn delete_when_finds_keys_of_every_type() {
         ],
     };
     for (column, schema, [gone, kept, other]) in cases {
-        let _ = s.db.execute(&s.named("DROP TABLE @t")).await;
+        s.drop_t().await;
         s.sql(&format!("CREATE TABLE @t (n int NOT NULL, v {column} NOT NULL, w int NOT NULL, PRIMARY KEY (v, n))")).await;
         let input = |s: &Server, rows: &str| {
             s.job().csv("s", &format!("v = \"{schema}\"\nn = \"int\"\nw = \"int\"\nx = \"string\""), &format!("v,n,w,x\n{rows}"))
@@ -1177,8 +1266,8 @@ async fn delete_when_needs_the_right_to_delete() {
         "db2" => format!("USER {low}"),
         _ => low.clone(),
     };
-    if s.kind == "mysql" {
-        // It keeps the rights on a table that is dropped, here by the run before.
+    if matches!(s.kind.as_str(), "mysql" | "mariadb") {
+        // They keep the rights on a table that is dropped, here by the run before.
         let _ = s.db.execute(&s.named(&format!("REVOKE DELETE ON @t FROM {low}"))).await;
     }
     s.sql(&format!("GRANT SELECT, INSERT, UPDATE ON @t TO {grantee}")).await;
@@ -1236,7 +1325,7 @@ async fn tables_and_their_columns_can_be_chosen() {
     let columns = engine::table_columns(&mut s.db, &table.name).await.unwrap();
     let text: Vec<String> = columns.iter().map(|(n, t)| format!("{n} {}", t.as_ref().map_or("-".to_string(), |t| t.to_string()))).collect();
     assert_eq!(text[1..4], ["amt decimal(18, 2)", if s.kind == "oracle" { "d timestamp" } else { "d date" }, "ts timestamp"], "{text:?}");
-    assert!(text[4] == "note string" && text[5] == "ratio -", "{text:?}");
+    assert!(text[4] == "note string" && text[5] == "ratio double", "{text:?}");
     assert_eq!(engine::table_columns(&mut s.db, &view.name).await.unwrap().len(), 2);
 
     // The types that were filled in are the ones that a run accepts.
@@ -1285,4 +1374,361 @@ async fn a_reader_can_choose_what_they_may_read() {
     assert!(j.read("o").contains("2.50"), "{}", j.read("o"));
     drop(db);
     s.sql("DROP VIEW @v").await;
+}
+
+/// The same SELECT twice: once with its conditions sent to the server, once over all rows read before.
+#[tokio::test]
+#[ignore = "needs a database server"]
+async fn all_data_gives_the_same_with_conditions_sent_to_the_server() {
+    use engine::look::{self, Ask, Folder, What};
+    let mut s = server("look").await;
+    let char = if s.kind == "postgres" { "character(6)" } else { "char(6)" };
+    // Db2 has at most 31 digits.
+    let digits = if s.kind == "db2" { 31 } else { 38 };
+    s.create("@t", &format!(", code {char}, big {}({digits},2)", if s.kind == "oracle" { "number" } else { "decimal" })).await;
+    let oracle = s.kind == "oracle";
+    let day = |d: &str| if oracle { format!("DATE '{d}'") } else { format!("'{d}'") };
+    let at = |d: &str| if oracle { format!("TIMESTAMP '{d}'") } else { format!("'{d}'") };
+    for (id, amt, d, ts, note, code, big) in [
+        ("1", "10.50", "2026-01-01", "2026-01-01 00:00:00", "'Abc'", "'A1'", "12345678901234567890123456789.11"),
+        ("2", "-0.01", "2026-06-30", "2026-06-30 23:59:59", "'abc'", "'a1'", "12345678901234567890123456789.12"),
+        ("3", "10.51", "2026-12-31", "2026-12-31 12:00:00", "'100%'", "'B2'", "0.00"),
+        ("4", "0.00", "", "", "NULL", "NULL", "1.00"),
+        ("5", "99.99", "2026-06-30", "2026-07-01 00:00:00", "'O''Neil'", "'B2'", "-5.00"),
+    ] {
+        let (d, ts) = if d.is_empty() { ("NULL".into(), "NULL".into()) } else { (day(d), at(ts)) };
+        s.sql(&format!("INSERT INTO @t (id, amt, d, ts, note, code, big) VALUES ({id}, {amt}, {d}, {ts}, {note}, {code}, {big})")).await;
+    }
+    let table = s.named("@t");
+    let j = s
+        .job()
+        .node("a", "source.db", &format!("connection = \"db\"\ntable = \"{table}\""))
+        .node("b", "source.db", &format!("connection = \"db\"\nsql = \"SELECT id, amt, d, ts, note, code, big FROM {table} -- all\"\n[schema]\nid = \"int64\"\namt = \"decimal(18, 2)?\"\nnote = \"string? pii\""))
+        // SQL Server takes nothing around a WITH or an ORDER BY.
+        .node("c", "source.db", &format!("connection = \"db\"\nsql = \"WITH w AS (SELECT id, note FROM {table}) SELECT id, note FROM w ORDER BY id DESC\""));
+    let (root, file) = (j.path().to_path_buf(), j.save());
+    let mut ask = Ask { what: What::Step { file, target: "a".into(), params: Default::default() }, env: "dev".into(), personal: engine::Personal::Plain, key: "k".into(), sql: None, dir: Default::default(), to: String::new(), memory_mb: 256, most_bytes: 1 << 30 };
+    let defaults = ir::ProjectDefaults::load_from_dir(&root).unwrap();
+    let selects = [
+        ("id = 3", 1),
+        ("id IN (1, 3, 9)", 2),
+        ("4 < id", 2),
+        ("id > 1.5 AND id < 4", 5),
+        ("amt = 10.50", 1),
+        ("amt < 10.51", 5),
+        ("amt >= 0 AND amt <= 10.5", 3),
+        ("amt BETWEEN -0.01 AND 0", 2),
+        ("big > '12345678901234567890123456789.11'::decimal(38,2)", 5),
+        ("big = '12345678901234567890123456789.12'::decimal(38,2)", 5),
+        ("d = DATE '2026-06-30'", 2),
+        ("d > '2026-06-30'", 5),
+        ("d BETWEEN '2026-01-01' AND '2026-06-30'", 3),
+        ("ts >= '2026-06-30 23:59:59'", 3),
+        ("ts < '2026-07-01'", 5),
+        ("ts = '2026-07-01 00:00:00'", 5),
+        ("note = 'abc'", 5),
+        ("note = 'O''Neil'", 1),
+        ("note IN ('100%', 'Abc')", 5),
+        ("code = 'B2'", 2),
+        ("code IN ('A1', 'B2')", 5),
+        ("note IS NOT NULL", 4),
+        ("note IS NULL", 5),
+        ("note LIKE '%b%'", 5),
+        ("note > 'B'", 5),
+        ("note <> 'abc'", 5),
+        ("id = 1 OR amt = 10.51", 2),
+        ("(id = 1 AND amt > 5) OR (id = 3 AND d >= '2026-12-31') OR id = 9", 2),
+        ("id = 1 OR note LIKE '1%'", 5),
+        ("NOT (id = 1)", 5),
+        ("upper(note) = 'ABC' AND id >= 2", 4),
+        ("d IS NOT NULL AND date_part('year', d) = 2026 AND amt > 10", 5),
+    ];
+    let mut read_less = 0;
+    for source in ["a", "b"] {
+        let kept = Folder::new().unwrap();
+        ask.dir = kept.path().into();
+        let What::Step { target, .. } = &mut ask.what else { unreachable!() };
+        *target = source.into();
+        (ask.sql, ask.to) = (None, "all".into());
+        look::answer(&root, &defaults, &ask).await.unwrap();
+        let all = look::status(kept.path(), "all").unwrap().unwrap();
+        assert_eq!((all.error.clone(), all.rows()), (None, 5));
+        let mut queries: Vec<(String, u64)> = selects.iter().map(|(c, n)| (format!("SELECT * FROM {source} WHERE {c} ORDER BY id"), *n)).collect();
+        queries.push((format!("SELECT count(*) FROM {source}"), 5));
+        queries.push((format!("SELECT note, id FROM {source} WHERE code = 'B2' ORDER BY id"), 5));
+        queries.push((format!("SELECT x.id, y.id FROM {source} x LEFT JOIN {source} y ON x.d = y.d AND y.id = 5 ORDER BY 1, 2"), 10));
+        queries.push((format!("SELECT x.id FROM {source} x WHERE x.id NOT IN (SELECT id FROM {source} WHERE amt > 10) ORDER BY 1"), 10));
+        for (sql, most) in queries {
+            let fresh = Folder::new().unwrap();
+            let mut got = Vec::new();
+            for dir in [kept.path(), fresh.path()] {
+                (ask.dir, ask.to, ask.sql) = (dir.into(), "r".into(), Some(sql.clone()));
+                look::answer(&root, &defaults, &ask).await.unwrap();
+                let st = look::status(dir, "r").unwrap().unwrap();
+                assert_eq!(st.error, None, "{sql}");
+                got.push((look::page(dir, &st, 0, 100).unwrap().rows, st));
+            }
+            assert_eq!(got[0].0, got[1].0, "{sql}");
+            let st = &got[1].1;
+            println!("{} of {}: {sql} {:?}", st.read, 5, st.notes);
+            assert!(st.read <= most, "{sql}: read {}", st.read);
+            read_less += (st.read < 5) as usize;
+        }
+    }
+    assert!(read_less >= 20, "conditions reach the server: {read_less}");
+    for (condition, ids) in [("", vec!["5", "4", "3", "2", "1"]), (" WHERE id < 3", vec!["2", "1"]), (" WHERE note = 'Abc'", vec!["1"])] {
+        let fresh = Folder::new().unwrap();
+        (ask.dir, ask.sql) = (fresh.path().into(), Some(format!("SELECT id FROM c{condition} ORDER BY id DESC")));
+        look::answer(&root, &defaults, &ask).await.unwrap();
+        let st = look::status(fresh.path(), "r").unwrap().unwrap();
+        println!("{} of 5: WITH{condition} {:?}", st.read, st.notes);
+        assert_eq!((st.error.clone(), st.rows()), (None, ids.len() as u64), "{condition}");
+        let rows = look::page(fresh.path(), &st, 0, 10).unwrap().rows;
+        assert_eq!(rows.iter().map(|r| r[0].as_deref().unwrap()).collect::<Vec<_>>(), ids);
+    }
+    // Whoever may not see personal data cannot ask the server about it either.
+    let fresh = Folder::new().unwrap();
+    (ask.dir, ask.personal, ask.sql) = (fresh.path().into(), engine::Personal::Shape, Some("SELECT note FROM b WHERE note = 'abc'".into()));
+    look::answer(&root, &defaults, &ask).await.unwrap();
+    let st = look::status(fresh.path(), "r").unwrap().unwrap();
+    assert_eq!((st.error.clone(), st.rows()), (None, 0));
+    assert!(st.notes.iter().any(|n| n.contains("personal data is covered in note")) && st.notes.iter().any(|n| n.contains("checked here")), "{:?}", st.notes);
+}
+
+/// Name of the column, its type, and a value for each of four rows.
+type Column = (&'static str, &'static str, [&'static str; 4]);
+
+fn columns_of_every_kind(server: &str) -> Vec<Column> {
+    let days = ["'2026-06-30 23:59:59'", "'2026-07-01 00:00:00'", "'2026-01-01 00:00:00'", "NULL"];
+    let guids = ["'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'", "'00000000-0000-0000-0000-000000000000'", "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12'", "NULL"];
+    let json = [r#"'{"a":  1}'"#, "'[1,2]'", r#"'"x"'"#, "'null'"];
+    let (plain, float) = (["'x'", "'X'", "'a b'", "''"], ["0.1", "2.5", "-1", "3"]);
+    let (texts, times, letters) = (["'x '", "'X'", "'\u{3000}'", "''"], ["'10:00:00'", "'23:59:59'", "'00:00:00'", "'10:00:01'"], ["'a'", "'b'", "'c'", "NULL"]);
+    let odd = ["'x\t'", "' x'", "'50% \"q\" ''q'''", "'ß'"];
+    match server {
+        "postgres" => vec![
+            ("v", "varchar(20)", texts),
+            ("c", "character(6)", plain),
+            ("t", "text", odd),
+            ("n", "numeric", ["1.1", "1.10", "-0.05", "123456789.123"]),
+            ("f", "double precision", ["0.1", "1e10", "-0.0", "3"]),
+            ("r", "real", float),
+            ("tz", "timestamptz", ["'2026-06-30 23:59:59.123456+00'", "'2026-07-01 00:00:00+09'", "'2026-01-01 00:00:00+08'", "'2026-01-01 08:00:00-05'"]),
+            ("tm", "time", times),
+            ("b", "boolean", ["true", "false", "true", "NULL"]),
+            ("u", "uuid", guids),
+            ("j", "jsonb", json),
+            ("j", "json", json),
+            ("si", "smallint", ["1", "-1", "0", "32767"]),
+            ("\"Mixed Case\"", "varchar(5)", letters),
+        ],
+        "mysql" | "mariadb" => vec![
+            ("v", "varchar(20)", ["'x '", "'X'", "'é'", "''"]),
+            ("c", "char(6)", plain),
+            ("vl", "varchar(20) character set latin1", ["'é'", "'E'", "'x '", "''"]),
+            ("t", "text", odd),
+            ("f", "double", ["0.1", "1e10", "-0.0", "3"]),
+            ("r", "float", float),
+            ("ts", "timestamp(6) null", ["'2026-06-30 23:59:59.123456'", "'2026-07-01 00:00:00'", "'2026-01-01 00:00:00'", "NULL"]),
+            ("dt", "datetime", ["'2026-06-30 23:59:59'", "'2026-07-01 00:00:00'", "'1000-01-01 00:00:00'", "'9999-12-31 23:59:59'"]),
+            ("tm", "time", times),
+            ("b", "tinyint(1)", ["1", "0", "2", "NULL"]),
+            ("e", "enum('b','a','1')", ["'a'", "'b'", "'1'", "NULL"]),
+            ("j", "json", json),
+            ("bu", "bigint unsigned", ["1", "0", "9223372036854775807", "NULL"]),
+            ("y", "year", ["2026", "1999", "2026", "NULL"]),
+            ("`Mixed Case`", "varchar(5)", letters),
+        ],
+        "sqlserver" => vec![
+            ("v", "varchar(20)", ["'x '", "'X'", "'50% ''q'''", "''"]),
+            ("nv", "nvarchar(20)", ["N'x '", "N'X'", "N'\u{3000}'", "N'ß'"]),
+            ("c", "char(6)", plain),
+            ("la", "varchar(20) collate SQL_Latin1_General_CP1_CI_AS", ["N'é'", "'E'", "N'€'", "''"]),
+            ("f", "float", ["0.1", "1e10", "-0.0", "3"]),
+            ("r", "real", float),
+            ("m", "money", ["1.1234", "-0.01", "0", "12345678.9"]),
+            ("dt", "datetime", ["'2026-06-30T23:59:59.997'", "'2026-07-01T00:00:00'", "'2026-01-01T00:00:00'", "NULL"]),
+            ("sd", "smalldatetime", ["'2026-06-30 23:59'", "'2026-07-01'", "'2026-01-01'", "NULL"]),
+            ("d2", "datetime2(7)", ["'2026-06-30 23:59:59.1234567'", "'2026-07-01'", "'2026-01-01'", "NULL"]),
+            ("dz", "datetimeoffset", ["'2026-06-30 23:59:59 +00:00'", "'2026-07-01 00:00:00 +09:00'", "'2026-01-01 00:00:00 -12:00'", "NULL"]),
+            ("tm", "time(0)", times),
+            ("b", "bit", ["1", "0", "1", "NULL"]),
+            ("u", "uniqueidentifier", guids),
+            ("ti", "tinyint", ["1", "255", "0", "NULL"]),
+            ("[Mixed Case]", "varchar(5)", letters),
+        ],
+        "oracle" => {
+            let zones = ["TIMESTAMP '2026-06-30 23:59:59 +00:00'", "TIMESTAMP '2026-07-01 00:00:00 +09:00'", "TIMESTAMP '2026-01-01 00:00:00 -12:00'", "NULL"];
+            vec![
+                ("v", "varchar2(20)", texts),
+                ("nv", "nvarchar2(20)", ["N'x '", "N'X'", "N'\u{3000}'", "N'ß'"]),
+                ("c", "char(6)", plain),
+                ("nc", "nchar(6)", ["N'x'", "N'X'", "N'中'", "''"]),
+                ("cl", "clob", odd),
+                ("n", "number", ["1.1", "1.10", "-0.05", "123456789.123"]),
+                ("f", "binary_double", ["0.1", "1e10", "-1", "3"]),
+                ("fl", "float", ["0.1", "1e10", "-1", "3"]),
+                ("dt", "date", ["TIMESTAMP '2026-06-30 23:59:59'", "DATE '2026-07-01'", "DATE '2026-01-01'", "NULL"]),
+                ("t9", "timestamp(9)", ["TIMESTAMP '2026-06-30 23:59:59.123456'", "TIMESTAMP '2026-07-01 00:00:00'", "TIMESTAMP '2026-01-01 00:00:00'", "NULL"]),
+                ("tz", "timestamp with time zone", zones),
+                ("tl", "timestamp with local time zone", zones),
+                ("\"Mixed Case\"", "varchar2(5)", letters),
+                ("\"small\"", "varchar2(5)", letters),
+            ]
+        }
+        _ => vec![
+            ("v", "varchar(20)", texts),
+            ("c", "char(6)", plain),
+            ("vg", "vargraphic(20)", ["'x '", "'X'", "'中\u{3000}'", "''"]),
+            ("g", "graphic(6)", ["'x'", "'X'", "'中 國'", "''"]),
+            ("cl", "clob(1000)", odd),
+            ("f", "double", ["0.1", "1e10", "-1", "3"]),
+            ("r", "real", float),
+            ("df", "decfloat", ["0.1", "2.50", "-1", "3"]),
+            ("t6", "timestamp(6)", ["'2026-06-30 23:59:59.123456'", days[1], days[2], days[3]]),
+            ("tm", "time", ["'10:00:00'", "'23:59:59'", "'24:00:00'", "'10:00:01'"]),
+            ("b", "boolean", ["true", "false", "true", "NULL"]),
+            ("si", "smallint", ["1", "-1", "0", "32767"]),
+            ("\"Mixed Case\"", "varchar(5)", letters),
+            ("\"small\"", "varchar(5)", letters),
+        ],
+    }
+}
+
+/// Servers compare some kinds of columns in a way of their own: every value that was read is asked for again.
+#[tokio::test]
+#[ignore = "needs a database server"]
+async fn all_data_finds_every_value_again_in_columns_of_every_kind() {
+    use engine::look::{self, Ask, Folder, What};
+    let mut s = server("kinds").await;
+    let id = if s.kind == "oracle" { "number(19)" } else { "bigint" };
+    let columns = columns_of_every_kind(&s.kind);
+    let several = |f: &dyn Fn(usize) -> String| (0..columns.len()).map(f).collect::<Vec<_>>().join(", ");
+    let mut bad = Vec::new();
+    s.sql(&format!("CREATE TABLE @t (id {id}, {})", several(&|i| {
+        let (name, kind, _) = columns[i];
+        // Two columns may have the same short name here.
+        if name.len() < 3 { format!("{name}{i} {kind}") } else { format!("{name} {kind}") }
+    }))).await;
+    for row in 0..4 {
+        s.sql(&format!("INSERT INTO @t VALUES ({row}, {})", several(&|i| columns[i].2[row].to_string()))).await;
+    }
+    let j = s.job().node("a", "source.db", &format!("connection = \"db\"\ntable = \"{}\"", s.named("@t")));
+    let (root, file) = (j.path().to_path_buf(), j.save());
+    let mut ask = Ask { what: What::Step { file, target: "a".into(), params: Default::default() }, env: "dev".into(), personal: engine::Personal::Plain, key: "k".into(), sql: None, dir: Default::default(), to: "all".into(), memory_mb: 256, most_bytes: 1 << 30 };
+    let defaults = ir::ProjectDefaults::load_from_dir(&root).unwrap();
+    let kept = Folder::new().unwrap();
+    ask.dir = kept.path().into();
+    look::answer(&root, &defaults, &ask).await.unwrap();
+    let all = look::status(kept.path(), "all").unwrap().unwrap();
+    assert_eq!(all.error, None);
+    let page = serde_json::to_value(look::page(kept.path(), &all, 0, 10).unwrap()).unwrap();
+    println!("{page:#}");
+    let mut read_less = 0;
+    for (i, (name, kind, _)) in columns.iter().enumerate() {
+        let column = format!("\"{}\"", page["columns"][i + 1][0].as_str().unwrap());
+        let mut asked = vec![format!("{column} IS NOT NULL"), format!("{column} IS NULL")];
+        for r in page["rows"].as_array().unwrap() {
+            let Some(v) = r[i + 1].as_str() else { continue };
+            let text = v.replace('\'', "''");
+            asked.extend(["=", ">"].map(|op| format!("{column} {op} '{text}'")));
+            asked.extend([format!("{column} IN ('{text}', '7')"), format!("{column} BETWEEN '{text}' AND '{text}'")]);
+            if v.parse::<f64>().is_ok() {
+                asked.extend(["=", "<"].map(|op| format!("{column} {op} {v}")));
+            }
+        }
+        for c in asked {
+            ask.sql = Some(format!("SELECT id, {column} FROM a WHERE {c} ORDER BY id"));
+            ask.to = "r".into();
+            let fresh = Folder::new().unwrap();
+            let mut got = Vec::new();
+            for dir in [kept.path(), fresh.path()] {
+                ask.dir = dir.into();
+                look::answer(&root, &defaults, &ask).await.unwrap();
+                let st = look::status(dir, "r").unwrap().unwrap();
+                got.push((st.error.is_none().then(|| serde_json::to_value(look::page(dir, &st, 0, 10).unwrap().rows).unwrap()), st));
+            }
+            read_less += (got[1].1.read < 4) as usize;
+            if got[0].0 != got[1].0 {
+                bad.push(format!("{name} {kind}: {c}: over all rows {:?} {:?}, from the server {:?} {:?} {:?}", got[0].0, got[0].1.error, got[1].0, got[1].1.error, got[1].1.notes));
+            }
+        }
+    }
+    println!("{read_less} read fewer rows");
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// Rules for a table, and for a query that names them. Oracle and Db2 give the names of columns in
+/// capitals; the rules are written the same for all.
+#[tokio::test]
+#[ignore = "needs a database"]
+async fn a_table_is_cleaned_checked_and_compared() {
+    let mut s = server("rules").await;
+    s.create("@t", "").await;
+    s.sql("INSERT INTO @t (id, amt, note) VALUES (1, 10.50, 'a')").await;
+    s.sql("INSERT INTO @t (id, amt, note) VALUES (2, 1.00, ' b ')").await;
+    let table = s.named("@t");
+    let job = |s: &Server, day: &str, rules: &str, from: &str| {
+        let mut j = s.job();
+        j.head = Some(day.to_string());
+        fs::create_dir_all(j.path().join("formats")).unwrap();
+        fs::write(j.path().join("formats/t.format.md"), rules).unwrap();
+        j.node("s", "source.db", &format!("connection = \"db\"\n{from}")).out("o", "s")
+    };
+    let columns = "#### Columns\n\n| column | clean | check |\n|---|---|---|\n| note | upper(trim(note)) | note in ('A', 'B') |\n| amt | | amt > 0 |\n";
+    let rules = format!("~~~~toml format\nconnection = \"db\"\ntable = \"{table}\"\ncheck = [\"count(*) >= 0.7 * last.count\", \"count(*) >= 2\"]\n~~~~\n\n{columns}");
+    let mut j = job(&s, "2026-12-22", &rules, &format!("table = \"{table}\""));
+    let w = j.run().await.unwrap().warnings;
+    assert!(w.iter().any(|w| w.contains("no earlier load")), "{w:?}");
+    let out = j.read("o");
+    assert!(out.contains(",A\n") && out.contains(",B\n"), "{out}");
+
+    s.sql("INSERT INTO @t (id, amt, note) VALUES (3, 1.00, 'a')").await;
+    s.sql("INSERT INTO @t (id, amt, note) VALUES (4, 1.00, 'a')").await;
+    j.head = Some("2026-12-23".to_string());
+    j.run().await.unwrap();
+    s.sql("DELETE FROM @t WHERE id > 2").await;
+    j.head = Some("2026-12-24".to_string());
+    let e = j.error().await;
+    assert!(e.contains("here count(*) is 2, last.count is 4"), "{e}");
+    s.sql("INSERT INTO @t (id, amt, note) VALUES (5, -1.00, 'a')").await;
+    let e = j.error().await;
+    assert!(e.contains("BAD_SOURCE_ROW: 1 bad rows of 3") && e.contains("CHECK:amt: amt > 0"), "{e}");
+
+    let rules = format!("~~~~toml format\nformat = \"database\"\ncheck = [\"count(*) = 2\"]\n~~~~\n\n{columns}");
+    let j = job(&s, "2026-12-22", &rules, &format!("sql = \"SELECT note, amt FROM {table} WHERE id < 3\"\nformat_file = \"formats/t.format.md\""));
+    j.run().await.unwrap();
+    assert!(j.read("o").contains("A,10.5"), "{}", j.read("o"));
+}
+
+/// A double keeps the 15 digits that go into it; more would lose cents without a word.
+#[tokio::test]
+#[ignore = "needs a database server"]
+async fn exact_numbers_go_into_a_column_of_doubles() {
+    let mut s = server("doubles").await;
+    let (double, real) = match s.kind.as_str() {
+        "postgres" => ("double precision", "real"),
+        "mysql" | "mariadb" => ("double", "float"),
+        "sqlserver" => ("float", "real"),
+        "oracle" => ("binary_double", "binary_float"),
+        "db2" => ("double", "real"),
+        _ => return,
+    };
+    s.sql(&format!("CREATE TABLE @t (id int NOT NULL PRIMARY KEY, amt {double}, n {double}, pd {double})")).await;
+    let rows = "id,amt,n,pd\n1,0.10,3,1.5e-10\n2,-9999999999999.99,999999999999999,0.1\n3,,,\n4,10000000000000.00,1,1\n5,1,1000000000000000,1\n";
+    let schema = "id = \"int\"\namt = \"decimal(38, 2)?\"\nn = \"int?\"\npd = \"double?\"";
+    for mode in ["", "mode = \"merge\"\nkeys = [\"id\"]"] {
+        let j = s.sink(s.job().csv("s", schema, rows), "w", "@t", mode).out("bad", "w.reject");
+        j.run().await.unwrap();
+        let bad = j.read("bad");
+        assert_eq!(bad.lines().skip(1).map(|l| &l[..1]).collect::<String>(), "45", "{bad}");
+        assert!(bad.contains("the number does not fit the 15 digits of"), "{bad}");
+        let read = s.job().node("r", "source.db", &format!("connection = \"db\"\nsql = \"SELECT id, amt, n, pd FROM {}_t WHERE pd >= $low OR id = 3 ORDER BY id\"\n[schema]\nid = \"int\"\namt = \"double?\"\nn = \"double?\"\npd = \"double?\"", s.table)).out("o", "r");
+        let read = Job { sets: "[params.low]\ntype = \"double\"\ndefault = \"1.5e-10\"\n".to_string(), ..read };
+        read.run().await.unwrap();
+        assert_eq!(read.read("o"), "id,amt,n,pd\n1,0.1,3.0,1.5e-10\n2,-9999999999999.99,999999999999999.0,0.1\n3,,,\n");
+    }
+    s.sql(&format!("CREATE TABLE @u (id int, amt {real})")).await;
+    let e = s.sink(s.job().csv("s", "id = \"int\"\namt = \"decimal(9, 2)\"", "id,amt\n1,0.10\n"), "w", "@u", "").error().await;
+    assert!(e.contains("'amt': decimal(9, 2) cannot go into"), "{e}");
 }

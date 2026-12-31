@@ -107,6 +107,8 @@ pub enum Work {
     Apart(Box<program::Apart>),
     /// The same on another machine.
     Elsewhere { fleet: Arc<Fleet>, worker: String, errand: Box<Errand> },
+    /// Old and new next to each other, for one day.
+    Compare { design: PathBuf, env: String, what: program::Compare, mem_mb: usize },
     Command { script: Box<Script>, log: PathBuf, repeatable: bool },
     Call(Call),
     Poll { url: String, token: Option<String>, request_id: String },
@@ -122,6 +124,23 @@ pub struct Task {
     pub work: Work,
 }
 
+/// What a job took, to know next time what it needs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Usage {
+    /// The most memory at any time; 0 when nobody knows.
+    pub peak_mb: u64,
+    /// What went to disk because the memory was too small.
+    pub disk_mb: u64,
+    /// Its limit; 0 for none of its own.
+    pub limit_mb: u64,
+    /// Cores in use on average, and those of the machine.
+    pub cores: f32,
+    pub had_cores: usize,
+    /// The files it read, unpacked; 0 when nobody knows.
+    pub source_mb: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Outcome {
     Done {
@@ -135,6 +154,9 @@ pub enum Outcome {
         /// The checks that did not pass but only warn. They are in `message` too.
         #[serde(default)]
         unmet: Vec<String>,
+        /// What a pipeline in a program of its own took of the machine.
+        #[serde(default)]
+        usage: Option<Usage>,
     },
     /// The other side has the request and is still working on it.
     Waiting { poll_url: Option<String> },
@@ -143,7 +165,7 @@ pub enum Outcome {
 
 impl Outcome {
     pub fn done() -> Self {
-        Self::Done { rows: None, run_id: None, audit: None, message: None, nodes: Vec::new(), unmet: Vec::new() }
+        Self::Done { rows: None, run_id: None, audit: None, message: None, nodes: Vec::new(), unmet: Vec::new(), usage: None }
     }
 
     pub fn failed(class: Class, message: impl Into<String>) -> Self {
@@ -167,6 +189,10 @@ impl Runner for LocalRunner {
             Work::Pipeline { ir, resolved, mem_mb } => run_pipeline(&ir, &resolved, mem_mb, timeout, live, phase),
             Work::Apart(job) => job.run(&live, phase),
             Work::Elsewhere { fleet, worker, errand } => fleet.run(&worker, *errand, &live, phase),
+            Work::Compare { design, env, what, mem_mb } => {
+                phase("computing");
+                comparison(&design, &env, &what, mem_mb, timeout, live)
+            }
             Work::Command { script, log, repeatable } => {
                 phase("command");
                 command(&script, &log, repeatable, timeout, &live)
@@ -186,11 +212,11 @@ impl Runner for LocalRunner {
 
 /// `publishing` when the pipeline may be run again after a stop at an unknown point, `appending`
 /// when that could change a table twice: added rows, or someone's own SQL. Files, `truncate`,
-/// `replace` and `merge` end up the same however often they run; a mode not known here counts as unsafe.
+/// `replace`, `merge` and `update` end up the same however often they run; a mode not known here counts as unsafe.
 pub fn publish_phase(ir: &PipelineIR) -> &'static str {
     let unsafe_again = ir.stages.values().any(|s| match &s.kind {
         StageKind::SinkDb { mode, pre_sql, post_sql, .. } => {
-            !matches!(mode.as_str(), "truncate" | "replace" | "merge") || !pre_sql.is_empty() || !post_sql.is_empty()
+            !matches!(mode.as_str(), "truncate" | "replace" | "merge" | "update") || !pre_sql.is_empty() || !post_sql.is_empty()
         }
         StageKind::SourceDb { pre_sql, post_sql, .. } => !pre_sql.is_empty() || !post_sql.is_empty(),
         StageKind::ExecDb { .. } => true,
@@ -239,6 +265,10 @@ fn run_pipeline(
             Err(e) => return failure(&e),
         };
         phase(publish_phase(ir));
+        // From here on nobody can ask for it any more, but they could until the phase was on record.
+        if live.stopped() {
+            return stopped(before);
+        }
         match publish_run(ir, resolved, &cfg, staged).await {
             Err(e) => failure(&e),
             Ok(s) => {
@@ -252,6 +282,7 @@ fn run_pipeline(
                     message: (!notes.is_empty()).then(|| notes.join("; ")),
                     nodes: s.nodes,
                     unmet,
+                    usage: Some(Usage { disk_mb: s.on_disk as u64 >> 20, limit_mb: mem_mb as u64, ..Usage::default() }),
                 }
             }
         }
@@ -263,6 +294,54 @@ fn run_pipeline(
         }
         out => out,
     }
+}
+
+/// A difference that nobody has explained does not fail the job: the other days have to go on, and
+/// whoever is told about failures hears of it in any case. Data that cannot be read does fail it.
+fn comparison(design: &Path, env: &str, what: &program::Compare, mem_mb: usize, timeout: Option<Duration>, live: Arc<Progress>) -> Outcome {
+    let run = || -> anyhow::Result<Outcome> {
+        let defaults = ir::ProjectDefaults::load_from_dir(design)?;
+        let place = compare::Place { design, defaults: &defaults, env };
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+        let done = rt.block_on(async {
+            tokio::select! {
+                r = compare::run(place, &what.id, what.day, Arc::clone(&live), mem_mb) => Some(r),
+                () = tokio::time::sleep(timeout.unwrap_or(Duration::MAX)) => None,
+            }
+        });
+        rt.shutdown_background();
+        let f = match done {
+            None => return Ok(Outcome::failed(Class::Late, "The comparison ran longer than timeout and was stopped")),
+            Some(Err(_)) if live.stopped() => return Ok(Outcome::failed(Class::Stopped, "There is no result")),
+            Some(r) => r?,
+        };
+        if let Some(e) = &f.error {
+            return Ok(Outcome::failed(classify(&anyhow::anyhow!("{e}")), e));
+        }
+        let v = f.judge(&place.kept(&what.id)?.explained()?);
+        let mut unmet = Vec::new();
+        if !f.missing.is_empty() || !f.extra.is_empty() {
+            let columns: Vec<&str> = f.missing.iter().chain(&f.extra).map(String::as_str).collect();
+            unmet.push(format!("Old and new do not have the same columns; only one side has: {}", columns.join(", ")));
+        }
+        if v.unexplained_rows > 0 {
+            unmet.push(format!("Old and new differ in {} rows that nobody has explained (old {} rows, new {} rows)", v.unexplained_rows, f.old_rows, f.new_rows));
+        }
+        let mut notes = unmet.clone();
+        if v.explained_rows > 0 {
+            notes.push(format!("{} rows have only differences that are explained", v.explained_rows));
+        }
+        Ok(Outcome::Done {
+            rows: Some(f.new_rows as i64),
+            run_id: None,
+            audit: None,
+            message: (!notes.is_empty()).then(|| notes.join("; ")),
+            nodes: Vec::new(),
+            unmet,
+            usage: None,
+        })
+    };
+    run().unwrap_or_else(|e| failure(&e))
 }
 
 /// The run looks at the request itself with every batch of rows; this is for when it waits for a
@@ -355,13 +434,13 @@ pub fn classify(e: &anyhow::Error) -> Class {
     if has(&["PARTIAL_PUBLISH", "outputs were published"]) {
         return Class::Unsure;
     }
-    if has(&["SCD2_BUSY", "KEY_MAP_BUSY", "SEND_BUSY"]) {
+    if has(&["SCD2_BUSY", "KEY_MAP_BUSY", "SEND_BUSY", "NO_TOKEN:"]) {
         return Class::Machine;
     }
     if has(&["Resources exhausted", "ResourcesExhausted", "out of memory"]) {
         return Class::Resource;
     }
-    if has(&["KEY_TYPE_MISMATCH", "UNION_", "JOIN_CARDINALITY_UNCHECKED", "UNMAPPED_COLUMNS", "KEY_MAP_CHANGED", "LOGIN_REFUSED", "WRONG_SERVER", "SEND_NOT_ACCEPTED", "REPLACE_TOO_WIDE",
+    if has(&["KEY_TYPE_MISMATCH", "UNION_", "JOIN_CARDINALITY_UNCHECKED", "UNMAPPED_COLUMNS", "KEY_MAP_CHANGED", "LOGIN_REFUSED", "WRONG_SERVER", "SEND_NOT_ACCEPTED", "TOKEN_REFUSED", "REPLACE_TOO_WIDE",
         "authentication failed"])
         || e.chain().any(|c| c.is::<IrError>())
     {
@@ -373,7 +452,7 @@ pub fn classify(e: &anyhow::Error) -> Class {
         "INVALID_", "CSV_PARSE_ERROR", "COPYBOOK_", "COLUMN_COUNT_MISMATCH", "LOOKUP_MISS", "RANGE_OVERLAP", "SCD2_",
         "FSM_MAX_STEPS", "BAD_TARGET_ROW", "UNKNOWN_RECORD_TYPE", "RECORD_TOO_", "WRONG_COUNT", "TRAILER_", "NO_HEADER", "PIVOT_",
         "KEY_", "XML_PARSE_ERROR", "JSON_PARSE_ERROR", "SEVERAL_VALUES", "NOT_A_SINGLE_VALUE", "ROWS_NOT_FOUND",
-        "CHECK_FAILED", "EMPTY_FILE", "MISSING_COLUMN", "WRONG_FILE", "INCOMPLETE_FILE", "SOAP_FAULT", "NOT_SOAP", "SEND_UNKNOWN", "SEND_REFUSED", "EXCEL_CANNOT_HOLD",
+        "CHECK_FAILED", "STOPPED_BY_RULE", "EMPTY_FILE", "MISSING_COLUMN", "WRONG_FILE", "INCOMPLETE_FILE", "SOAP_FAULT", "NOT_SOAP", "SEND_UNKNOWN", "SEND_REFUSED", "EXCEL_CANNOT_HOLD",
     ]) {
         return Class::Data;
     }
@@ -448,7 +527,7 @@ fn command(script: &Script, log: &Path, repeatable: bool, timeout: Option<Durati
             Err((class, why)) => return Ok(Outcome::failed(class, [why, &place].join(". ").trim_end_matches('.').to_string())),
         };
         let Some(why) = problem(status) else {
-            return Ok(Outcome::Done { rows: None, run_id: None, audit: None, message: kept.then_some(place), nodes: Vec::new(), unmet: Vec::new() });
+            return Ok(Outcome::Done { rows: None, run_id: None, audit: None, message: kept.then_some(place), nodes: Vec::new(), unmet: Vec::new(), usage: None });
         };
         let class = if repeatable || status.code() == Some(TRY_AGAIN) { Class::Machine } else { Class::Command };
         let said = err.or(out).unwrap_or_else(|| "the command printed nothing".into());
@@ -585,7 +664,7 @@ pub fn finished(v: &Value) -> Option<Outcome> {
     let message = v["message"].as_str().map(String::from);
     match v["status"].as_str().unwrap_or_default() {
         "done" | "ok" | "success" | "succeeded" | "completed" => {
-            Some(Outcome::Done { rows: v["rows"].as_i64(), run_id: None, audit: None, message, nodes: Vec::new(), unmet: Vec::new() })
+            Some(Outcome::Done { rows: v["rows"].as_i64(), run_id: None, audit: None, message, nodes: Vec::new(), unmet: Vec::new(), usage: None })
         }
         "failed" | "error" | "rejected" => {
             Some(Outcome::failed(Class::Data, format!("The other side says it failed: {}", message.unwrap_or_else(|| json!(v).to_string()))))
@@ -634,6 +713,8 @@ mod tests {
         assert_eq!(c("SCD2_BUSY: another run has used it"), Class::Machine);
         assert_eq!(c("SCD2_RERUN_INCOMPLETE: 5 of the 9 keys"), Class::Data);
         assert_eq!(c("something else"), Class::Unknown);
+        assert_eq!(c("connection 'crm': TOKEN_REFUSED: https://x/token gives no token: invalid_client"), Class::Config);
+        assert_eq!(c("NO_TOKEN: https://x/token gives no token now: the server answers 503"), Class::Machine);
         let io = |k| classify(&anyhow::Error::from(std::io::Error::from(k)).context("reading"));
         assert_eq!(io(std::io::ErrorKind::NotFound), Class::Config);
         assert_eq!(io(std::io::ErrorKind::Interrupted), Class::Machine);

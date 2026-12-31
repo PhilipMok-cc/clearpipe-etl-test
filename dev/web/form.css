@@ -82,8 +82,3 @@ dialog.cp-large { width: min(1200px, calc(100vw - 48px)); max-width: none; }
 .grid-edit td button { width: 30px; height: 30px; padding: 0; margin: 0; }
 
 /* The tables of a database. */
-.set-found { max-height: 46vh; min-height: 120px; overflow: auto; margin: 10px 0; }
-.set-found button { display: block; width: 100%; padding: 6px 10px; border: 0; background: none; text-align: start; font: 13px var(--mono, monospace); overflow-wrap: anywhere; }
-.set-found button:hover, .set-found button:focus-visible { background: #1c2a44; }
-.set-found small { color: #a9b8ce; }
-.set-found p { margin: 8px 10px; }

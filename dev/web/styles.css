@@ -388,6 +388,7 @@ kbd {
 .zoom-label { font-size: 11px; font-family: var(--mono); color: var(--muted); min-width: 40px; text-align: center; }
 
 .parse-banner {
+  white-space: pre-wrap;
   position: absolute;
   top: 46px;
   left: 10px;
@@ -2011,3 +2012,5 @@ button.badge {
 .test-x { padding: 0 5px; border: 0; background: none; color: var(--muted); font-size: 14px; cursor: pointer; }
 .test-x:hover, .test-x:focus-visible { color: #fca5a5; }
 .test-tick { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
+
+.muted a { color: var(--accent); }

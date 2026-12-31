@@ -20,7 +20,7 @@ use mysql_async::{Column, Conn, OptsBuilder, Params, Row, SslOpts, Value as Raw}
 use crate::rules::{Charset, EmptyKeys, Limit, TableRules, TextUnit, TimeRange};
 use crate::db::{
     compare_columns, create_table, declared_type, exact, tab_text, BoundSql, Holds, Rows, TableWrite, TargetColumn, TypeNames, Value,
-    WriteMode, Written,
+    Missing, WriteMode, Written,
 };
 
 const LOAD: &str = "_clearpipe_load";
@@ -55,6 +55,8 @@ pub(crate) fn placeholder(t: &FieldType) -> String {
         FieldType::Date => "CAST(? AS DATE)".to_string(),
         FieldType::Timestamp => "CAST(? AS DATETIME(6))".to_string(),
         FieldType::Decimal { precision, scale } => format!("CAST(? AS DECIMAL({precision}, {scale}))"),
+        // Older servers have no CAST to DOUBLE.
+        FieldType::Double => "(? + 0e0)".to_string(),
     }
 }
 
@@ -72,11 +74,7 @@ fn same(a: &str, b: &str) -> bool {
 impl Session {
     pub(crate) async fn connect(c: &Connection, timezone: &str) -> Result<Self> {
         let at = format!("connection '{}' ({}:{}/{})", c.name, c.host, c.port, c.database);
-        let password = std::env::var(&c.password_env).ok();
-        let missing = match password {
-            Some(_) => String::new(),
-            None => format!("; environment variable {} is not set", c.password_env),
-        };
+        let (password, missing) = crate::secrets::password(&c.password_env);
         let mut opts = OptsBuilder::default()
             .ip_or_hostname(c.host.clone())
             .tcp_port(c.port)
@@ -139,6 +137,13 @@ impl Session {
     pub(crate) async fn query_columns(&mut self, q: &BoundSql) -> Result<Vec<String>> {
         let s = self.conn.prep(&q.sql).await.map_err(explain)?;
         Ok(s.columns().iter().map(|c| c.name_str().into_owned()).collect())
+    }
+
+    /// MySQL compares JSON with a text as if the text were a JSON string, so nothing is ever equal.
+    pub(crate) async fn json_columns(&mut self, q: &BoundSql) -> Result<Vec<String>> {
+        let s = self.conn.prep(&q.sql).await.map_err(explain)?;
+        let json = |c: &&Column| c.column_type() == ColumnType::MYSQL_TYPE_JSON;
+        Ok(s.columns().iter().filter(json).map(|c| c.name_str().into_owned()).collect())
     }
 
     pub(crate) async fn read_query(
@@ -262,7 +267,7 @@ impl Session {
             // Deletes nothing, but the server checks what this user may do.
             self.run(&format!("EXPLAIN DELETE FROM {} WHERE 1 = 0", quote_table(&w.table))).await?;
         }
-        if w.mode == WriteMode::Merge {
+        if w.goes_by_key() {
             let is_key = |cols: &str| {
                 let cols: Vec<&str> = cols.split('\n').collect();
                 cols.len() == w.keys.len() && w.keys.iter().all(|k| cols.iter().any(|c| same(c, k)))
@@ -270,7 +275,8 @@ impl Session {
             if !unique.iter().any(|(_, cols)| is_key(cols)) {
                 let cols: Vec<String> = w.keys.iter().map(|k| quote(k)).collect();
                 bail!(
-                    "merge needs a primary key or unique index on exactly ({}), for example: ALTER TABLE {} ADD UNIQUE ({})",
+                    "{} needs a primary key or unique index on exactly ({}), for example: ALTER TABLE {} ADD UNIQUE ({})",
+                    w.mode.name(),
                     w.keys.join(", "),
                     quote_table(&w.table),
                     cols.join(", ")
@@ -302,6 +308,7 @@ impl Session {
         let columns = list.join(", ");
         method += if self.may_load { "LOAD DATA" } else { "INSERT" };
         let rows;
+        let mut missing = None;
         if w.mode.by_key() {
             self.run(&format!("CREATE TEMPORARY TABLE {LOAD} AS SELECT {columns} FROM {table} LIMIT 0")).await?;
             let sent = self.load(LOAD, &columns, &kept, batches).await?;
@@ -313,8 +320,8 @@ impl Session {
                     self.conn.affected_rows()
                 }
                 _ => {
-                    self.merge(w, schema, &table, &list).await?;
-                    method += " + merge";
+                    missing = self.merge(w, schema, &table, &list).await?;
+                    method += if w.mode == WriteMode::Update { " + UPDATE" } else { " + merge" };
                     sent
                 }
             };
@@ -322,12 +329,12 @@ impl Session {
         } else {
             rows = self.load(&table, &columns, &kept, batches).await?;
         }
-        Ok(Written { rows, method })
+        Ok(Written { rows, method, missing })
     }
 
-    /// Update rows that differ, then insert the missing ones. `ON DUPLICATE KEY UPDATE` would also
+    /// Update rows that differ, then insert the missing ones, or count them for an update. `ON DUPLICATE KEY UPDATE` would also
     /// act on any other unique index and change the wrong row.
-    async fn merge(&mut self, w: &TableWrite, schema: &Schema, table: &str, list: &[String]) -> Result<()> {
+    async fn merge(&mut self, w: &TableWrite, schema: &Schema, table: &str, list: &[String]) -> Result<Option<Missing>> {
         let keys: Vec<String> = w.keys.iter().map(|k| quote(k)).collect();
         // The input has been checked, but the server may treat 'a' and 'A' as one key.
         let twice: Option<Row> = self
@@ -352,6 +359,21 @@ impl Session {
             .filter(|(f, _)| !w.keys.contains(f.name()))
             .map(|(_, q)| q)
             .collect();
+        let mut missing = None;
+        if w.mode == WriteMode::Update {
+            let shown = keys.iter().map(|k| format!("CAST(l.{k} AS CHAR)")).collect::<Vec<_>>().join(", ");
+            // Before the update, and with locks: otherwise the server answers with the rows of when the
+            // transaction began.
+            let found: Option<(u64, Option<String>)> = self
+                .conn
+                .query_first(format!(
+                    "SELECT COUNT(*), MIN(CONCAT_WS(', ', {shown})) FROM {LOAD} l LEFT JOIN {table} t ON {on} WHERE t.{} IS NULL FOR UPDATE",
+                    keys[0]
+                ))
+                .await
+                .map_err(explain)?;
+            missing = found.and_then(|(n, key)| Missing::of(n, key.unwrap_or_default()));
+        }
         if !rest.is_empty() {
             let set: Vec<String> = rest.iter().map(|c| format!("t.{c} = l.{c}")).collect();
             // Byte by byte: a change of case or accent is a change too.
@@ -364,6 +386,9 @@ impl Session {
             ))
             .await?;
         }
+        if w.mode == WriteMode::Update {
+            return Ok(missing);
+        }
         let from: Vec<String> = list.iter().map(|c| format!("l.{c}")).collect();
         self.run(&format!(
             "INSERT INTO {table} ({}) SELECT {} FROM {LOAD} l LEFT JOIN {table} t ON {on} WHERE t.{} IS NULL",
@@ -371,7 +396,8 @@ impl Session {
             from.join(", "),
             keys[0]
         ))
-        .await
+        .await?;
+        Ok(None)
     }
 
     async fn load(

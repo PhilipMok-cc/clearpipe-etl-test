@@ -5,6 +5,7 @@ use regex::Regex;
 
 use crate::compiler::{known_stage_columns, PipelineIR, StageKind};
 use crate::floats::{in_rounding, makes_float};
+use crate::{ColumnSpec, FieldType};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LintSeverity {
@@ -42,6 +43,22 @@ fn float_amount(stage: String, number: &str) -> LintDiagnostic {
         message: format!("{what} makes this a floating-point number before it is rounded, so the last cent may be wrong"),
         suggestion: format!("write {write}; for a model formula, say so with TO_FLOAT(x)"),
     }
+}
+
+/// A column of floating-point numbers with the name of an amount, which could lose a cent.
+fn amount_as_double(stage: String, c: &str, t: &FieldType) -> Option<LintDiagnostic> {
+    const AMOUNTS: [&str; 10] = ["amt", "amount", "amounts", "balance", "bal", "principal", "payment", "fee", "cost", "price"];
+    const RATES: [&str; 9] = ["rate", "ratio", "pct", "percent", "percentage", "weight", "share", "factor", "score"];
+    let name = c.to_lowercase();
+    let has = |words: &[&str]| name.split(|c: char| !c.is_alphanumeric()).any(|w| words.contains(&w));
+    let amount = has(&AMOUNTS) || ["\u{91d1}\u{984d}", "\u{9918}\u{984d}", "\u{7d50}\u{9918}"].iter().any(|w| c.contains(w));
+    (*t == FieldType::Double && amount && !has(&RATES)).then(|| LintDiagnostic {
+        code: "FS-LINT-010".to_string(),
+        severity: LintSeverity::Warning,
+        stage,
+        message: format!("'{c}' looks like an amount, and a double is not exact: totals can be off by a cent"),
+        suggestion: "use decimal(18, 2) or the like; double is for rates and the results of models".to_string(),
+    })
 }
 
 /// Run static banking compliance checks across a compiled `PipelineIR`.
@@ -99,6 +116,45 @@ pub fn lint_pipeline(ir: &PipelineIR) -> Vec<LintDiagnostic> {
             continue;
         };
 
+        let given: Vec<&ColumnSpec> = match &node.kind {
+            StageKind::SourceFormat { format, .. } => format.columns().collect(),
+            StageKind::SourceCsv { schema, .. }
+            | StageKind::SourceParquet { schema, .. }
+            | StageKind::SourceDb { schema, .. }
+            | StageKind::SourceTree { schema, .. }
+            | StageKind::SourceExcel { schema, .. }
+            | StageKind::SourceFixed { schema, .. } => schema.iter().collect(),
+            _ => Vec::new(),
+        };
+        diags.extend(given.iter().filter_map(|c| amount_as_double(stage_id.clone(), &c.name, &c.field_type)));
+
+        let doubles: HashSet<&str> = given.iter().filter(|c| c.field_type == FieldType::Double).map(|c| c.name.as_str()).collect();
+        let mut read: Vec<(&str, &str, &str)> = Vec::new();
+        if let StageKind::SourceFormat { format, .. } = &node.kind {
+            read.extend(format.versions.iter().flat_map(|v| v.expressions().map(|(column, sql)| (v.path.as_str(), column, sql))));
+        }
+        read.extend(node.rules.iter().flat_map(|r| r.expressions().map(|(column, sql)| (r.path.as_str(), column, sql))));
+        for (path, column, sql) in read {
+            if float_cast_re.is_match(sql) && !doubles.contains(column) {
+                diags.push(LintDiagnostic {
+                    code: "FS-LINT-001".to_string(),
+                    severity: LintSeverity::Error,
+                    stage: format!("{stage_id}, {path}, {column}"),
+                    message: "forbidden floating-point CAST in a format file".to_string(),
+                    suggestion: "use DECIMAL(p, s) for amounts; for the steps of a model formula, use TO_FLOAT(x)".to_string(),
+                });
+            }
+            if unqual_time_re.is_match(sql) {
+                diags.push(LintDiagnostic {
+                    code: "FS-LINT-003".to_string(),
+                    severity: LintSeverity::Warning,
+                    stage: format!("{stage_id}, {path}, {column}"),
+                    message: "wall-clock function in a format file gives other values on a rerun".to_string(),
+                    suggestion: if node.rules.is_some() { "compare with a date column of the data" } else { "use file.biz_date, from the name of the file" }.to_string(),
+                });
+            }
+        }
+
         match &node.kind {
             StageKind::TransformWaterfall { supply, demand, links, supply_key, demand_key, passes, .. } => {
                 let cols = known.get_or_insert_with(|| known_stage_columns(ir));
@@ -137,26 +193,6 @@ pub fn lint_pipeline(ir: &PipelineIR) -> Vec<LintDiagnostic> {
                             message: m,
                             suggestion: "write the reason into the 'note' cell of that row".to_string(),
                         });
-                    }
-                    for (column, sql) in v.expressions() {
-                        if float_cast_re.is_match(sql) {
-                            diags.push(LintDiagnostic {
-                                code: "FS-LINT-001".to_string(),
-                                severity: LintSeverity::Error,
-                                stage: format!("{stage_id}, {}, {column}", v.path),
-                                message: "forbidden floating-point CAST in a format file".to_string(),
-                                suggestion: "use DECIMAL(p, s) for amounts; for the steps of a model formula, use TO_FLOAT(x)".to_string(),
-                            });
-                        }
-                        if unqual_time_re.is_match(sql) {
-                            diags.push(LintDiagnostic {
-                                code: "FS-LINT-003".to_string(),
-                                severity: LintSeverity::Warning,
-                                stage: format!("{stage_id}, {}, {column}", v.path),
-                                message: "wall-clock function in a format file gives other values on a rerun".to_string(),
-                                suggestion: "use file.biz_date, from the name of the file".to_string(),
-                            });
-                        }
                     }
                 }
             }
@@ -252,7 +288,8 @@ pub fn lint_pipeline(ir: &PipelineIR) -> Vec<LintDiagnostic> {
                     for row in &out.mapping {
                         let at = || format!("{stage_id}.{}.{}", out.port, row.target);
                         diags.extend(in_rounding(&row.expr, &floats).map(|n| float_amount(at(), &n)));
-                        if float_cast_re.is_match(&row.expr) {
+                        diags.extend(amount_as_double(at(), &row.target, &row.field_type));
+                        if float_cast_re.is_match(&row.expr) && row.field_type != FieldType::Double {
                             diags.push(LintDiagnostic {
                                 code: "FS-LINT-001".to_string(),
                                 severity: LintSeverity::Error,

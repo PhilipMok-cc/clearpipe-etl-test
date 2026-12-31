@@ -184,11 +184,11 @@ fn read_one(path: &Path, spec: &CsvKindsSpec, counts: &mut SourceCounts, sink: &
                 }
                 trailers[k] += 1;
                 if !own.columns.is_empty() {
-                    let text = |f: &str| ParsedCell::String(Some(f.trim()).filter(|t| !is_null(t)).map(String::from));
+                    let text = |f: &str| ParsedCell::String(spec.format.text(f).map(String::from));
                     let mut cells: Vec<ParsedCell> = line.iter().take(own.columns.len()).map(text).collect();
                     let without = own.carry.iter().find(|c| current[c.kind].is_none());
                     for c in &own.carry {
-                        let from = current[c.kind].as_ref().and_then(|l| l.get(c.column)).map(str::trim).filter(|t| !is_null(t));
+                        let from = current[c.kind].as_ref().and_then(|l| l.get(c.column)).and_then(|t| spec.format.text(t));
                         let missing = || parse_value(None, &c.spec, None);
                         // A value that cannot be read is told about where it stands.
                         cells.push(parse_value(from, &c.spec, c.pattern.as_ref()).or_else(|_| missing()).map_err(anyhow::Error::msg)?);

@@ -65,6 +65,7 @@ The following will be marked as `unclear` with reasons; no guessing will be perf
 - Tables written by other systems: tracking stops at that table
 - `SELECT *` reading a source without a specified `[schema]`, where that source was not written by this project
 - Pipelines with errors will have their names listed, but contents are not included
+- A pipeline that is only marked `unfinished` is included, and each thing still to be done is listed here. Its contents may change when it is finished
 
 If the type is unclear, it will be left blank. Most types are calculated from the pipeline; others are taken from the most recent execution.
 

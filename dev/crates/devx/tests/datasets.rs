@@ -64,7 +64,7 @@ async fn a_file_that_is_not_what_schema_says_stops_the_run() {
         ("name = \"string!\"", "column 'name' has no value in 1 rows"),
         ("name = \"string\"", "write '?' after its type"),
         ("amt = \"decimal(18, 1)\"", "column 'amt' is decimal(18, 2), not decimal(18, 1)"),
-        ("rate = \"decimal(9, 4)\"", "is a floating-point number, not decimal(9, 4)"),
+        ("rate = \"decimal(9, 4)\"", "is double, not decimal(9, 4)"),
     ] {
         for statistics in [true, false] {
             let (j, dir) = copy(&format!("[schema]\n{schema}"));
@@ -165,7 +165,8 @@ impl Project {
 
     async fn run(&self, id: &str, values: &[(&str, &str)]) -> anyhow::Result<engine::RunSummary> {
         let p = self.compile(id)?;
-        engine::run_pipeline_with_config(&p, &self.resolved(&p, values), &engine::EngineConfig::default()).await
+        let resolved = engine::with_remembered(&p, self.resolved(&p, values))?;
+        engine::run_pipeline_with_config(&p, &resolved, &engine::EngineConfig::default()).await
     }
 
     async fn error(&self, id: &str, values: &[(&str, &str)]) -> String {
@@ -299,6 +300,69 @@ fn settings_that_do_not_fit_together_are_refused() {
     check(DAY, "sink.file", "input = \"src\"\ndatasett = \"risk.other\"\nuri = \"a.csv\"", "unknown setting 'datasett'");
 }
 
+/// A list of all pipelines keeps what it finds out about the pipelines above each one. What it
+/// then says must be what each pipeline says by itself, in whatever order they are compiled, also
+/// when pipelines read each other in a circle.
+#[test]
+fn remembered_answers_are_those_of_each_pipeline_alone() {
+    let p = Project::new("");
+    let source = "~~~~toml node\nid = \"f\"\ntype = \"source.file\"\nuri = \"$ROOT/in.csv\"\n[schema]\nk = \"string\"\nname = \"string pii\"\nv = \"decimal(18, 2)\"\n~~~~\n\n";
+    let pipe = |id: &str, reads: &[&str], writes: &str| {
+        let mut body = source.to_string();
+        for (n, r) in reads.iter().enumerate() {
+            body += &format!("~~~~toml node\nid = \"s{n}\"\ntype = \"source.file\"\ndataset = \"c.{r}\"\ndate = \"previous\"\n~~~~\n\n");
+        }
+        let input = if reads.is_empty() { "f" } else { "s0" };
+        body += &format!("~~~~toml node\nid = \"out\"\ntype = \"sink.file\"\ninput = \"{input}\"\ndataset = \"c.{writes}\"\n~~~~\n");
+        p.pipe(id, DAY, &body);
+    };
+    // a, b and c in a circle; d reads all of them; e to k in a row.
+    pipe("a", &["z"], "x");
+    pipe("b", &["x"], "y");
+    pipe("c", &["y"], "z");
+    pipe("d", &["x", "y", "z"], "w");
+    pipe("e", &[], "r0");
+    for (n, id) in ["g", "h", "i", "j", "k"].iter().enumerate() {
+        pipe(id, &[&format!("r{n}"), "w"], &format!("r{}", n + 1));
+    }
+    let ids = ["a", "b", "c", "d", "e", "g", "h", "i", "j", "k"];
+    let said = |id: &str| {
+        let ir = p.compile(id).unwrap();
+        let mut all: Vec<String> = ir.stages.values().map(|s| format!("{} {:?}", s.id, s.dataset)).collect();
+        all.sort();
+        all.join("\n")
+    };
+    let alone: Vec<String> = ids.iter().map(|id| said(id)).collect();
+    assert!(alone[9].contains("name") && alone[3].contains("pii"), "the rows above are known: {}", alone[9]);
+    for order in [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [9, 8, 7, 6, 5, 4, 3, 2, 1, 0], [3, 9, 1, 5, 0, 8, 2, 6, 4, 7]] {
+        let together: Vec<(usize, String)> = ir::dataset::remember(|| order.iter().map(|&n| (n, said(ids[n]))).collect());
+        for (n, text) in together {
+            assert_eq!(text, alone[n], "{} in the order {order:?}", ids[n]);
+        }
+    }
+    // Nothing stays behind: a changed file is seen at once.
+    pipe("e", &[], "other");
+    assert!(p.compile("g").is_err(), "nothing writes c.r0 any more");
+}
+
+/// One run with a wrong year must not cost the history of a dataset.
+#[tokio::test]
+async fn a_day_in_the_future_deletes_nothing() {
+    let p = Project::new("[dataset]\nkeep = \"7d\"\n");
+    p.writer(DAY, "");
+    let day = |before: u64| (chrono::Local::now().date_naive() - chrono::Days::new(before)).to_string();
+    let file = |day: &str| format!("{}.parquet", day.replace('-', ""));
+    for d in [day(20), day(3), day(1)] {
+        p.run("w", &[("biz_date", &d)]).await.unwrap();
+    }
+    assert_eq!(p.files(), vec![file(&day(3)), file(&day(1))], "twenty days ago is too old");
+    p.run("w", &[("biz_date", "2099-12-01")]).await.unwrap();
+    assert_eq!(p.files(), vec![file(&day(3)), file(&day(1)), "20991201.parquet".to_string()]);
+    // The days go on from the real ones.
+    p.run("w", &[("biz_date", &day(0))]).await.unwrap();
+    assert_eq!(p.files(), vec![file(&day(3)), file(&day(1)), file(&day(0)), "20991201.parquet".to_string()]);
+}
+
 #[tokio::test]
 async fn old_days_are_deleted_only_when_asked() {
     for (settings, left) in [
@@ -317,6 +381,95 @@ async fn old_days_are_deleted_only_when_asked() {
     }
     let e = ir::ProjectDefaults::load_from_dir(Project::new("[dataset]\nkeep = \"3 months\"\n").dir.path()).unwrap_err();
     assert!(e.to_string().contains("\"90d\""), "{e}");
+}
+
+/// Four groups of sources, each with its own date, in one pipeline.
+#[tokio::test]
+async fn each_source_reads_the_day_it_asks_for() {
+    let p = Project::new("[defaults]\ncalendar = \"hkg\"\n");
+    fs::create_dir(p.dir.path().join("calendars")).unwrap();
+    fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../demo/calendars/hkg.toml"), p.dir.path().join("calendars/hkg.toml")).unwrap();
+    let head = "[params]\nbiz_date = { type = \"date\", required = true }\nlast_day = { type = \"date\", default = \"previous\" }\nmonth_end = { type = \"date\", default = \"last_month_end_business\" }\n";
+    p.writer(DAY, "");
+    // 31 May 2026 is a Sunday, 19 June a holiday.
+    for (day, bal) in [("2026-05-28", "28"), ("2026-05-29", "29"), ("2026-06-18", "18"), ("2026-06-22", "22")] {
+        fs::write(p.dir.path().join("cust.csv"), format!("cust_id,name,bal\nC1,Ann,{bal}\n")).unwrap();
+        p.run("w", &[("biz_date", day)]).await.unwrap();
+    }
+    let read = |id: &str, date: &str| node(id, "source.file", &format!("dataset = \"risk.customer\"\n{date}"));
+    let sql = "sql = \"SELECT a.bal AS today, b.bal AS last_day, c.bal AS month_end, d.bal AS before_it, $month_end AS day FROM a JOIN b ON b.cust_id = a.cust_id JOIN c ON c.cust_id = a.cust_id JOIN d ON d.cust_id = a.cust_id\"\n[inputs]\na = \"a\"\nb = \"b\"\nc = \"c\"\nd = \"d\"";
+    let body = read("a", "") + &read("b", "date = \"previous\"") + &read("c", "date = \"${param.month_end}\"") + &read("d", "date = \"last_month_end_business - 1\"")
+        + &node("q", "transform.sql", sql)
+        + &node("o", "sink.file", "input = \"q\"\nuri = \"$ROOT/out_${param.month_end}_${sys.last_month_end_calendar}.csv\"");
+    p.pipe("four", head, &body);
+    p.run("four", &[("biz_date", "2026-06-22")]).await.unwrap();
+    assert_eq!(p.read("out_20260529_20260531.csv"), "today,last_day,month_end,before_it,day\n22.00,18.00,29.00,28.00,2026-05-29\n");
+    // Another day can still be given, also in words.
+    let ir = p.compile("four").unwrap();
+    let day = |given: &str| p.resolved(&ir, &[("biz_date", "2026-06-22"), ("month_end", given)]).params["month_end"].value.clone();
+    assert_eq!([day("2026-04-30"), day("last_month_end_calendar - 1d")], ["2026-04-30", "2026-05-30"]);
+
+    // The calendar is needed only by those who ask.
+    let resolve = |id: &str| {
+        let ir = p.compile(id).unwrap();
+        ir::resolve_params(p.dir.path(), &ir.param_sets, &ir.params, "dev", &[("biz_date".to_string(), "2031-06-20".to_string())].into(), None)
+    };
+    assert!(resolve("w").is_ok());
+    assert!(resolve("four").unwrap_err().to_string().contains("does not have 2031"));
+    p.pipe("wrong", "[params]\nd = { type = \"date\", default = \"last_month_end\" }\n", &(source() + &node("o", "sink.file", "input = \"src\"\nuri = \"$ROOT/o.csv\"")));
+    let e = p.compile("wrong").unwrap_err().to_string();
+    assert!(e.contains("last_month_end_business") && e.contains("last_month_end_calendar"), "{e}");
+}
+
+#[tokio::test]
+async fn a_prefix_has_its_own_folder_and_time_to_keep() {
+    let p = Project::new("[dataset]\nkeep = \"7d\"\n");
+    let clear = |text: &str| fs::write(p.dir.path().join("clearpipe.toml"), text).unwrap();
+    p.writer(DAY, "").reader("r", DAY, "");
+    p.pipe("t", DAY, &(source() + &node("out", "sink.file", "input = \"src\"\ndataset = \"tmp.step\"")));
+    p.run("w", &[("biz_date", "2026-12-21")]).await.unwrap();
+
+    // The older day stays where it was: that is said, and nothing reads past it silently.
+    clear("[dataset]\nkeep = \"7d\"\n[dataset.risk]\ndir = \"archive\"\nkeep = \"forever\"\n");
+    let e = p.error("r", &[("biz_date", "2026-12-21")]).await;
+    assert!(e.contains("DATASET_DAY_MISSING") && e.contains("1 days are still in") && e.contains("archive"), "{e}");
+    assert!(ask(&p, "SELECT * FROM risk.customer", 9).await.unwrap_err().to_string().contains("are still in"));
+    let s = p.run("w", &[]).await.unwrap();
+    assert!(s.warnings.iter().any(|w| w.contains("move them to")), "{:?}", s.warnings);
+    assert!(p.dir.path().join("archive/dev/risk/customer/20261222.parquet").exists());
+    assert!(ask(&p, "SELECT * FROM risk.customer", 9).await.unwrap().notes.iter().any(|n| n.contains("are still in")));
+
+    // From one folder of its own to the next, which clearpipe.toml no longer names.
+    fs::rename(p.dir.path().join("datasets/dev/risk/customer/20261221.parquet"), p.dir.path().join("archive/dev/risk/customer/20261221.parquet")).unwrap();
+    assert!(p.run("w", &[]).await.unwrap().warnings.is_empty());
+    clear("[dataset]\nkeep = \"7d\"\n[dataset.risk]\ndir = \"archive2\"\nkeep = \"forever\"\n");
+    let e = p.error("r", &[]).await;
+    assert!(e.contains("2 days are still in") && e.contains("archive2"), "{e}");
+    fs::rename(p.dir.path().join("archive"), p.dir.path().join("archive2")).unwrap();
+    p.run("r", &[]).await.unwrap();
+
+    for id in ["w", "t"] {
+        for day in ["2026-01-02", "2026-12-22"] {
+            p.run(id, &[("biz_date", day)]).await.unwrap();
+        }
+    }
+    let days = |f: &str| engine::dataset_days(&p.dir.path().join(f)).unwrap().into_iter().map(|d| d.day).collect::<Vec<_>>();
+    assert_eq!(days("archive2/dev/risk/customer"), ["20260102", "20261221", "20261222"]);
+    assert_eq!(days("datasets/dev/tmp/step"), ["20261222"]);
+    let defaults = ir::ProjectDefaults::load_from_dir(p.dir.path()).unwrap();
+    let all = engine::query::list_datasets(&engine::query::Datasets { root: p.dir.path(), defaults: &defaults, env: "dev", personal: Default::default() }).unwrap();
+    assert_eq!(all.iter().map(|d| (d.name.as_str(), d.days.len(), d.left_behind.len())).collect::<Vec<_>>(), [("risk.customer", 3, 0), ("tmp.step", 1, 0)]);
+    let a = ask(&p, "SELECT count(*) FROM risk.customer a JOIN tmp.step b ON a.cust_id = b.cust_id AND a._biz_date = b._biz_date", 9).await.unwrap();
+    assert_eq!(cells(&a), "2");
+
+    // A folder that needs a parameter matters only to those who use it.
+    clear("[dataset.risk]\ndir = \"${env.archive}/x\"\n");
+    p.run("t", &[]).await.unwrap();
+    assert!(p.run("w", &[]).await.is_err());
+    for (text, wanted) in [("[dataset.Risk]\ndir = \"a\"\n", "lower-case"), ("[dataset.risk]\ndirr = \"a\"\n", "[dataset.risk] has no setting 'dirr'"), ("[dataset.risk]\nkeep = 7\n", "forever")] {
+        clear(text);
+        assert!(ir::ProjectDefaults::load_from_dir(p.dir.path()).unwrap_err().to_string().contains(wanted), "{text}");
+    }
 }
 
 async fn ask(p: &Project, sql: &str, rows: usize) -> anyhow::Result<engine::query::Answer> {
@@ -425,4 +578,127 @@ async fn sql_changes_nothing_and_says_what_is_wrong() {
         let e = format!("{:#}", ask(&p, sql, 9).await.map(|a| cells(&a)).expect_err(sql));
         assert!(e.contains(wanted), "{sql}: {e}");
     }
+}
+
+/// A pipeline that loads the orders after the last time that it saw, and keeps the new last time.
+fn increment(p: &Project, first: &str, more: &str) {
+    let head = format!("[params]\nbiz_date = {{ type = \"date\", default = \"2026-12-22\" }}\nregion = {{ type = \"string\", default = \"HK\" }}\nlast_ts = {{ type = \"timestamp\", from = \"state.orders.last_ts\"{first} }}\n");
+    let sql = |id: &str, q: &str| format!("~~~~toml node\nid = \"{id}\"\ntype = \"transform.sql\"\nsql = \"{q}\"\n[inputs]\no = \"o\"\n~~~~\n\n");
+    let body = node("o", "source.file", "uri = \"$ROOT/orders.csv\"\n[schema]\nid = \"int\"\nts = \"timestamp\"")
+        + &sql("new", "SELECT id FROM o WHERE ts > $last_ts AND ts < CAST($biz_date AS TIMESTAMP) + INTERVAL '1 day' ORDER BY id")
+        + &sql("last", "SELECT COALESCE(max(ts), $last_ts) AS last_ts, count(*) AS n FROM o WHERE ts > $last_ts AND ts < CAST($biz_date AS TIMESTAMP) + INTERVAL '1 day'")
+        + &node("out", "sink.file", "input = \"new\"\nuri = \"$ROOT/new_${param.region}_${param.biz_date}.csv\"")
+        + &node("keep", "sink.file", &format!("input = \"last\"\ndataset = \"state.orders\"{more}"));
+    p.pipe("inc", &head, &body);
+}
+
+const FIRST: &str = ", default = \"2020-01-01 00:00:00\"";
+
+#[tokio::test]
+async fn a_parameter_takes_what_an_earlier_day_left() {
+    let p = Project::new("");
+    fs::write(p.dir.path().join("orders.csv"), "id,ts\n1,2026-12-21 09:00:00\n2,2026-12-22 10:00:00.123456\n3,2026-12-24 11:00:00\n").unwrap();
+    increment(&p, FIRST, "");
+    let day = |d: &'static str| [("biz_date", d)];
+    let read = |d: &str| p.read(&format!("new_HK_{d}.csv")).replace("id\n", "").replace('\n', " ");
+    for (d, new) in [("2026-12-21", "1 "), ("2026-12-22", "2 "), ("2026-12-23", ""), ("2026-12-24", "3 ")] {
+        p.run("inc", &day(d)).await.unwrap();
+        assert_eq!(read(&d.replace('-', "")), new, "{d}");
+    }
+    // An old day again: neither its own value nor that of a newer day.
+    let (before, kept) = (read("20261222"), p.dir.path().join("datasets/dev/state/orders/20261222.parquet"));
+    p.run("inc", &day("2026-12-22")).await.unwrap();
+    assert_eq!(read("20261222"), before);
+    // The day before is not there, so the newest one before it counts, to the microsecond.
+    p.run("inc", &day("2026-12-28")).await.unwrap();
+    let ir = p.compile("inc").unwrap();
+    let value = |d: &'static str| engine::with_remembered(&ir, p.resolved(&ir, &day(d))).unwrap().params["last_ts"].clone();
+    assert_eq!(value("2026-12-23").value, "2026-12-22 10:00:00.123456");
+    assert_eq!(value("2026-12-23").source.to_string(), "dataset:state.orders 20261222");
+    assert_eq!(value("2027-01-31").source.to_string(), "dataset:state.orders 20261228");
+    // Before the first day it is a first run.
+    assert_eq!(value("2026-12-21").source.to_string(), "default");
+    // What somebody gives comes first.
+    p.run("inc", &[("biz_date", "2026-12-24"), ("last_ts", "2026-12-21 00:00:00")]).await.unwrap();
+    assert_eq!(read("20261224"), "1 2 3 ");
+    // A run that fails leaves nothing for the next.
+    fs::remove_file(&kept).unwrap();
+    fs::write(p.dir.path().join("orders.csv"), "id,ts\nx,2026-12-22 10:00:00\n").unwrap();
+    p.run("inc", &day("2026-12-22")).await.unwrap_err();
+    assert!(!kept.exists());
+    // Nobody can start a run with the value left out.
+    let e = engine::run_pipeline_with_config(&ir, &p.resolved(&ir, &[]), &engine::EngineConfig::default()).await.unwrap_err();
+    assert!(e.to_string().contains("was not read"), "{e:#}");
+}
+
+#[tokio::test]
+async fn each_part_has_its_own_earlier_value() {
+    let p = Project::new("");
+    fs::write(p.dir.path().join("orders.csv"), "id,ts\n1,2026-12-21 09:00:00\n2,2026-12-22 10:00:00\n").unwrap();
+    increment(&p, &format!("{FIRST}, part = \"${{param.region}}\""), "\npart = \"${param.region}\"");
+    p.run("inc", &[("biz_date", "2026-12-21")]).await.unwrap();
+    p.run("inc", &[]).await.unwrap();
+    p.run("inc", &[("region", "JP")]).await.unwrap();
+    assert_eq!((p.read("new_HK_20261222.csv"), p.read("new_JP_20261222.csv")), ("id\n2\n".into(), "id\n1\n2\n".into()));
+    increment(&p, FIRST, "\npart = \"${param.region}\"");
+    let e = format!("{:#}", p.compile("inc").unwrap_err());
+    assert!(e.contains("name the part here too"), "{e}");
+}
+
+#[tokio::test]
+async fn an_earlier_value_that_cannot_be_right_stops_the_run() {
+    let p = Project::new("[dataset]\nkeep = \"30d\"\n");
+    fs::write(p.dir.path().join("orders.csv"), "id,ts\n1,2026-12-21 09:00:00\n").unwrap();
+    increment(&p, "", "");
+    let e = |values: &'static [(&'static str, &'static str)]| {
+        let p = &p;
+        async move {
+            let ir = p.compile("inc").unwrap();
+            format!("{:#}", engine::with_remembered(&ir, p.resolved(&ir, values)).unwrap_err())
+        }
+    };
+    // The first run has no value, and only a person can say which one is right.
+    assert!(e(&[]).await.contains("For the first run"));
+    let ir = p.compile("inc").unwrap();
+    let r = engine::with_remembered(&ir, p.resolved(&ir, &[("last_ts", "2020-01-01 00:00:00")])).unwrap();
+    engine::run_pipeline_with_config(&ir, &r, &engine::EngineConfig::default()).await.unwrap();
+    // Older days may have been deleted, so this need not be a first run.
+    increment(&p, FIRST, "");
+    assert!(e(&[("biz_date", "2026-12-01")]).await.contains("because of 'keep'"));
+
+    // Not one row, or no value in it.
+    let folder = p.dir.path().join("datasets/dev/state/orders");
+    let ts = |v: Vec<Option<i64>>| -> ArrayRef { Arc::new(TimestampMicrosecondArray::from(v)) };
+    for (rows, wanted) in [(vec![], "no row"), (vec![Some(1), Some(2)], "more than one row"), (vec![None], "is NULL")] {
+        parquet(&folder.join("20261222.parquet"), true, vec![("last_ts", ts(rows))]);
+        let e = e(&[("biz_date", "2026-12-23")]).await;
+        assert!(e.contains(wanted) && e.contains("last_ts"), "{e}");
+    }
+    fs::write(folder.join("latest.parquet"), "").unwrap();
+    assert!(e(&[("biz_date", "2026-12-23")]).await.contains("without a date"));
+}
+
+#[test]
+fn what_a_parameter_names_must_exist() {
+    let p = Project::new("");
+    let wrong = |head: &str, wanted: &str| {
+        p.pipe("r", head, &(source() + &node("o", "sink.file", "input = \"src\"\nuri = \"$ROOT/x.csv\"")));
+        let e = format!("{:#}", p.compile("r").unwrap_err());
+        assert!(e.contains(wanted), "{wanted}: {e}");
+    };
+    let with = |x: &str| format!("{DAY}x = {{ type = \"string\", {x} }}\n");
+    wrong("[params]\nx = { type = \"string\", from = \"risk.customer.name\" }\n", "needs the parameter biz_date");
+    wrong(&with("from = \"customer.name\""), "must be a dataset and one of its columns");
+    wrong(&with("part = \"HK\""), "goes with 'from'");
+    wrong(&with("from = \"risk.customer.bal\""), "no pipeline in pipelines/ writes");
+    p.writer(DAY, "");
+    wrong(&with("from = \"risk.customer.nothing\""), "it has: bal, cust_id, name");
+    wrong(&with("from = \"risk.customer.name\""), "personal data");
+    wrong(&with("from = \"risk.customer.bal\", part = \"HK\""), "without 'part'");
+    p.pipe("r", &with("from = \"risk.customer.bal\""), &(source() + &node("o", "sink.file", "input = \"src\"\nuri = \"$ROOT/x.csv\"")));
+    p.compile("r").unwrap();
+    let used = ir::dataset_nodes(&ir::ProjectDefaults::load_from_dir(p.dir.path()).unwrap());
+    assert_eq!(used["risk.customer"].readers[0].node, "params.x");
+    p.writer("", "");
+    wrong(&with("from = \"risk.customer.bal\""), "without a date");
 }

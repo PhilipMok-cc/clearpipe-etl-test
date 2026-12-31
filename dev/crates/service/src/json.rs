@@ -8,7 +8,7 @@ use anyhow::Context;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Timelike};
 use chrono_tz::Tz;
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, Date32Array, Decimal128Array, Int64Array, RecordBatch, RecordBatchOptions,
+    Array, ArrayRef, AsArray, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int64Array, RecordBatch, RecordBatchOptions,
     StringArray, TimestampMicrosecondArray,
 };
 use datafusion::arrow::compute::cast;
@@ -275,6 +275,10 @@ fn read_column(rows: &[Row], c: &ColumnSpec, path: &TreePath, xml: Option<Tz>) -
             })?;
             Arc::new(Decimal128Array::from(numbers).with_precision_and_scale(p, s).expect("checked when the file was read"))
         }
+        FieldType::Double => Arc::new(Float64Array::from(all(cells(), path, |v| {
+            let n = v.as_f64().or_else(|| v.as_str().and_then(ir::parse_double));
+            n.map(|n| n + 0.0).ok_or_else(|| "must be a number".to_string())
+        })?)),
     })
 }
 

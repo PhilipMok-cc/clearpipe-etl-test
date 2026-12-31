@@ -41,10 +41,24 @@ impl Slot {
     }
 }
 
+/// `start` of a schedule that a person or another system starts.
+pub const MANUAL: &str = "manual";
+
 impl When {
+    /// It never starts by itself.
+    pub fn by_hand(&self) -> bool {
+        self.start.iter().any(|s| s.trim() == MANUAL)
+    }
+
     pub fn check(&self) -> Result<()> {
         parse_days(&self.days)?;
-        times(&self.start)?;
+        if !self.by_hand() {
+            times(&self.start)?;
+        } else if self.start.len() > 1 {
+            bail!("“manual” in start stands alone; for fixed times as well, write several starts, each with its own when block");
+        } else if self.deadline.is_some() {
+            bail!("a start by hand has no time of its own, so it cannot have a deadline");
+        }
         if let Some(d) = &self.deadline {
             if parse_time(d).is_none() && parse_span(d).is_none() {
                 bail!("write deadline as a time \"06:30\", or as how long after the start, e.g. \"2h\"");
@@ -58,7 +72,7 @@ impl When {
 
     /// The runs of one date, earliest first.
     pub fn slots(&self) -> Vec<(Slot, NaiveTime)> {
-        let all = times(&self.start).unwrap_or_default();
+        let all = if self.by_hand() { vec![NaiveTime::MIN] } else { times(&self.start).unwrap_or_default() };
         let many = all.len() > 1;
         let slot = |t: &NaiveTime| Slot {
             when: self.id.clone(),
@@ -97,6 +111,14 @@ impl When {
         };
         let rules = parse_days(&self.days).unwrap_or_default();
         let dates = if rules.is_empty() { "every business day".into() } else { rules.iter().map(day).collect::<Vec<_>>().join(", ") };
+        if self.by_hand() {
+            return match (rules.is_empty(), self.holiday.as_str()) {
+                (true, _) => format!("{dates}, only when somebody starts it"),
+                (_, "after") => format!("{dates}, only when somebody starts it, moved later on a holiday"),
+                (_, "skip") => format!("{dates}, only when somebody starts it, not run on a holiday"),
+                _ => format!("{dates}, only when somebody starts it, moved earlier on a holiday"),
+            };
+        }
         let start = self.start.join(", ");
         match (rules.is_empty(), self.holiday.as_str()) {
             (true, _) => format!("{dates} at {start}"),
@@ -361,6 +383,11 @@ mod tests {
         for bad in ["32", "month_end - x", "month_end 1", "monday", "20,", "0"] {
             assert!(when(bad, "").check().is_err(), "{bad}");
         }
+        w.start = vec![MANUAL.into()];
+        assert_eq!((w.slots().len(), w.slots()[0].0.key().as_str()), (1, "eom"));
+        w.check().unwrap();
+        w.start.push("22:00".into());
+        assert!(w.check().unwrap_err().to_string().contains("stands alone"));
         for bad in ["25:00", "10:00-09:00/30m", "09:00-10:00/30s", "09:00-10:00"] {
             assert!(When { start: vec![bad.into()], ..Default::default() }.check().is_err(), "{bad}");
         }

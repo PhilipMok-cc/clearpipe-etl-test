@@ -25,12 +25,13 @@ use crate::defaults::ProjectDefaults;
 use crate::fn_inline::{inline_functions, FnDef};
 use crate::patterns::check_sql;
 use crate::pieces::{Parts, Piece, PART};
+use crate::rules::{holds_rules, Rules};
 use crate::schema_file::RecordEnd;
 use crate::sql_columns::{value_columns, Relation, Seen, SqlColumn};
 use crate::tree::parse_typed;
 use crate::{ColumnSpec, FieldType, IrError};
 
-const ENDING: &str = ".format.md";
+pub(crate) const ENDING: &str = ".format.md";
 
 /// Functions that every format file can use.
 pub const COMMON: &str = "formats/common.md";
@@ -108,6 +109,8 @@ pub enum FormatBody {
         skip_lines: usize,
         /// The column that tells the kinds of lines apart, from 0.
         record_type: Option<usize>,
+        /// Text columns keep their spaces, and the word NULL.
+        keep_text: bool,
     },
     Fixed {
         encoding: Option<String>,
@@ -149,6 +152,8 @@ pub struct FormatColumn {
 pub struct ColumnOutput {
     pub spec: ColumnSpec,
     pub pattern: Option<DatePattern>,
+    /// A text of only spaces is a value.
+    pub keep_text: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -423,6 +428,15 @@ impl FormatFolder {
         names.dedup();
         for name in names {
             let path = join(folder, &name) + ENDING;
+            // Rules for a table or a dataset describe no file that could be sent here.
+            match Rules::load(&path, defaults) {
+                Ok(None) => {}
+                Ok(Some(_)) => continue,
+                Err(e) => {
+                    out.broken.insert(name, e);
+                    continue;
+                }
+            }
             match FormatFiles::load(&path, defaults, &path) {
                 Ok(f) => {
                     out.formats.insert(name, f);
@@ -671,6 +685,9 @@ impl FormatFile {
             return Err(fail("a format file has one ~~~~toml format block".to_string()));
         };
         let set = &block.doc;
+        if holds_rules(set) {
+            return Err(fail("it holds rules for a dataset, a table, or Excel, JSON, XML or Parquet files; it does not describe a CSV or fixed-width file".to_string()));
+        }
         let fixed = match one_of(set.get("format"), "format", &["csv", "fixed"], path)?.as_deref() {
             Some(f) => f == "fixed",
             None => doc.tables.iter().any(|t| t.table.col_index("layout").is_some()),
@@ -689,6 +706,7 @@ impl FormatFile {
                     _ => Quote::Double,
                 },
                 encoding: parse_csv_encoding(set, path)?.0,
+                keep_text: opt_bool(set.get("keep_text"), "keep_text", path)?,
                 skip_lines: match set.get("skip_lines").map(|v| v.as_integer()) {
                     None => 0,
                     Some(Some(n @ 1..=1000)) => n as usize,
@@ -735,7 +753,9 @@ impl FormatFile {
         if kinds != by_type {
             return Err(fail("'record_type' and [records.<name>] go together".to_string()));
         }
-        if let FormatBody::Csv { has_header, .. } = &file.body {
+        if let FormatBody::Csv { has_header, keep_text, .. } = &file.body {
+            let outputs = file.records.iter_mut().flat_map(|r| &mut r.columns).filter_map(|c| c.output.as_mut());
+            outputs.for_each(|o| o.keep_text = *keep_text);
             if kinds && *has_header {
                 return Err(fail("a file with several kinds of lines has no header; its columns are found by their place".to_string()));
             }
@@ -1025,7 +1045,7 @@ pub fn code_table_path(name: &str) -> Result<String, String> {
     plain.then(|| format!("codes/{name}.csv")).ok_or_else(|| format!("code('{name}', …): the name of a table has only letters, digits, _ and -"))
 }
 
-fn common_functions(defaults: &ProjectDefaults) -> Result<HashMap<String, FnDef>, IrError> {
+pub(crate) fn common_functions(defaults: &ProjectDefaults) -> Result<HashMap<String, FnDef>, IrError> {
     let text = match fs::read_to_string(defaults.root.join(COMMON)) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
@@ -1052,7 +1072,7 @@ fn is_digits(s: &str) -> bool {
 
 fn check_settings(set: &DocumentMut, fixed: bool, path: &str) -> Result<(), IrError> {
     const BOTH: &[&str] = &["name", "parts", "format", "encoding", "check", "warn", "allow_empty"];
-    let own: &[&str] = if fixed { &["record_end", "record_length", "record_type", "records"] } else { &["delimiter", "quote", "has_header", "skip_lines", "record_type", "records"] };
+    let own: &[&str] = if fixed { &["record_end", "record_length", "record_type", "records"] } else { &["delimiter", "quote", "has_header", "skip_lines", "keep_text", "record_type", "records"] };
     for (key, _) in set.iter() {
         if ["connection", "table", "keys"].contains(&key) {
             return Err(invalid(path, &format!("'{key}' belongs in the sink.db of a pipeline; a format file only describes reading")));
@@ -1224,7 +1244,7 @@ fn record(
             _ if skip => None,
             Some(k) => {
                 let (spec, pattern) = parse_typed(&column, k, defaults.nullable).map_err(|m| self::invalid(&whose, &m))?;
-                Some(ColumnOutput { spec, pattern })
+                Some(ColumnOutput { spec, pattern, keep_text: false })
             }
             None if layout.is_some() => None,
             None => return Err(fail("'type' is empty".to_string())),
@@ -1249,7 +1269,7 @@ fn record(
                 }
                 let own = columns.iter_mut().find(|o| o.name == c.name && matches!(&o.source, ColumnSource::File(_)));
                 if let Some(own @ FormatColumn { output: None, .. }) = own {
-                    own.output = Some(ColumnOutput { spec: fixed_column_spec(c, false), pattern: None });
+                    own.output = Some(ColumnOutput { spec: fixed_column_spec(c, false), pattern: None, keep_text: false });
                 }
             }
             Some(l)

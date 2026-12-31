@@ -55,6 +55,7 @@ host_key = "SHA256:please fill the fingerprint provided by the other party"
 # key_file = "/etc/clearpipe/id_ed25519"
 
 # REST API or SOAP service. auth can be none, bearer, basic (add user), or header (add auth_header).
+# Or oauth2: user is the client ID and the password is the client secret; add token_url, and scope only if needed.
 [dev.shop]
 type = "http"
 url = "https://api.example.com/v1"

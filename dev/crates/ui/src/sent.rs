@@ -65,6 +65,10 @@ struct Sender {
 }
 
 fn pipelines(project: &Project) -> Vec<Sender> {
+    ir::dataset::remember(|| senders(project))
+}
+
+fn senders(project: &Project) -> Vec<Sender> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(project.design.join("pipelines")).into_iter().flatten().flatten() {
         let Some(file) = e.file_name().to_str().filter(|n| n.ends_with(".pipe.md")).map(String::from) else { continue };

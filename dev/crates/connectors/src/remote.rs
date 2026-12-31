@@ -14,6 +14,7 @@ use regex::Regex;
 mod http;
 mod s3;
 mod sftp;
+mod token;
 
 /// What a source wants from a server.
 #[derive(Debug, Clone, Copy)]
@@ -288,8 +289,7 @@ pub fn name_filter(pattern: &str) -> Result<impl Fn(&str) -> bool> {
 
 /// The secret of a connection.
 fn secret(server: &FileServer) -> Result<String> {
-    std::env::var(&server.secret_env)
-        .ok()
+    crate::secrets::find(&server.secret_env)?
         .filter(|s| !s.is_empty())
         .with_context(|| format!("the environment variable {} is not set", server.secret_env))
 }

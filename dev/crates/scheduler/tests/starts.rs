@@ -164,6 +164,7 @@ fn branches_are_skipped_up_to_where_they_meet() {
         message: None,
         nodes: Vec::new(),
         unmet: Vec::new(),
+        usage: None,
     });
     b.s.start("eod", d("2026-12-22"), None, &[], false, "me").unwrap();
     b.until("done", |b| b.status("eod", "2026-12-22") == "done");
@@ -437,6 +438,7 @@ fn a_running_total_has_to_wait_for_the_date_before() {
         every,
         "${env.dir}/out/a_XX_${param.biz_date:yyyyMM}*.csv",
         "${env.dir}/out/a_XX_${sys.prev_biz_date}.csv",
+        "${env.dir}/out/a_XX_${sys.last_month_end_business}.csv",
         "${env.dir}/./out/\"\nformat = \"csv",
     ] {
         source(uri);
@@ -459,6 +461,26 @@ fn a_running_total_has_to_wait_for_the_date_before() {
         source(fine);
         assert_eq!(issues("", &jobs), [""; 0], "{fine}");
     }
+}
+
+/// The schedule's own calendar decides, a day that is given counts first, and the record names the day.
+#[test]
+fn dates_follow_the_calendar_of_the_schedule() {
+    let t = project();
+    fs::write(t.path().join("pipelines/m.pipe.md"), PIPE.replace("PIPE", "m").replace("[params]", "[params]\nmonth_end = { type = \"date\", default = \"last_month_end_business\" }\nlast_day = { type = \"date\", default = \"previous\" }")).unwrap();
+    schedule(t.path(), "eod", "calendar = \"hkg\"", &[
+        "id = \"usual\"\npipeline = \"m.pipe.md\"",
+        "id = \"own\"\npipeline = \"m.pipe.md\"\nparams = { region = \"JP\", month_end = \"last_month_end_calendar - 1d\" }",
+        "id = \"only\"\npipeline = \"m.pipe.md\"\nparams = { region = \"SG\" }\nrun_if = \"param.month_end == '2026-05-29'\"",
+    ]);
+    let b = bench(t.path(), "2026-06-22 23:00", ok);
+    b.s.start("eod", d("2026-06-22"), None, &[], false, "me").unwrap();
+    b.until("done", |b| b.status("eod", "2026-06-22") == "done");
+    let get = |job: &str, p: &str| b.fake.seen.lock().unwrap().iter().find(|s| s.job == job).unwrap().params[p].clone();
+    // 19 June is a holiday and 31 May a Sunday.
+    assert_eq!([get("usual", "last_day"), get("usual", "month_end"), get("own", "month_end")], ["2026-06-18", "2026-05-29", "2026-05-30"]);
+    assert_eq!(b.job("eod", "2026-06-22", "own").params.into_iter().find(|p| p.name == "month_end").unwrap().value, "2026-05-30");
+    assert_eq!(b.job("eod", "2026-06-22", "only").status, "done");
 }
 
 #[cfg(unix)]
@@ -530,7 +552,7 @@ fn a_stopped_run_and_the_files_of_a_job_are_found() {
     fs::write(t.path().join("audit.json"), r#"{"payload":{"artifacts":[{"stage_id":"out","target_path":"data/out/a.csv","rows":9}]}}"#).unwrap();
     write(t.path(), "eod", "start = \"22:00\"", &[], &["id = \"load\"\npipeline = \"a.pipe.md\"", "id = \"next\"\npipeline = \"b.pipe.md\"\nafter = [\"load\"]"]);
     let b = bench(t.path(), "2026-10-22 23:00", |s| match (s.job.as_str(), Outcome::done()) {
-        ("load", Outcome::Done { rows, run_id, nodes, message, unmet, .. }) => Outcome::Done { rows, run_id, nodes, message, unmet, audit: Some("audit.json".into()) },
+        ("load", Outcome::Done { rows, run_id, nodes, message, unmet, usage, .. }) => Outcome::Done { rows, run_id, nodes, message, unmet, usage, audit: Some("audit.json".into()) },
         _ => Outcome::failed(Class::Data, "x"),
     });
     b.s.start("eod", d("2026-10-22"), None, &[], false, "me").unwrap();
@@ -544,4 +566,195 @@ fn a_stopped_run_and_the_files_of_a_job_are_found() {
     fs::remove_file(t.path().join("schedules/eod.sched.md")).unwrap();
     let v = b.s.month(None).unwrap();
     assert_eq!((v["today"].as_str(), v["open"].as_array().unwrap().len()), (Some("2026-10-22"), 0), "today is known without a schedule");
+}
+
+#[test]
+fn the_first_job_that_is_done_starts_the_next() {
+    let t = project();
+    let jobs = [
+        "id = \"slow\"\npipeline = \"a.pipe.md\"",
+        "id = \"fast\"\npipeline = \"b.pipe.md\"",
+        "id = \"tell\"\npipeline = \"c.pipe.md\"\nafter = { any = [\"slow\", \"fast\"] }",
+    ];
+    write(t.path(), "eod", "start = \"22:00\"", &[], &jobs);
+    let b = bench(t.path(), "2026-12-22 23:00", |s| match (s.job.as_str(), s.attempt) {
+        ("slow", 1) => Outcome::failed(Class::Data, "x"),
+        _ => Outcome::done(),
+    });
+    b.fake.hold("slow");
+    b.s.start("eod", d("2026-12-22"), None, &[], false, "me").unwrap();
+    b.until("tell", |b| b.job("eod", "2026-12-22", "tell").status == "done");
+    assert_eq!(b.job("eod", "2026-12-22", "slow").status, "run");
+    // The other one fails later: the run has a problem, and only that job is done again.
+    b.fake.let_go("slow");
+    b.until("failed", |b| b.status("eod", "2026-12-22") == "failed");
+    b.s.resume(b.get("eod", "2026-12-22").unwrap().id, None).unwrap();
+    b.until("done", |b| b.status("eod", "2026-12-22") == "done");
+    let mut ran = b.fake.order();
+    ran.sort();
+    assert_eq!(ran, ["fast", "slow", "slow", "tell"]);
+}
+
+#[test]
+fn when_none_is_done_the_next_one_does_not_start() {
+    let t = project();
+    let jobs = |second: &str| {
+        [
+            "id = \"one\"\npipeline = \"a.pipe.md\"\nrun_if = \"param.region = 'HK'\"".to_string(),
+            format!("id = \"two\"\npipeline = \"b.pipe.md\"\n{second}"),
+            "id = \"tell\"\npipeline = \"c.pipe.md\"\nafter = { any = [\"one\", \"two\"] }".to_string(),
+        ]
+    };
+    for (id, second) in [("skips", "run_if = \"param.region = 'HK'\""), ("fails", "")] {
+        let jobs = jobs(second);
+        write(t.path(), id, "start = \"22:00\"", &[], &jobs.each_ref().map(|j| j.as_str()));
+    }
+    let b = bench(t.path(), "2026-12-22 23:00", |s| if s.job == "two" { Outcome::failed(Class::Data, "x") } else { Outcome::done() });
+    b.s.start("skips", d("2026-12-22"), None, &[], false, "me").unwrap();
+    b.until("skipped", |b| b.status("skips", "2026-12-22") == "done");
+    assert_eq!(b.job("skips", "2026-12-22", "tell").status, "skipped");
+    b.s.start("fails", d("2026-12-22"), None, &[], false, "me").unwrap();
+    b.until("failed", |b| b.status("fails", "2026-12-22") == "failed");
+    assert_eq!(b.job("fails", "2026-12-22", "tell").status, "wait");
+}
+
+#[test]
+fn a_parameter_from_an_earlier_day_needs_the_days_in_order() {
+    let t = project();
+    let from = PIPE.replace("PIPE", "a").replace(
+        "region = { type = \"string\", default = \"XX\" }",
+        "region = { type = \"string\", default = \"XX\" }\nlast = { type = \"int\", from = \"state.a.n\", default = \"0\" }",
+    ) + "\n~~~~toml node\nid = \"n\"\ntype = \"transform.aggregate\"\ninput = \"src\"\n[results]\nn = \"count(*)\"\n~~~~\n\n~~~~toml node\nid = \"keep\"\ntype = \"sink.file\"\ninput = \"n\"\ndataset = \"state.a\"\n~~~~\n";
+    fs::write(t.path().join("pipelines/a.pipe.md"), from).unwrap();
+    let issues = |previous: &str, more: &str| -> Vec<String> {
+        schedule(t.path(), "s", &format!("calendar = \"hkg\"\n{previous}"), &[&format!("id = \"a\"\npipeline = \"a.pipe.md\"{more}")]);
+        let p = Project::open(t.path()).unwrap();
+        p.issues(&p.schedule("s").unwrap().0).into_iter().map(|i| i.text).collect()
+    };
+    let found = issues("", "");
+    assert!(found.len() == 1 && found[0].contains("the parameter last takes what"), "{found:?}");
+    assert_eq!(issues("previous = \"required\"", ""), [""; 0]);
+    // With a value of its own it reads nothing.
+    assert_eq!(issues("", "\n[params]\nlast = \"5\""), [""; 0]);
+}
+
+#[test]
+fn a_schedule_without_a_time_starts_only_when_somebody_starts_it() {
+    let t = project();
+    let job = ["id = \"load\"\npipeline = \"a.pipe.md\""];
+    write(t.path(), "ask", "start = \"manual\"\nprevious = \"required\"", &[], &job);
+    // One kind of start by itself, and one by hand with values of its own.
+    write(t.path(), "both", "", &["id = \"day\"\nstart = \"22:00\"\ndeadline = \"2h\"", "id = \"fix\"\nstart = \"manual\"\nparams = { region = \"FIX\" }"], &["id = \"load\"\npipeline = \"a.pipe.md\"\n"]);
+    let bad = Arc::new(AtomicBool::new(true));
+    let first = Arc::clone(&bad);
+    let b = bench(t.path(), "2026-12-21 09:00", move |s| {
+        if s.params["biz_date"] == "2026-12-22" && first.load(Ordering::SeqCst) { Outcome::failed(Class::Data, "x") } else { Outcome::done() }
+    });
+    let e = b.s.enable("ask", true).unwrap_err().to_string();
+    assert!(e.contains("only a person or another system"), "{e}");
+    b.s.enable("both", true).unwrap();
+    b.at("2026-12-21 22:01");
+    b.until("the timed one", |b| b.at_status("both", "2026-12-21", "day") == "done");
+    b.at("2026-12-23 12:00");
+    b.idle();
+    assert_eq!((b.at_status("both", "2026-12-21", "fix"), b.at_status("ask", "2026-12-21", "")), ("none".into(), "none".into()));
+    // Nothing is late or missed, and nothing is announced.
+    let v = b.s.month(Some(d("2026-12-01"))).unwrap();
+    let runs = v["runs"].as_array().unwrap();
+    let not_run = |r: &&serde_json::Value| (r["schedule"] == "ask" || r["slot"] == "fix") && r["status"] != "off";
+    assert_eq!(runs.iter().filter(not_run).count(), 0);
+    assert!(b.s.detail("ask", None, None, None, None).unwrap()["upcoming"].as_array().unwrap().is_empty());
+    assert!(b.s.detail("both", None, None, None, None).unwrap()["upcoming"].as_array().unwrap().iter().all(|r| r["slot"]["when"] == "day"));
+
+    // The business date is the one that is asked for, and a holiday is none.
+    b.s.start("both", d("2026-12-21"), Some("fix"), &[], false, "me").unwrap();
+    b.until("by hand", |b| b.at_status("both", "2026-12-21", "fix") == "done");
+    b.at("2026-12-28 12:00");
+    assert!(b.s.start("ask", d("2026-12-25"), None, &[], false, "me").unwrap_err().to_string().contains("is a rest day"));
+    // Days that nobody started do not hold it back; one that failed does.
+    b.s.start("ask", d("2026-12-21"), None, &[], false, "me").unwrap();
+    b.until("the first", |b| b.at_status("ask", "2026-12-21", "") == "done");
+    b.s.start("ask", d("2026-12-24"), None, &[], false, "me").unwrap();
+    b.until("days between are no matter", |b| b.at_status("ask", "2026-12-24", "") == "done");
+    b.s.start("ask", d("2026-12-22"), None, &[], false, "me").unwrap();
+    b.until("one that fails", |b| b.at_status("ask", "2026-12-22", "") == "failed");
+    let held = b.s.start("ask", d("2026-12-28"), None, &[], false, "me").err().map(|e| e.to_string());
+    assert!(held.as_deref().is_some_and(|e| e.contains("2026-12-22")), "{held:?}");
+    bad.store(false, Ordering::SeqCst);
+    // A backfill takes the days in their order.
+    b.s.backfill("ask", d("2026-12-22"), d("2026-12-28"), None, &[], false).unwrap();
+    b.until("backfilled", |b| ["22", "23", "24", "28"].iter().all(|x| b.at_status("ask", &format!("2026-12-{x}"), "") == "done"));
+
+    write(t.path(), "ask", "start = \"manual\"\ndeadline = \"23:00\"", &[], &job);
+    assert!(Project::open(t.path()).unwrap().schedule("ask").err().is_some_and(|e| format!("{e:#}").contains("cannot have a deadline")));
+}
+
+#[test]
+fn a_schedule_with_an_unfinished_pipeline_does_not_start() {
+    let t = project();
+    write(t.path(), "day", "start = \"10:00\"", &[], &["id = \"load\"\npipeline = \"a.pipe.md\""]);
+    let file = t.path().join("pipelines/a.pipe.md");
+    let text = fs::read_to_string(&file).unwrap();
+    let b = bench(t.path(), "2026-12-22 09:00", ok);
+    b.s.enable("day", true).unwrap();
+    fs::write(&file, text.replacen("~~~~toml pipeline\n", "~~~~toml pipeline\nunfinished = \"the rate of the branch\"\n", 1)).unwrap();
+    let e = format!("{:#}", b.s.start("day", d("2026-12-22"), None, &[], false, "me").unwrap_err());
+    assert!(e.contains("a.pipe.md") && e.contains("the rate of the branch"), "{e}");
+    b.at("2026-12-22 10:01");
+    b.idle();
+    assert_ne!(b.at_status("day", "2026-12-22", ""), "done");
+}
+
+/// Another schedule waits for the run of its own business date, which somebody starts.
+#[test]
+fn a_schedule_waits_for_one_that_somebody_starts() {
+    let t = project();
+    let job = ["id = \"load\"\npipeline = \"a.pipe.md\""];
+    let after = |id: &str| [format!("id = \"use\"\npipeline = \"b.pipe.md\"\nrequire = {{ all = [ {{ schedule = \"{id}\" }} ] }}\nwait_limit = \"6h\"")];
+    write(t.path(), "ask", "start = \"manual\"", &[], &job);
+    write(t.path(), "eod", "start = \"22:00\"\nalert = [\"ops@bank.com\"]", &[], &after("ask").each_ref().map(|j| j.as_str()));
+    write(t.path(), "hand", "start = \"manual\"", &[], &after("ask").each_ref().map(|j| j.as_str()));
+    // One start by itself and one by hand; a day on which nobody starts the second is complete.
+    write(t.path(), "both", "", &["id = \"day\"\nstart = \"21:00\"", "id = \"fix\"\nstart = \"manual\""], &job);
+    write(t.path(), "late", "start = \"22:00\"", &[], &after("both").each_ref().map(|j| j.as_str()));
+    let bad = Arc::new(AtomicBool::new(true));
+    let first = Arc::clone(&bad);
+    let b = bench(t.path(), "2026-12-21 09:00", move |s| {
+        if s.job == "load" && s.params["biz_date"] == "2026-12-22" && first.load(Ordering::SeqCst) { Outcome::failed(Class::Data, "x") } else { Outcome::done() }
+    });
+    for id in ["eod", "both", "late"] {
+        b.s.enable(id, true).unwrap();
+    }
+    b.at("2026-12-21 22:01");
+    b.idle();
+    assert_eq!(b.job("eod", "2026-12-21", "use").status, "wait");
+    assert_eq!(b.at_status("ask", "2026-12-21", ""), "none");
+    b.until("only the timed start", |b| b.status("late", "2026-12-21") == "done");
+    // The run of another date is not the one.
+    b.s.start("ask", d("2026-12-18"), None, &[], false, "me").unwrap();
+    b.until("another date", |b| b.status("ask", "2026-12-18") == "done");
+    b.idle();
+    assert_eq!(b.job("eod", "2026-12-21", "use").status, "wait");
+    b.s.start("ask", d("2026-12-21"), None, &[], false, "me").unwrap();
+    b.until("its own date", |b| b.status("eod", "2026-12-21") == "done");
+    b.s.start("hand", d("2026-12-21"), None, &[], false, "me").unwrap();
+    b.until("done before", |b| b.status("hand", "2026-12-21") == "done");
+
+    // One that failed is not done, until it goes on.
+    b.at("2026-12-22 22:01");
+    b.s.start("ask", d("2026-12-22"), None, &[], false, "me").unwrap();
+    b.until("failed", |b| b.status("ask", "2026-12-22") == "failed");
+    b.idle();
+    assert_eq!(b.job("eod", "2026-12-22", "use").status, "wait");
+    bad.store(false, Ordering::SeqCst);
+    b.s.resume(b.get("ask", "2026-12-22").unwrap().id, None).unwrap();
+    b.until("goes on", |b| b.status("eod", "2026-12-22") == "done");
+
+    // Nobody starts it: the wait ends, and somebody hears of it.
+    b.at("2026-12-23 22:01");
+    b.idle();
+    assert_eq!(b.job("eod", "2026-12-23", "use").status, "wait");
+    b.at("2026-12-24 04:02");
+    b.until("the limit", |b| b.status("eod", "2026-12-23") == "failed");
+    assert!(alerts(&b).iter().any(|a| a.contains("eod")), "{:?}", alerts(&b));
 }

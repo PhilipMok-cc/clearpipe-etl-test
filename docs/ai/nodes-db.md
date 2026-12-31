@@ -5,7 +5,7 @@ Supports PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, Db2. The node syntax is
 ## Set up connection first
 
 1. `cp connections.toml.example connections.toml`, then change to the real host and name.
-2. **Do not write passwords into any file.** Users must set passwords in environment variables; the default name is `<connection_name>_PASSWORD`, for example `DWH_PASSWORD`. AI must not ask for or display passwords.
+2. **Do not write passwords into any file.** Users type passwords on the page of the connection, or set them in environment variables; the default name is `<connection_name>_PASSWORD`, for example `DWH_PASSWORD`. AI must not ask for or display passwords.
 3. `clearpipe debug <pipeline> --peek <source.db id> --limit 5` can be used to test the connection. If the pipeline has `pre_sql` or `exec.db`, the preview might execute them before reverting, so do not test in production.
 
 ## Examples
@@ -26,7 +26,12 @@ connection = "dwh"
 sql = "SELECT acct_no, balance, biz_date FROM account WHERE biz_date = $biz_date"
 ~~~~
 
-Read an entire table: use `table = "public.account"` instead of `sql`.
+SQL takes parameters in two ways, which must not be mixed up (the same in `sql`, `pre_sql` and `post_sql`):
+
+- A value is `$biz_date`, without quotes.
+- The name of a schema or table is `${env.dwh_schema}.account` or `acct_${param.region}`. When `dev` and `prod` have different schemas, use `${env.…}` with the value in a file in `params/`. The value can only be a name, not a condition or other SQL.
+
+Read an entire table: use `table = "public.account"` instead of `sql`; `${env.dwh_schema}.account` works too. To clean the rows, check their number or compare with the last load, see [rules.md](rules.md).
 
 ~~~~toml node
 id = "snk_acct"
@@ -44,6 +49,7 @@ keys = ["acct_no", "biz_date"]
 | `replace` | Delete old data in the same range first, then insert. `keys` is the range covered by the input, e.g., `["biz_date"]`; if one file per region is used, write `["region", "biz_date"]`, otherwise it will delete other regions | Safe |
 | `insert` (default) | Only insert | Duplicate |
 | `truncate` | Clear then load | Safe |
+| `update` | Only change rows that are there, add none. `keys` as for `merge`; the input needs only the key and the columns to change. A row that is not found stops the run (`ROWS_NOT_FOUND`) and nothing is changed; `on_miss = "ignore"` leaves it out with a warning | Safe |
 
 Use `replace` for daily details: rows removed in the corrected file will still remain in the table if using `merge`. Use `merge` for master files like customer or account.
 

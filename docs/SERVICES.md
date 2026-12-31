@@ -196,8 +196,10 @@ Services cannot use:
 
 Nodes unrelated to input, such as reading exchange rate tables, are calculated only once during loading and shared by all callers.
 
-- Local files will be re-read within seconds after they change. Files currently being written to will only be read once they stop changing.
+- In `dev`, local files are read again a few seconds after they change. A file that is being written is read once it has not changed for 3 seconds.
+- In other environments the service does not look at the files every second; local files are also read again according to `refresh`.
 - Databases, S3, and SFTP are re-read according to `refresh`. They are also re-read at the start of a new business day.
+- In other environments, while the design has changed and the new version is not chosen yet, the data is not read again either; see [Update rules](#update-rules).
 - If an update fails, continue using previous data and retry every minute, while displaying the reason on the page and notifying the `alert` person.
 
 ## Load files upon delivery
@@ -354,7 +356,7 @@ The output columns and the Avro definition correspond by name; the order does no
 | `local-timestamp-…` | `timestamp`, do not convert timezone |
 | `int`, `long`, `boolean` | `int64`, `bool` |
 | `string`, `enum`, `uuid`, `time-…` | `string` |
-| `float`, `double` | `decimal(p, s)` or `string` |
+| `float`, `double` | `double`; `decimal(p, s)` for an amount |
 
 When a subflow has multiple inputs, each input in the record is an array. Protobuf, `duration`, and `big-decimal` are not supported. When Schema Registry uses company-issued certificates, use a shared connection `ca_file`.
 
@@ -451,7 +453,23 @@ If not written, nothing is reserved. It only checks the service file, not whethe
 
 ## Update rules
 
-Changing service files, subflows, parameters, or connection settings will cause the service to automatically switch to the new version within seconds without downtime. Ongoing calls will finish using the old version. If the new version has an error, the old version will continue serving.
+When you change a service file, a subflow, parameters or connection settings, the environment decides how the service takes the new version:
+
+| Environment | What happens |
+| --- | --- |
+| `dev` | Automatic. The service takes the new version once the files have not changed for 3 seconds, so it does not use a half-finished design while you save several times |
+| Others, such as `uat` and `prod` | Only when somebody chooses it. The service keeps the version that it loaded, and does not look at the files every second |
+
+Outside `dev`, after the design has changed:
+
+- The page of the service shows "Running an earlier version" and a button "Use the new version". `clearpipe service list` says so too.
+- Press "Use the new version", or run `clearpipe service use <service>`, and the service loads the design as it is at that moment. A design with a mistake is refused, with the reasons. Some mistakes, such as a function that does not exist, are only found while it is loaded: the earlier version then keeps serving, and the page shows the reason. This needs the role Operator or higher.
+- Until then the reference tables are not read again, because data and design have to be loaded together. When it is time to read them again, the people in `alert` are told once.
+- When the service program starts again, or the service is turned off and on, it loads the design as it is at that moment.
+
+Neither way needs downtime: calls in hand are finished with the earlier version. Before a service takes a version, it works the rules out once without rows, and writes nothing. When that fails or the new version cannot be loaded, the earlier one keeps serving, and the program tries again every minute.
+
+For services that wait for files (`from = "file"`) there is no difference: each file is loaded with the design of that moment.
 
 After replacing the `clearpipe` executable and restarting the Master, the service program will also restart, with a few seconds of downtime where calls cannot be accepted.
 

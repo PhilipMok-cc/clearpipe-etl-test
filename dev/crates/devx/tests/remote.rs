@@ -19,6 +19,11 @@ type Asked = Arc<Mutex<Vec<String>>>;
 
 /// Answers `(status and headers, body)` to the path with its query; `calls` counts from 1.
 async fn serve(answer: impl Fn(&str, usize) -> (String, String) + Send + Sync + 'static) -> (String, Asked) {
+    serve_whole(move |asked, n| answer(asked.split(' ').nth(1).unwrap(), n)).await
+}
+
+/// The same, but it answers to the whole request.
+async fn serve_whole(answer: impl Fn(&str, usize) -> (String, String) + Send + Sync + 'static) -> (String, Asked) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let asked = Asked::default();
@@ -37,17 +42,16 @@ async fn serve(answer: impl Fn(&str, usize) -> (String, String) + Send + Sync + 
                     head.push(b[0]);
                 }
                 let head = String::from_utf8(head).unwrap();
-                let path = head.split(' ').nth(1).unwrap().to_string();
                 let length = head.to_ascii_lowercase().split("content-length: ").nth(1).and_then(|t| t.split("\r\n").next()?.parse().ok());
                 let mut sent = vec![0; length.unwrap_or(0)];
                 c.read_exact(&mut sent).await.unwrap();
                 let head = head + &String::from_utf8(sent).unwrap();
                 let n = {
                     let mut l = log.lock().unwrap();
-                    l.push(head);
+                    l.push(head.clone());
                     l.len()
                 };
-                let (status, body) = answer(&path, n);
+                let (status, body) = answer(&head, n);
                 if status.is_empty() {
                     return; // The line is cut.
                 }
@@ -203,6 +207,185 @@ async fn a_connection_must_fit_the_node() {
     let w = j(api, "uri = \"x\"\nformat = \"csv\"");
     let w = Job { body: String::new(), ..w }.csv("c", "id = \"int\"", "id\n1\n").node("o", "sink.file", "input = \"c\"\nconnection = \"api\"\nuri = \"a.csv\"");
     assert!(w.error().await.contains("takes no files"));
+}
+
+// --- OAuth2 -------------------------------------------------------------------------------------
+
+const CLIENT: &str = "auth = \"oauth2\"\nuser = \"my id\"\npassword_env = \"OAUTH_TEST_KEY\"";
+/// `my id` and `s3cret/+key`, each coded as in a form.
+const IN_HEADER: &str = "authorization: basic bxkrawq6cznjcmv0jtjgjtjca2v5";
+
+/// Gives tokens `token-1`, `token-2` … at `/token`, and rows to who has the newest one.
+async fn guarded(life: &'static str, only_in_body: bool) -> (String, Asked) {
+    let given = Mutex::new(0);
+    serve_whole(move |asked, _| {
+        let mut given = given.lock().unwrap();
+        if asked.starts_with("POST /token ") {
+            let in_header = asked.to_ascii_lowercase().contains(IN_HEADER);
+            let in_body = asked.contains("client_id=my+id&client_secret=s3cret%2F%2Bkey");
+            if if only_in_body { !in_body } else { !in_header } {
+                return ("401 Unauthorized".into(), r#"{"error":"invalid_client","error_description":"who is s3cret/+key?"}"#.into());
+            }
+            *given += 1;
+            return ok(&format!(r#"{{"access_token":"token-{given}","token_type":"Bearer"{life}}}"#));
+        }
+        match asked.contains(&format!("authorization: Bearer token-{given}\r\n")) {
+            true => ok(r#"{"data":[{"id":1}]}"#),
+            false => ("401 Unauthorized".into(), format!("bad: {asked}")),
+        }
+    })
+    .await
+}
+
+fn with_token(base: &str, more: &str, settings: &str) -> Job {
+    std::env::set_var("OAUTH_TEST_KEY", "s3cret/+key");
+    api(base, &format!("{CLIENT}\ntoken_url = \"{base}/token\"\n{more}"), settings)
+}
+
+/// The paths that were asked for.
+fn paths(asked: &Asked) -> Vec<String> {
+    asked.lock().unwrap().iter().map(|a| path_of(a)).collect()
+}
+
+#[tokio::test]
+async fn a_token_is_bought_once_and_used_until_it_runs_out() {
+    let (base, asked) = guarded(r#","expires_in":3600"#, false).await;
+    let j = with_token(&base, "scope = \"a.read b\"", "");
+    j.run().await.unwrap();
+    assert_eq!(j.read("w"), "id\n1\n");
+    j.run().await.unwrap();
+    assert_eq!(paths(&asked), ["/token", "/v1/orders", "/v1/orders"]);
+    let first = asked.lock().unwrap()[0].clone();
+    assert!(first.ends_with("\r\n\r\ngrant_type=client_credentials&scope=a.read+b"), "{first}");
+    assert!(first.to_ascii_lowercase().contains("content-type: application/x-www-form-urlencoded"), "{first}");
+    // Another scope is another token.
+    with_token(&base, "scope = \"a.read\"", "").run().await.unwrap();
+    assert_eq!(paths(&asked)[3..], ["/token", "/v1/orders"]);
+
+    // As text, as some servers write it. Half of such a short life is used.
+    let (base, asked) = guarded(r#","expires_in":"2""#, false).await;
+    let j = with_token(&base, "", "");
+    j.run().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    j.run().await.unwrap();
+    assert_eq!(paths(&asked), ["/token", "/v1/orders", "/token", "/v1/orders"]);
+}
+
+#[tokio::test]
+async fn a_server_may_want_the_secret_in_the_body() {
+    let (base, asked) = guarded("", true).await;
+    with_token(&base, "", "").run().await.unwrap();
+    assert_eq!(paths(&asked), ["/token", "/token", "/v1/orders"]);
+    assert!(!asked.lock().unwrap()[1].to_ascii_lowercase().contains("authorization:"), "only one way at a time");
+    // The next time it is known.
+    let server = ir::load_file_servers(with_token(&base, "", "").path(), "dev").unwrap().remove("api").unwrap();
+    // Trying the connection asks for a new token, because the old one says nothing about the secret.
+    connectors::remote::Remote::connect(&server).await.unwrap().reach().await.unwrap();
+    assert_eq!(paths(&asked)[3..], ["/token", "/v1"]);
+}
+
+#[tokio::test]
+async fn a_token_that_is_no_longer_taken_is_replaced_once() {
+    // It is taken back after the first row.
+    let (base, asked) = serve_whole(|a, n| match (a.starts_with("POST /token "), n) {
+        (true, _) => ok(&format!(r#"{{"access_token":"token-{n}","expires_in":3600}}"#)),
+        (_, 2) => ok(r#"{"data":[{"id":1}],"next":"/v1/orders?p=2"}"#),
+        _ if a.contains("token-1") => ("401 Unauthorized".into(), String::new()),
+        _ => ok(r#"{"data":[{"id":2}]}"#),
+    })
+    .await;
+    let j = with_token(&base, "", "pages = { next = \"next\" }");
+    j.run().await.unwrap();
+    assert_eq!(j.read("w"), "id\n1\n2\n");
+    assert_eq!(paths(&asked), ["/token", "/v1/orders", "/v1/orders?p=2", "/token", "/v1/orders?p=2"]);
+
+    // Never taken: it does not go on for ever, and the message does not repeat the token.
+    let (base, asked) = serve_whole(|a, _| if a.starts_with("POST /token ") { ok(r#"{"access_token":"very-secret-token"}"#) } else { ("401 Unauthorized".into(), format!("bad {a}")) }).await;
+    let e = with_token(&base, "", "").error().await;
+    assert!(e.contains("the token is not accepted") && e.contains("***") && !e.contains("very-secret"), "{e}");
+    assert_eq!(paths(&asked), ["/token", "/v1/orders", "/token", "/v1/orders"]);
+    let e = with_token(&base, "", "format = \"xml\"\nsoap = \"a\"\nbody = \"<a/>\"").body.replace("format = \"json\"\n", "");
+    let j = Job { body: e, ..with_token(&base, "", "") };
+    let e = j.error().await;
+    assert!(e.contains("the token is not accepted") && !e.contains("very-secret"), "{e}");
+}
+
+#[tokio::test]
+async fn without_a_token_nothing_is_asked() {
+    let deny = |status: &'static str, body: &'static str| serve(move |_, _| (status.to_string(), body.to_string()));
+    for (status, body, why, asks) in [
+        ("401 Unauthorized", r#"{"error":"invalid_client","error_description":"not s3cret/+key"}"#, "401 Unauthorized (check 'user', the secret and 'scope' of the connection): invalid_client: not ***", 2),
+        ("400 Bad Request", r#"{"error":"invalid_scope"}"#, "invalid_scope", 1),
+        ("404 Not Found", "<html>s3cret/+key</html>", "404 Not Found: it does not say why", 1),
+        ("200 OK", r#"{"id_token":"very-secret"}"#, "has no 'access_token'", 1),
+        ("302 Found\r\nLocation: /login", "", "sends the request on", 10),
+    ] {
+        let (base, asked) = deny(status, body).await;
+        let e = with_token(&base, "", "").error().await;
+        assert!(e.contains(&format!("TOKEN_REFUSED: {base}/token gives no token")) && e.contains(why), "{e}");
+        assert!(!e.contains("s3cret") && !e.contains("very-secret"), "{e}");
+        assert_eq!(asked.lock().unwrap().len(), asks, "{status}");
+    }
+    // The first way is refused for the secret, the second is not known there.
+    let (base, _) = serve_whole(|a, _| match a.to_ascii_lowercase().contains("authorization:") {
+        true => ("401 Unauthorized".into(), r#"{"error":"invalid_client"}"#.into()),
+        false => ("400 Bad Request".into(), r#"{"error":"invalid_request"}"#.into()),
+    })
+    .await;
+    assert!(with_token(&base, "", "").error().await.contains("invalid_client"));
+
+    let (base, asked) = serve(|_, n| match n {
+        1 => ("503 Service Unavailable\r\nRetry-After: 0".into(), String::new()),
+        2 => ok(r#"{"access_token":"t"}"#),
+        _ => ok(r#"{"data":[{"id":1}]}"#),
+    })
+    .await;
+    with_token(&base, "", "").run().await.unwrap();
+    assert_eq!(asked.lock().unwrap().len(), 3);
+    let (base, asked) = serve(|_, _| ("503 Service Unavailable\r\nRetry-After: 0".into(), String::new())).await;
+    let e = with_token(&base, "", "").error().await;
+    assert!(e.contains("NO_TOKEN: ") && asked.lock().unwrap().len() == 5, "{e}");
+    let e = api(&base, &format!("{CLIENT}\ntoken_url = \"http://login.example.com/token\""), "").error().await;
+    assert!(e.contains("'http://login.example.com/token' is not encrypted"), "{e}");
+}
+
+#[tokio::test]
+async fn many_questions_share_a_token() {
+    let (base, asked) = guarded("", false).await;
+    let rows: String = (0..30).map(|i| format!("{i}\n")).collect();
+    let j = Job::new().csv("c", "id = \"int\"", &format!("id\n{rows}"));
+    with_token(&base, "", "");
+    fs::write(j.path().join("connections.toml"), format!("[dev.api]\ntype = \"http\"\nurl = \"{base}/v1\"\n{CLIENT}\ntoken_url = \"{base}/token\"\n")).unwrap();
+    let j = j.node("s", "source.file", "input = \"c\"\nconnection = \"api\"\nuri = \"/x/${row.id}\"\nformat = \"json\"\nrows = \"data\"\ncolumns = { id = \"int\" }").out("w", "s");
+    j.run().await.unwrap();
+    let paths = paths(&asked);
+    assert_eq!((paths.len(), paths.iter().filter(|p| *p == "/token").count()), (31, 1), "{paths:?}");
+}
+
+#[tokio::test]
+async fn rows_are_sent_once_when_the_token_runs_out() {
+    // The second token is needed from the second row on.
+    let (base, asked) = serve_whole(|a, n| match a.starts_with("POST /token ") {
+        true => ok(&format!(r#"{{"access_token":"token-{n}"}}"#)),
+        false if n > 2 && a.contains("token-1") => ("401 Unauthorized".into(), String::new()),
+        false => ok("{}"),
+    })
+    .await;
+    let connect = |j: &Job, base: &str| fs::write(j.path().join("connections.toml"), format!("[dev.core]\ntype = \"http\"\nurl = \"{base}/v1\"\n{CLIENT}\ntoken_url = \"{base}/token\"\n")).unwrap();
+    with_token(&base, "", "");
+    let j = sending(&base, "T1,1.00,a\nT2,2.00,b\nT3,3.00,c\n", PAY);
+    connect(&j, &base);
+    j.run().await.unwrap();
+    let refs: Vec<String> = bodies(&asked).iter().map(|b| b.chars().skip(9).take(2).collect()).collect();
+    assert_eq!(refs, ["e=", "T1", "T2", "e=", "T2", "T3"]);
+    assert_eq!((states(&j).sent, states(&j).unknown.len()), (3, 0));
+
+    // No token: the row was certainly not sent, so nobody has to ask about it.
+    let (base, _) = serve(|_, _| ("401 Unauthorized".into(), String::new())).await;
+    let j = sending(&base, "T1,1.00,a\n", PAY);
+    connect(&j, &base);
+    assert!(j.error().await.contains("TOKEN_REFUSED"));
+    assert_eq!((states(&j).unknown.len(), keys(&states(&j).refused).as_str()), (0, "T1"));
 }
 
 // --- SOAP ---------------------------------------------------------------------------------------

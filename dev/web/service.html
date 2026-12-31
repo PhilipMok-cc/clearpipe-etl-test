@@ -17,7 +17,7 @@
     .st{display:inline-flex;align-items:center;gap:7px;font-size:13px}
     .st::before{content:"";width:9px;height:9px;border-radius:50%;background:#53637f}
     .st.ready::before{background:var(--ok)}
-    .st.stale::before,.st.part::before,.st.waiting::before,.st.loading::before{background:none;border:2px solid var(--warn)}
+    .st.stale::before,.st.earlier::before,.st.part::before,.st.waiting::before,.st.loading::before{background:none;border:2px solid var(--warn)}
     .st.failed::before,.st.lost::before,.st.stuck::before{background:var(--bad);border-radius:2px}
     .top{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;margin-bottom:6px}
     .nums{display:flex;flex-wrap:wrap;gap:10px 34px;margin:16px 0 4px}
@@ -31,6 +31,7 @@
     .wide{overflow-x:auto}
     pre{background:#070b14;border:1px solid var(--line);border-radius:7px;padding:10px 12px;font:12px/1.55 var(--mono);overflow-x:auto;margin:6px 0}
     .err{white-space:pre-wrap;overflow-wrap:anywhere;max-width:80ch}
+    .held{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;max-width:90ch;margin:8px 0 14px;padding:9px 12px;border:1px solid var(--warn);border-radius:7px;font-size:13px}
     .key{display:inline-flex;gap:6px;align-items:center;margin-inline-end:16px;font-size:12.5px;color:var(--dim)}
     .key i{width:10px;height:10px;border-radius:2px}
     @media(max-width:760px){body{overflow:auto}main{display:block}}
@@ -71,6 +72,7 @@
   <script src="/icons.js"></script>
   <script src="/settings.js"></script>
   <script src="/source.js"></script>
+  <script src="/overview.js"></script>
   <script src="/shell.js"></script>
   <script src="/map.js"></script>
   <script src="/service.js"></script>

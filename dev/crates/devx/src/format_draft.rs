@@ -9,7 +9,7 @@ use ir::schema::FieldType;
 use ir::schema_file::{parse_schema_file, CsvColumn, FixedFromSchema, RecordEnd};
 use pipemd::{parse_format_md, AnchoredTable};
 
-pub use crate::format_sample::{from_csv, read_with, ReadWith};
+pub use crate::format_sample::{date_in, from_csv, read_with, ReadWith};
 
 const HEADS: [&str; 7] = ["column", "layout", "type", "from", "clean", "check", "note"];
 
@@ -65,6 +65,8 @@ pub struct Draft {
     pub records: Vec<DraftRecord>,
     /// What a person has to look at.
     pub remarks: Vec<String>,
+    /// The first rows of the sample, where there is one.
+    pub sample: Vec<Vec<String>>,
 }
 
 impl Draft {
@@ -429,6 +431,7 @@ fn csv_column(c: &CsvColumn) -> Result<DraftColumn> {
             FieldType::Boolean => "bool",
             FieldType::Date => "date",
             FieldType::Timestamp => "timestamp",
+            FieldType::Double => "double",
             _ => "string",
         }
         .to_string(),

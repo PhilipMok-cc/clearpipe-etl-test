@@ -15,11 +15,13 @@ ir.workspace = true
 operators.workspace = true
 connectors.workspace = true
 engine.workspace = true
+compare.workspace = true
 scheduler.workspace = true
 service.workspace = true
 devx.workspace = true
 ui.workspace = true
 versions.workspace = true
+housekeeping.workspace = true
 clap.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
@@ -34,4 +36,7 @@ tempfile.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+rusqlite.workspace = true
+zip.workspace = true
+rust_xlsxwriter = "0.107"
 ureq.workspace = true

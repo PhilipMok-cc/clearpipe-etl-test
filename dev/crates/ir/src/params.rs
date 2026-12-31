@@ -3,12 +3,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Utc, Weekday};
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use regex::Regex;
 use toml_edit::{DocumentMut, Item, Table, TableLike};
 
+use crate::calendar::{DayWord, Workdays};
 use crate::dates::{parse_day, DatePattern};
-use crate::defaults::ProjectDefaults;
+use crate::defaults::{ProjectDefaults, CALENDAR};
 use crate::kafka::KafkaServer;
 use crate::remote::{load_file_servers, FileServer};
 use crate::schema::FieldType;
@@ -21,6 +22,10 @@ pub enum ParamSource {
     ParamSet(String),
     Sequence,
     Runtime,
+    /// The value for the first run of a parameter with `from`; whether this is one is not known yet.
+    FirstRun,
+    /// What the run of an earlier day left in a dataset.
+    Dataset { name: String, day: String },
 }
 
 impl std::fmt::Display for ParamSource {
@@ -30,6 +35,8 @@ impl std::fmt::Display for ParamSource {
             Self::ParamSet(name) => write!(f, "param_set:{name}"),
             Self::Sequence => write!(f, "sequence"),
             Self::Runtime => write!(f, "runtime"),
+            Self::FirstRun => write!(f, "default of the first run"),
+            Self::Dataset { name, day } => write!(f, "dataset:{name} {day}"),
         }
     }
 }
@@ -40,6 +47,25 @@ pub struct ParamDef {
     pub param_type: FieldType,
     pub required: bool,
     pub default: Option<String>,
+    /// The value comes from an earlier day of a dataset; `default` is for the first run.
+    pub from: Option<ParamFrom>,
+}
+
+/// One column of the only row of a dataset, on the newest day before the business date.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParamFrom {
+    pub dataset: String,
+    pub column: String,
+    pub part: Option<String>,
+    /// The parameter with the business date.
+    pub day: String,
+}
+
+impl ParamDef {
+    /// Must somebody give it a value?
+    pub fn is_open(&self) -> bool {
+        self.default.is_none() && self.from.is_none()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +88,8 @@ pub struct ResolvedParams {
     /// What must outlive a run, such as key maps, for the chosen environment. Empty in tests.
     pub state_dir: PathBuf,
     pub project_root: PathBuf,
+    /// The business date with its calendar. `None` in tests.
+    pub workdays: Option<Workdays>,
 }
 
 /// The databases `source.db` and `sink.db` work with.
@@ -166,7 +194,6 @@ impl ResolvedParams {
         let today = now.date_naive();
         let mut sys = HashMap::new();
         sys.insert("today_biz_date".to_string(), today.format("%Y-%m-%d").to_string());
-        sys.insert("prev_biz_date".to_string(), prev_weekday(today).format("%Y-%m-%d").to_string());
         sys.insert(
             "run_id".to_string(),
             // Microseconds and process id keep runs started in the same second apart.
@@ -175,15 +202,6 @@ impl ResolvedParams {
         sys.insert("attempt_id".to_string(), "1".to_string());
         sys
     }
-}
-
-/// The last Monday-to-Friday date before `date`. Public holidays are not known here.
-fn prev_weekday(date: NaiveDate) -> NaiveDate {
-    let mut prev = date.pred_opt().unwrap_or(date);
-    while matches!(prev.weekday(), Weekday::Sat | Weekday::Sun) {
-        prev = prev.pred_opt().unwrap_or(prev);
-    }
-    prev
 }
 
 /// The settings of every connection of one environment. `extends = "dev"` in an environment starts
@@ -327,6 +345,7 @@ pub fn is_env_name(name: &str) -> bool {
 }
 
 /// Resolve all 4-tier parameters: `param_sets` -> Job `[params]` default -> Runtime `-p`.
+/// `sys` may name a "calendar"; otherwise the one of the project says which days are business days.
 /// Strictly distinguishes omitted runtime key (uses default) from explicit empty `-p key=""`.
 pub fn resolve_params(
     project_root: &Path,
@@ -352,24 +371,34 @@ pub fn resolve_params(
         }
     }
 
-    let derive_prev = sys_override.is_none();
-    let mut sys = match sys_override {
-        Some(s) => s,
-        None => ResolvedParams::default_sys(&ProjectDefaults::load_from_dir(project_root)?.timezone),
-    };
+    let project = ProjectDefaults::load_from_dir(project_root)?;
+    let mut sys = sys_override.unwrap_or_else(|| ResolvedParams::default_sys(&project.timezone));
     sys.insert("env".to_string(), env_name.to_string());
-    // `prev_biz_date` is relative to the business date being run, which may not be today.
+    let (calendar, named) = match (sys.get("calendar"), project.calendar) {
+        (Some(c), _) => (c.clone(), true),
+        (None, Some(c)) => (c, true),
+        (None, None) => (CALENDAR.to_string(), false),
+    };
+    let today = sys.get("today_biz_date").and_then(|d| parse_day(d));
+    let mut workdays = today.map(|d| Workdays::load(project_root, &calendar, named, d));
+    // The other dates are relative to the business date being run, which may not be today.
     let mut biz_date = None;
-    if let Some(def) = param_defs.iter().find(|d| derive_prev && d.name == "biz_date") {
-        biz_date = match (runtime_overrides.get(&def.name), &def.default) {
-            (Some(v), _) => Some(v.clone()),
-            (None, Some(d)) => Some(expand_sys_only(d, &sys)?),
-            _ => None,
-        };
-        if let Some(d) = biz_date.as_ref().and_then(|r| parse_day(r.trim())) {
-            sys.insert("prev_biz_date".to_string(), prev_weekday(d).format("%Y-%m-%d").to_string());
+    if let Some(def) = param_defs.iter().find(|d| d.name == "biz_date") {
+        let given = runtime_overrides.get(&def.name);
+        if let Some(raw) = given.or(def.default.as_ref()) {
+            let v = if given.is_some() { raw.clone() } else { expand_sys_only(raw, &sys, workdays.as_ref())? };
+            let v = worked_out(def, v, workdays.as_ref())?;
+            if let (Some(w), Some(d)) = (&mut workdays, parse_day(v.trim())) {
+                w.biz_date = d;
+            }
+            biz_date = Some(v);
         }
     }
+    // A calendar without this year is an error only for those who ask, see `expand_text`.
+    match workdays.as_ref().and_then(|w| w.day(DayWord::previous()).ok()) {
+        Some(d) => sys.insert(PREVIOUS.to_string(), d.to_string()),
+        None => sys.remove(PREVIOUS),
+    };
     let mut resolved = ResolvedParams {
         env: HashMap::new(),
         env_sources: HashMap::new(),
@@ -379,6 +408,7 @@ pub fn resolve_params(
         file_servers: load_file_servers(project_root, env_name)?,
         state_dir: state_dir(project_root, env_name)?,
         project_root: crate::project_of(project_root),
+        workdays,
     };
 
     for set_name in param_set_names {
@@ -396,7 +426,7 @@ pub fn resolve_params(
             resolved.params.insert(
                 def.name.clone(),
                 ParamValue {
-                    value: rt_val.clone(),
+                    value: biz_date.clone().filter(|_| def.name == "biz_date").unwrap_or_else(|| rt_val.clone()),
                     param_type: def.param_type.clone(),
                     source: ParamSource::Runtime,
                 },
@@ -404,17 +434,17 @@ pub fn resolve_params(
         } else if let Some(default_raw) = &def.default {
             let expanded = match &biz_date {
                 Some(v) if def.name == "biz_date" => v.clone(),
-                _ => expand_sys_only(default_raw, &resolved.sys)?,
+                _ => expand_sys_only(default_raw, &resolved.sys, resolved.workdays.as_ref())?,
             };
             resolved.params.insert(
                 def.name.clone(),
                 ParamValue {
                     value: expanded,
                     param_type: def.param_type.clone(),
-                    source: ParamSource::Default,
+                    source: if def.from.is_some() { ParamSource::FirstRun } else { ParamSource::Default },
                 },
             );
-        } else if def.required {
+        } else if def.required && def.from.is_none() {
             return Err(IrError::MissingRequiredParam {
                 name: def.name.clone(),
             });
@@ -423,14 +453,37 @@ pub fn resolve_params(
 
     for def in param_defs {
         if let Some(p) = resolved.params.get_mut(&def.name) {
-            p.value = checked_value(&def.name, &p.value, &def.param_type)?;
+            let value = worked_out(def, std::mem::take(&mut p.value), resolved.workdays.as_ref())?;
+            p.value = checked_value(&def.name, &value, &def.param_type)?;
         }
     }
     Ok(resolved)
 }
 
+const PREVIOUS: &str = "prev_biz_date";
+
+/// A date such as `last_month_end_business - 1` as the day that it stands for.
+fn worked_out(def: &ParamDef, value: String, workdays: Option<&Workdays>) -> Result<String, IrError> {
+    let word = DayWord::parse(&value).filter(|_| def.param_type == FieldType::Date);
+    let (Some(word), Some(w)) = (word, workdays) else { return Ok(value) };
+    w.day(word).map(|d| d.to_string()).map_err(|message| IrError::InvalidPlaceholder { placeholder: format!("{} = {value}", def.name), message })
+}
+
+/// `${sys.key}`; the days that depend on a calendar are worked out here, so that what is missing in
+/// it is told only to those who need it.
+fn sys_value(key: &str, placeholder: &str, sys: &HashMap<String, String>, workdays: Option<&Workdays>) -> Result<String, IrError> {
+    let word = if key == PREVIOUS { Some(DayWord::previous()) } else { DayWord::parse(key) };
+    match (sys.get(key), word, workdays) {
+        (Some(v), ..) => Ok(v.clone()),
+        (None, Some(word), Some(w)) => {
+            w.day(word).map(|d| d.to_string()).map_err(|message| IrError::InvalidPlaceholder { placeholder: placeholder.to_string(), message })
+        }
+        _ => Err(IrError::UnknownPlaceholder { placeholder: placeholder.to_string() }),
+    }
+}
+
 /// Check a parameter against its type. A date is kept as `2026-12-22`, however it was given.
-fn checked_value(name: &str, value: &str, param_type: &FieldType) -> Result<String, IrError> {
+pub fn checked_value(name: &str, value: &str, param_type: &FieldType) -> Result<String, IrError> {
     let v = value.trim();
     let number = |v: &str| {
         let digits = v.strip_prefix(['-', '+']).unwrap_or(v);
@@ -446,7 +499,8 @@ fn checked_value(name: &str, value: &str, param_type: &FieldType) -> Result<Stri
         FieldType::String => return Ok(value.to_string()),
         FieldType::Int64 => (v.parse::<i64>().is_ok(), "a whole number".to_string()),
         FieldType::Boolean => (matches!(v, "true" | "false"), "true or false".to_string()),
-        FieldType::Date => (false, "a date such as 20261222 or 2026-12-22".to_string()),
+        FieldType::Double => (crate::schema::parse_double(v).is_some(), "a number such as 0.05 or 5e-2".to_string()),
+        FieldType::Date => (false, format!("a date such as 20261222 or 2026-12-22, or {}", DayWord::EXAMPLES)),
         FieldType::Timestamp => (
             ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
                 .iter()
@@ -467,7 +521,7 @@ fn checked_value(name: &str, value: &str, param_type: &FieldType) -> Result<Stri
     Err(IrError::InvalidParam { name: name.to_string(), value: value.to_string(), wanted })
 }
 
-fn expand_sys_only(input: &str, sys: &HashMap<String, String>) -> Result<String, IrError> {
+fn expand_sys_only(input: &str, sys: &HashMap<String, String>, workdays: Option<&Workdays>) -> Result<String, IrError> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"\$\{sys\.([A-Za-z0-9_]+)\}").expect("valid regex"));
     let mut result = String::with_capacity(input.len());
@@ -476,10 +530,7 @@ fn expand_sys_only(input: &str, sys: &HashMap<String, String>) -> Result<String,
         let m = caps.get(0).unwrap();
         result.push_str(&input[last..m.start()]);
         let key = &caps[1];
-        let val = sys.get(key).ok_or_else(|| IrError::UnknownPlaceholder {
-            placeholder: m.as_str().to_string(),
-        })?;
-        result.push_str(val);
+        result.push_str(&sys_value(key, m.as_str(), sys, workdays)?);
         last = m.end();
     }
     result.push_str(&input[last..]);
@@ -536,7 +587,7 @@ pub fn expand_uri_template(template: &str, resolved: &ResolvedParams) -> Result<
 pub fn expand_text(template: &str, resolved: &ResolvedParams, write: impl Fn(String) -> String) -> Result<String, IrError> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(r"\$\{(env|param|sys|secret)\.([A-Za-z0-9_./-]+)(?::([^{}]*))?\}").expect("valid uri regex")
+        Regex::new(r"\$\{(env|param|sys|secret)\.([A-Za-z0-9_./+-]+)(?::([^{}]*))?\}").expect("valid uri regex")
     });
 
     // A misspelt namespace would otherwise end up in the file name.
@@ -574,16 +625,11 @@ pub fn expand_text(template: &str, resolved: &ResolvedParams, write: impl Fn(Str
                 .ok_or_else(|| IrError::UnknownPlaceholder {
                     placeholder: m.as_str().to_string(),
                 })?,
-            "sys" => resolved
-                .sys
-                .get(key)
-                .map(|v| {
-                    day = parse_day(v);
-                    v.clone()
-                })
-                .ok_or_else(|| IrError::UnknownPlaceholder {
-                    placeholder: m.as_str().to_string(),
-                })?,
+            "sys" => {
+                let v = sys_value(key, m.as_str(), &resolved.sys, resolved.workdays.as_ref())?;
+                day = parse_day(&v);
+                v
+            }
             "secret" => {
                 let env_key = key.replace(['/', '.', '-'], "_").to_ascii_uppercase();
                 std::env::var(&env_key).map_err(|_| IrError::MissingSecret {

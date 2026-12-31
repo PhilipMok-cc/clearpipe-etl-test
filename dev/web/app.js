@@ -116,6 +116,7 @@
           selectInspectorStage(node);
           fitCanvas();
         }
+        tellRemarks(preferred.file);
       } else {
         setStatus(tx`Ready`, "ok");
         $("inspectorContent").innerHTML = `<div class="empty-state"><p>${esc(window.TEXT.make.empty)}</p><button type="button" class="btn btn-primary" data-new="pipeline">${esc(window.TEXT.make.pipeline.title)}</button></div>`;
@@ -225,6 +226,7 @@
     const items = window.projectItems?.() || [];
     g.datasets = items.filter((x) => x.kind === "dataset").map((x) => x.name);
     g.paramFiles = items.filter((x) => x.kind === "params").map((x) => x.name);
+    g.rules = items.filter((x) => x.rules).map((x) => x.id);
     g.formats = items.filter((x) => x.kind === "format").map((x) => x.id);
     g.pipelines = (state.pipelines || []).map((p) => p.file).filter((f) => f !== g.file);
     if (!keepSelection || !g.nodes.some((n) => n.id === state.selectedNodeId)) {
@@ -504,7 +506,7 @@
           ${isMap ? `<button class="node-btn map-btn" data-act="map" data-node="${esc(node.id)}">${tx`Mapper`}</button>` : ""}
           ${isFsm ? `<button class="node-btn fsm-btn" data-act="fsm" data-node="${esc(node.id)}">FSM</button>` : ""}
           ${node.stage_type === "subflow" ? `<button class="node-btn" data-act="inside" data-node="${esc(node.id)}">${window.TEXT.showInside}</button>` : ""}
-          ${canPeek(node) ? `<button class="node-btn" data-act="peek" data-node="${esc(node.id)}">${tx`Peek`}</button>` : ""}
+          ${canPeek(node) ? `<button class="node-btn" data-act="peek" data-node="${esc(node.id)}">${tx`Peek`}</button><button class="node-btn" data-act="all" data-node="${esc(node.id)}">${window.TEXT.allData.open}</button>` : ""}
         </div>
         ${handlesHtml}
       `;
@@ -548,6 +550,10 @@
             state.selectedNodeId = node.id;
             applyMainFocusClasses();
             openFsmModal(node.id);
+          } else if (act === "all") {
+            state.selectedNodeId = node.id;
+            applyMainFocusClasses();
+            allDataOf(isMap && node.outputs[0] ? `${node.id}.${node.outputs[0].port}` : node.id);
           } else if (act === "peek") {
             state.selectedNodeId = node.id;
             applyMainFocusClasses();
@@ -1179,11 +1185,13 @@
         <div class="insp-quick-actions">
           ${isMap ? `<button id="inspOpenMapper" class="btn btn-secondary btn-sm">${tx`Open Mapper`}</button>` : ""}
           ${isFsm ? `<button id="inspOpenFsm" class="btn btn-secondary btn-sm">${tx`Open FSM editor`}</button>` : ""}
-          ${canPeek(n) ? `<button id="inspPeekBtn" class="btn btn-ghost btn-sm">${tx`Peek at the data`}</button>` : ""}
+          ${canPeek(n) ? `<button id="inspPeekBtn" class="btn btn-ghost btn-sm">${tx`Peek at the data`}</button> <button id="inspAllBtn" class="btn btn-ghost btn-sm">${window.TEXT.allData.open}</button>` : ""}
+          ${canPeek(n) && isEntry(n) ? `<button id="inspOverviewBtn" class="btn btn-ghost btn-sm">${esc(window.TEXT.overview.open)}</button>` : ""}
           ${n.stage_type === "source.file" ? `<button id="inspFillBtn" class="btn btn-ghost btn-sm" title="${esc(window.TEXT.addStep.fillHint)}">${esc(window.TEXT.addStep.fill)}</button>` : ""}
           ${n.stage_type === "subflow" && n.subflow ? `<button id="inspOpenSub" class="btn btn-secondary btn-sm">${tx`Open this subflow`}</button>` : ""}
           <button id="inspJumpMdBtn" class="btn btn-ghost btn-sm" title="${tx`Go to this step in Preview MD`}">${tx`Markdown`}</button>
         </div>
+        ${n.rules ? `<p class="muted">${esc(window.TEXT.addStep.rules)} <a href="/format#${encodeURIComponent(n.rules)}">${esc(n.rules)}</a></p>` : ""}
       </div>
     `;
 
@@ -1462,6 +1470,10 @@
         peekStage(target);
       });
     }
+
+    $("inspAllBtn")?.addEventListener("click", () => allDataOf(isMap && n.outputs[0] ? `${n.id}.${n.outputs[0].port}` : n.id));
+
+    $("inspOverviewBtn")?.addEventListener("click", () => overviewOf(n));
 
     const jumpMdBtn = $("inspJumpMdBtn");
     if (jumpMdBtn) {
@@ -3727,17 +3739,13 @@
     $("addStageId").select();
   }
 
-  /** Send a file of this person to data/in; the place in the project, or null when it was not agreed. */
-  async function sendFile(file) {
-    const T = window.TEXT.addStep;
-    if (file.size > 60 * 1024 * 1024) throw new Error(T.tooBig);
-    const send = (more) => api(`/api/file?name=${encodeURIComponent(file.name)}${more}`, { method: "POST", body: file, headers: {} });
-    let r = await send("");
-    if (r.taken) {
-      if (!confirm(T.replace(r.uri))) return null;
-      r = await send("&replace=1");
-    }
-    return r.uri;
+  // What to check in a pipeline that was just drafted from a file.
+  function tellRemarks(file) {
+    let kept = null;
+    try { kept = JSON.parse(sessionStorage.getItem("clearpipe.remarks")); } catch { /* nothing kept */ }
+    if (kept?.id !== file) return;
+    try { sessionStorage.removeItem("clearpipe.remarks"); } catch { /* nothing kept */ }
+    toast(window.TEXT.make.lookAt(kept.list.join("\n")));
   }
 
   const fileColumns = (uri) => api("/api/file/columns", { method: "POST", body: JSON.stringify({ uri }) });
@@ -3756,7 +3764,7 @@
     const T = window.TEXT.addStep;
     try {
       setStatus(tx`Reading ${file.name}…`, "busy");
-      const uri = await sendFile(file);
+      const uri = await window.sendFile(file);
       if (!uri) return setStatus(tx`Saved`, "ok");
       // A new version of a file that a step here reads already.
       const reads = state.graph.nodes.find((n) => n.stage_type === "source.file" && n.config?.uri === uri);
@@ -3870,22 +3878,36 @@
     const params = state.graph?.params || [];
     const known = getRuntimeParams();
     const others = params.some((p) => p.name !== "biz_date");
-    const missing = params.some((p) => p.required && p.default == null && !known[p.name]);
+    const missing = params.some((p) => p.required && p.default == null && !p.from && !known[p.name]);
     if (!missing && !(always && others)) return go();
     $("paramsFields").innerHTML = params
       .map((p) => {
-        const must = p.required && p.default == null;
+        const must = p.required && p.default == null && !p.from;
+        // Its default is only for the first run, so it is not filled in.
+        const usual = p.from ? tx`from ${p.from} of an earlier day` : p.default ?? "";
         const type = p.param_type === "date" ? "date, e.g. 2026-12-23" : p.param_type;
         return `<label class="form-field">
           <span>${esc(p.name)} <small>${esc(type)}</small>${must ? ` <em class="must">${tx`required</em>`}` : ""}</span>
           <input type="text" autocomplete="off" spellcheck="false" ${must ? "required" : ""}
-            value="${esc(known[p.name] ?? p.default ?? "")}" placeholder="${esc(p.default ?? "")}" />
+            value="${esc(known[p.name] ?? (p.from ? "" : usual))}" placeholder="${esc(usual)}" />
+          <small data-day="${esc(p.name)}"></small>
         </label>`;
       })
       .join("");
     const form = $("paramsForm");
     const inputs = [...form.querySelectorAll("input")];
     form.querySelector("[type=submit]").textContent = action;
+    // Which day last_month_end_business and so on stand for, with the business date as it is now.
+    let turn = 0;
+    const days = async () => {
+      const now = ++turn, file = state.currentFile;
+      const typed = Object.fromEntries(params.map((p, i) => [p.name, inputs[i].value.trim()]));
+      const { dates } = await api("/api/pipeline/dates", { method: "POST", body: JSON.stringify({ file, env: $("envInput").value.trim() || "dev", params: typed }) }).catch(() => ({ dates: {} }));
+      if (now !== turn) return;
+      form.querySelectorAll("[data-day]").forEach((s) => { const d = dates[s.dataset.day]; s.textContent = d ? (d.day ? `= ${d.day}` : d.problem) : ""; });
+    };
+    form.oninput = () => { clearTimeout(form.wait); form.wait = setTimeout(days, 250); };
+    days();
     form.onsubmit = (e) => {
       e.preventDefault();
       const given = {};
@@ -3893,7 +3915,7 @@
         const v = inputs[i].value.trim();
         if (p.name === "biz_date") $("bizDateInput").value = v;
         // An unchanged default is left to the pipeline, which may work it out at the time.
-        else if (v && v !== p.default) given[p.name] = v;
+        else if (v && (p.from || v !== p.default)) given[p.name] = v;
       }
       state.runParams[state.currentFile] = given;
       $("paramsModal").classList.add("hidden");
@@ -4013,14 +4035,49 @@
           ${tx`<strong>Output <code>${esc(res.path)}</code></strong>`}
           <span class="muted">${tx`(${res.rows.length} / ${res.total_rows} rows)`}</span>
           <a class="btn btn-ghost btn-sm" href="/api/output/download?path=${encodeURIComponent(res.path)}" download>${tx`Download`}</a>
+          <button type="button" class="btn btn-ghost btn-sm" data-all>${window.TEXT.allData.open}</button>
         </div>
         <table class="data-table"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>
       `;
+      $("dtab-peek").querySelector("[data-all]").addEventListener("click", () => window.allData.open({ from: { kind: "output", path }, name: "output", env: $("envInput").value.trim() || "dev" }));
       setStatus(tx`Output loaded`, "ok");
     } catch (e) {
       setStatus(tx`Cannot preview`, "err");
       $("dtab-peek").innerHTML = `<div class="diag-item"><span class="badge badge-err">${tx`Error`}</span><span>${esc(e.message)}</span></div>`;
     }
+  }
+
+  /** What is in the rows of a source; checks that somebody adds there become a step below it, or
+      rules of the dataset or table that every pipeline follows. */
+  function overviewOf(n) {
+    const O = window.TEXT.overview, target = n.outputs?.[0]?.port ? `${n.id}.${n.outputs[0].port}` : n.id, file = state.currentFile;
+    const ask = (path, more) => api(path, { method: "POST", body: JSON.stringify({ file, target, ...more }) });
+    withParams(O.open, false, () => window.dataOverview.open(target, () => ask("/api/pipeline/overview", { env: $("envInput").value.trim() || "dev", params: getRuntimeParams() }), !document.body.classList.contains("no-build") && (async (checks, everywhere) => {
+      if (state.currentFile !== file) return;
+      if (everywhere) {
+        const g = await ask("/api/pipeline/add-checks", { checks, everywhere });
+        await window.refreshObjects?.();
+        applyGraph(g, true);
+        return void toast(O.doneRules(g.nodes.find((x) => x.id === n.id)?.rules || ""));
+      }
+      const had = new Set(state.graph.nodes.map((x) => x.id)), g = await ask("/api/pipeline/add-checks", { checks });
+      applyGraph(g, true);
+      const id = g.nodes.find((x) => !had.has(x.id))?.id;
+      if (!id) return;
+      selectNode(id);
+      toast(O.done(id));
+    }), n.config?.dataset || n.config?.table));
+  }
+
+  /** Every row of a node, and a SELECT over it and the other nodes. */
+  function allDataOf(target) {
+    const names = state.graph.nodes.filter(canPeek).flatMap((n) => (["transform.map", "transform.route"].includes(n.stage_type) && n.outputs.length ? n.outputs.map((o) => `${n.id}.${o.port}`) : [n.id]));
+    withParams(window.TEXT.allData.open, false, () => window.allData.open({
+      from: { kind: "step", file: state.currentFile, target, params: getRuntimeParams() },
+      name: target,
+      env: $("envInput").value.trim() || "dev",
+      tables: names,
+    }));
   }
 
   function peekStage(target) {
@@ -4053,12 +4110,14 @@
           ${tx`<strong>Peek <code>${esc(res.stage_id)}</code></strong>`}
           <span class="muted">${tx`(${res.rows.length} / ${res.total_rows} rows)`}</span>
           ${res.outputs.length ? `<span role="group" aria-label="${tx`Outputs`}">${res.outputs.map((o) => `<button type="button" class="seg-btn${o === res.stage_id ? " active" : ""}" aria-pressed="${o === res.stage_id}" data-peek="${esc(o)}">${esc(o.includes(".") ? o.slice(o.indexOf(".") + 1) : o)}</button>`).join("")}</span>` : ""}
+          <button type="button" class="btn btn-ghost btn-sm" data-all>${window.TEXT.allData.open}</button>
           ${maskBadges}
         </div>
         <table class="data-table"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>
       `;
       // With the values that were given just now.
       $("dtab-peek").querySelectorAll("[data-peek]").forEach((b) => b.addEventListener("click", () => peekWithParams(b.dataset.peek)));
+      $("dtab-peek").querySelector("[data-all]").addEventListener("click", () => allDataOf(res.stage_id));
       setStatus(tx`Peek ready`, "ok");
     } catch (e) {
       setStatus(tx`Peek failed`, "err");

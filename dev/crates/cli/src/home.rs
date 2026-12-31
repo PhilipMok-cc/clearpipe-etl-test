@@ -45,7 +45,7 @@ pub struct Home {
 }
 
 const FIRST: &str = r#"# Settings of ClearPipe on this machine. Paths start from this folder, so the whole folder can be
-# moved. Never write a password here: give it to the program as an environment variable.
+# moved. Never write a password here.
 
 # env = "prod"        # the environment of this machine; without it: dev
 port = 7421           # address of the pages: http://127.0.0.1:7421
@@ -73,7 +73,7 @@ const IGNORE: &str = "\
 .DS_Store
 ";
 
-const FOLDERS: [&str; 8] = ["pipelines", "schedules", "services", "formats", "params", "calendars", "data/in", "data/out"];
+const FOLDERS: [&str; 9] = ["pipelines", "schedules", "services", "compares", "formats", "params", "calendars", "data/in", "data/out"];
 
 impl Home {
     /// Where the home folder is or would be: as asked, from the environment, or the usual place.
@@ -139,8 +139,16 @@ impl Home {
 
     /// Make a home folder with its first project. A folder with something else in it is left alone.
     pub fn create(dir: &Path) -> Result<Self> {
-        // A first start that was cut off leaves some of these; accounts can be made before it.
-        let own = [".DS_Store", "lost+found", "logs", "projects", ".config.toml.part", accounts::FILE];
+        let mut home = Self::without_projects(dir)?;
+        // The settings come last: without them, the next start can tell that this one did not finish.
+        home.add(DEFAULT, None)?;
+        Ok(home)
+    }
+
+    /// The same, for a project that is there already. It is only written with its first project.
+    fn without_projects(dir: &Path) -> Result<Self> {
+        // A first start that was cut off leaves some of these; accounts and passwords can be made before it.
+        let own = [".DS_Store", "lost+found", "logs", "projects", ".config.toml.part", accounts::FILE, connectors::secrets::FILES[0], connectors::secrets::FILES[1]];
         let used = fs::read_dir(dir).into_iter().flatten().flatten().any(|e| !own.iter().any(|n| e.file_name() == *n) && !e.file_name().to_string_lossy().starts_with("accounts.db-"));
         if used {
             bail!("'{}' has no {CONFIG} but is not empty, so nothing was changed; choose an empty folder with --home", dir.display());
@@ -148,10 +156,49 @@ impl Home {
         let make = |d: &Path| fs::create_dir_all(d).with_context(|| format!("cannot make '{}'; choose another folder with --home or {VARIABLE}", d.display()));
         make(dir)?;
         make(&dir.join("logs"))?;
-        let mut home = Self { dir: dir.to_path_buf(), doc: FIRST.parse().expect("written above") };
-        // The settings come last: without them, the next start can tell that this one did not finish.
-        home.add(DEFAULT, None)?;
-        Ok(home)
+        Ok(Self { dir: dir.to_path_buf(), doc: FIRST.parse().expect("written above") })
+    }
+
+    /// The name that a project folder has here, or could have.
+    pub fn name_of(home: Option<&Self>, root: &Path) -> Result<String> {
+        let same = |f: &Path| f == root || ir::canonical(f).is_ok_and(|a| ir::canonical(root).is_ok_and(|b| a == b));
+        for (name, folder) in home.map(|h| Ok::<_, anyhow::Error>((h, h.projects()?))).transpose()?.into_iter().flat_map(|(h, all)| all.into_iter().map(|(n, f)| (n, h.dir.join(f)))) {
+            if same(&folder) {
+                return Ok(name);
+            }
+        }
+        let own = root.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        let name: String = own.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+        Ok(if check_name(&name).is_ok() { name } else { format!("p{name}") })
+    }
+
+    /// The folder of every project.
+    pub fn folders(&self) -> Result<Vec<PathBuf>> {
+        Ok(self.projects()?.into_iter().map(|(_, f)| self.dir.join(f)).collect())
+    }
+
+    /// Whether a restored project can be written down under this name. Nothing is changed.
+    pub fn takes(home: Option<&Self>, name: &str, folder: &Path) -> Result<()> {
+        check_name(name)?;
+        let there = home.map(|h| h.projects()).transpose()?.into_iter().flatten().find(|(n, _)| n == name);
+        if let (Some((_, f)), Some(h)) = (there, home) {
+            if h.dir.join(&f) != folder {
+                bail!("there is a project '{name}' already: '{}'; give this one another name with --name", h.dir.join(f).display());
+            }
+        }
+        Ok(())
+    }
+
+    /// Write down a project that is in its folder now.
+    pub fn register(dir: &Path, name: &str, folder: &Path) -> Result<()> {
+        let mut home = match Self::open(dir)? {
+            Some(h) => h,
+            None => Self::without_projects(dir)?,
+        };
+        if !home.projects()?.iter().any(|(n, _)| n == name) {
+            home.add(name, Some(folder))?;
+        }
+        Ok(())
     }
 
     pub fn env(&self) -> Result<Option<String>> {
@@ -325,6 +372,8 @@ fn make_project(folder: &Path) -> Result<()> {
         // The page can only open pipelines that are there, so there is one to start from.
         ("pipelines/example.pipe.md", include_str!("new_project/example.pipe.md")),
         ("data/in/example.csv", include_str!("new_project/example.csv")),
+        // So that an assistant can write pipelines here without looking anything up elsewhere.
+        ("AGENTS.md", devx::guide::PROJECT),
         (".gitignore", IGNORE),
         ("clearpipe.toml", PROJECT),
     ];
@@ -338,6 +387,37 @@ fn make_project(folder: &Path) -> Result<()> {
         git(&["init", "-q"]);
     }
     Ok(())
+}
+
+/// A short script in the project that starts this program. Who only opens it with a double click has
+/// no command `clearpipe`, and the assistants that work in the project would not find it.
+pub fn leave_launcher(root: &Path) {
+    let write = || -> Result<()> {
+        let program = std::env::current_exe()?;
+        let (name, text) = launcher(cfg!(windows), program.to_str().context("its path is not text")?);
+        let file = root.join(".clearpipe").join(name);
+        if fs::read_to_string(&file).is_ok_and(|t| t == text) {
+            return Ok(());
+        }
+        fs::create_dir_all(root.join(".clearpipe"))?;
+        fs::write(&file, text)?;
+        #[cfg(unix)]
+        fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        Ok(())
+    };
+    // The pages work without it.
+    if let Err(e) = write() {
+        engine::log!("cannot write .clearpipe/clearpipe: {e:#}");
+    }
+}
+
+fn launcher(windows: bool, program: &str) -> (&'static str, String) {
+    if windows {
+        // A batch file is read in the code page of the machine, unless it says otherwise.
+        let page = if program.is_ascii() { "" } else { "@chcp 65001 >nul\r\n" };
+        return ("clearpipe.cmd", format!("{page}@\"{}\" %*\r\n", program.replace('%', "%%")));
+    }
+    ("clearpipe", format!("#!/bin/sh\n# Written by ClearPipe each time its pages are opened.\nexec '{}' \"$@\"\n", program.replace('\'', r"'\''")))
 }
 
 pub fn run(cmd: ProjectCommand, asked: Option<&Path>) -> Result<()> {
@@ -388,6 +468,10 @@ pub fn choose(project: Option<&Path>, asked: Option<&Path>, cwd: &Path, use_home
         if asked.is_none() && cwd.join(p).is_dir() {
             return Ok((cwd.join(p), None));
         }
+        // Without its folder, no project of it can be found, so that is what has to be put right.
+        if let Some(dir) = asked.map(|_| Home::place(asked)).transpose()?.filter(|d| !d.is_dir()) {
+            bail!("there is no home folder '{}'; check --home", dir.display());
+        }
         let Some(name) = name else {
             bail!("cannot open the project folder '{}'", p.display());
         };
@@ -420,6 +504,13 @@ pub fn choose(project: Option<&Path>, asked: Option<&Path>, cwd: &Path, use_home
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_script_that_starts_the_program_takes_any_folder() {
+        assert_eq!(launcher(false, "/a b/it's/clearpipe").1.lines().last().unwrap(), r#"exec '/a b/it'\''s/clearpipe' "$@""#);
+        assert_eq!(launcher(true, r"C:\100% me\clearpipe.exe"), ("clearpipe.cmd", "@\"C:\\100%% me\\clearpipe.exe\" %*\r\n".into()));
+        assert!(launcher(true, r"C:\下載\clearpipe.exe").1.starts_with("@chcp 65001 >nul\r\n@\"C:\\下載"));
+    }
 
     #[test]
     fn the_usual_place_is_the_persons_own_folder_on_a_desktop() {

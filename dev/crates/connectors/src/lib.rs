@@ -17,6 +17,7 @@ pub mod postgres;
 pub mod registry;
 pub mod remote;
 pub mod script;
+pub mod secrets;
 pub mod soap;
 mod script_file;
 pub mod tree;
@@ -28,7 +29,7 @@ pub use copybook::{
     decode_comp3, encode_comp3, encode_ebcdic_cp037, parse_copybook,
     CopybookCondition, CopybookField, CopybookLayout,
 };
-pub use excel::{stream_excel, ExcelSpec, ExcelWriter};
+pub use excel::{look_at_sheets, stream_excel, SheetCells, ExcelSpec, ExcelWriter};
 pub use script_file::FileScript;
 pub use fixed::{stream_fixed, FixedSpec, FixedType, TextEncoding};
 pub use fixed_write::{FixedWriteSpec, FixedWriter};

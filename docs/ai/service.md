@@ -93,7 +93,7 @@ amount = "money/amount"
 
 1. `sink.db` must use `mode = "merge"` and `keys` because the counterpart might resend data.
 2. Do not use `sink.file`, `exec.db`, `pre_sql`, `post_sql`, `transform.scd2`, `transform.surrogate_key`, or `transform.change_capture`.
-3. If a subflow is modified, the running service will use the new version within seconds. Run `clearpipe test` before modifying.
+3. If a subflow is modified, the running service will use the new version within seconds in `dev`. In other environments it only does so after `clearpipe service use <id>`, **ask the user first**. Run `clearpipe test` before modifying.
 4. For status codes, encryption, and addresses, see [../SERVICES.md](../SERVICES.md).
 
 ## Load files upon delivery

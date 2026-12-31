@@ -123,7 +123,12 @@ struct Running {
 
 impl Running {
     async fn start() -> Self {
+        Self::start_with(|_| ()).await
+    }
+
+    async fn start_with(prepare: impl FnOnce(&Path)) -> Self {
         let dir = project();
+        prepare(dir.path());
         view::switch(dir.path(), "price", true, true).unwrap();
         let task = tokio::spawn(serve(dir.path().to_path_buf()));
         let url = until(|| store::process(&store::open(dir.path()).unwrap()).unwrap().map(|p| p.address)).await;
@@ -250,6 +255,22 @@ async fn changes_take_effect_without_a_break() {
     r.wait(|s| s.status.as_ref().is_some_and(|x| x.version == "2")).await;
     assert_eq!(first(&r.send(Some(KEY_A), GOOD).await.1).as_deref(), Some("1560.00"));
 
+    // A design that names a column or a function that does not exist never takes the place of
+    // one that works. The first is seen when the file is checked, the second when it is loaded.
+    let good = fs::read_to_string(&rules).unwrap();
+    for (wrong, says) in [("amt >= $limit", "amtX >= $limit"), ("| amt | decimal(18, 2) | amt |", "| amt | decimal(18, 2) | no_such_function(amt) |")].map(|(a, b)| (good.replace(a, b), b)) {
+        assert_ne!(wrong, good);
+        fs::write(&rules, &wrong).unwrap();
+        let row = r.wait(|s| !s.message.is_empty()).await;
+        let word = says.split(['(', ' ']).find(|w| w.contains("amtX") || w.contains("no_such")).unwrap();
+        assert!(row.state == "ready" && row.message.contains(word), "{}", row.message);
+        assert_eq!(row.status.unwrap().version, "2");
+        assert_eq!(first(&r.send(Some(KEY_A), GOOD).await.1).as_deref(), Some("1560.00"));
+        assert!(!service::live::check(r.root(), "price", "dev").is_empty() || says.contains("no_such"));
+        fs::write(&rules, &good).unwrap();
+        r.wait(|s| s.message.is_empty()).await;
+    }
+
     // Off, and on again.
     view::switch(r.root(), "price", false, true).unwrap();
     until(|| store::statuses(&store::open(r.root()).unwrap()).unwrap().is_empty().then_some(())).await;
@@ -257,6 +278,85 @@ async fn changes_take_effect_without_a_break() {
     view::switch(r.root(), "price", true, true).unwrap();
     r.wait(|s| s.state == "ready").await;
     assert_eq!(r.send(Some(KEY_A), GOOD).await.0, 200);
+    r.stop().await;
+}
+
+/// Somebody who is still changing the design saves more than once. In `dev` the service waits
+/// until the files have been left alone for three seconds.
+#[tokio::test(flavor = "multi_thread")]
+async fn in_dev_a_design_that_is_still_changing_is_not_used() {
+    let r = Running::start().await;
+    let rules = r.root().join("pipelines/rules.pipe.md");
+    let text = fs::read_to_string(&rules).unwrap();
+    let version = || store::statuses(&store::open(r.root()).unwrap()).unwrap()["price"].version.clone();
+    for half in ["1a", "1b", "1c"] {
+        fs::write(&rules, text.replace("version = \"1\"", &format!("version = \"{half}\""))).unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(version(), "1", "a design that was saved {half} is not finished");
+    }
+    fs::write(&rules, text.replace("version = \"1\"", "version = \"2\"")).unwrap();
+    let start = Instant::now();
+    loop {
+        // Asked once a round: it may change between two questions.
+        let now = version();
+        if now == "2" {
+            break;
+        }
+        assert!(now == "1" && start.elapsed() < Duration::from_secs(20), "{now}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(start.elapsed() >= Duration::from_millis(2500), "used after {:?}", start.elapsed());
+    r.stop().await;
+}
+
+/// Outside `dev` a service that works keeps its design, and the data that came with it, until
+/// somebody chooses the new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn outside_dev_a_new_design_waits_until_it_is_chosen() {
+    let r = Running::start_with(|root| {
+        fs::write(root.join("clearpipe.toml"), "[service]\naddress = \"127.0.0.1:0\"\n\n[scheduler]\nenv = \"uat\"\n").unwrap();
+        fs::write(root.join("services/price.svc.md"), SERVICE.replace("from = \"api\"", "from = \"api\"\nrefresh = \"1s\"")).unwrap();
+    })
+    .await;
+    let first = |body: &Value| body["result"][0]["hkd"].as_str().map(String::from);
+    let (fx, rules) = (r.root().join("fx.csv"), r.root().join("pipelines/rules.pipe.md"));
+    let text = fs::read_to_string(&rules).unwrap();
+    assert!(!r.wait(|_| true).await.changed);
+
+    // New reference data alone is read at the next `refresh`.
+    fs::write(&fx, "ccy,rate\nUSD,7.8000\nJPY,0.0600\n").unwrap();
+    let start = Instant::now();
+    while first(&r.send(Some(KEY_A), GOOD).await.1).as_deref() != Some("6.00") {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // A new design is not used, however long it is left alone, and neither is data that comes with it.
+    fs::write(&rules, text.replace("version = \"1\"", "version = \"2\"").replace("default = \"100\"", "default = \"150\"")).unwrap();
+    fs::write(&fx, "ccy,rate\nUSD,7.8000\nJPY,0.0700\n").unwrap();
+    let row = r.wait(|s| s.changed).await;
+    assert_eq!((row.state.as_str(), row.message.as_str()), ("ready", ""));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let row = r.wait(|_| true).await;
+    assert!(row.changed && row.status.unwrap().version == "1");
+    let (status, body) = r.send(Some(KEY_A), GOOD).await;
+    assert_eq!((status, first(&body).as_deref()), (200, Some("6.00")), "{body}");
+
+    // A design with a mistake is refused when it is chosen, and the earlier one goes on.
+    fs::write(&rules, text.replace("type = \"transform.lookup\"", "type = \"transform.nothing\"")).unwrap();
+    assert!(view::use_new(r.root(), "price").is_err());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(first(&r.send(Some(KEY_A), GOOD).await.1).as_deref(), Some("6.00"));
+
+    // Chosen: the design and the data are used.
+    fs::write(&rules, text.replace("version = \"1\"", "version = \"2\"").replace("default = \"100\"", "default = \"150\"")).unwrap();
+    view::use_new(r.root(), "price").unwrap();
+    let row = r.wait(|s| s.status.as_ref().is_some_and(|x| x.version == "2")).await;
+    assert!(!row.changed);
+    assert_eq!(first(&r.send(Some(KEY_A), GOOD).await.1).as_deref(), Some("1560.00"));
+
+    // One that is off, or unknown, has nothing to choose.
+    assert!(view::use_new(r.root(), "nothing").is_err());
     r.stop().await;
 }
 
@@ -300,6 +400,8 @@ fn only_what_can_work_is_switched_on() {
     assert!(e.contains("a service writes no files"), "{e}");
     let e = wrong("limit = {", "biz_date = { type = \"date\", required = true }\nlimit = {");
     assert!(e.contains("calendar"), "{e}");
+    let e = wrong("limit = { type = \"int\",", "biz_date = { type = \"date\", default = \"2026-12-22\" }\nlimit = { type = \"int\", from = \"state.x.n\",");
+    assert!(e.contains("only for batch runs"), "{e}");
     let e = wrong("[input.txn]\nid = \"string!\"\nccy = \"string!\"\namt = \"decimal(18, 2)!\"\n", "").to_string();
     assert!(e.contains("txn"), "{e}");
     fs::write(&rules, &good).unwrap();
@@ -624,4 +726,20 @@ fn a_map_fits_json_and_xml() {
     let text = fs::read_to_string(dir.path().join("services/price.svc.md")).unwrap();
     fs::write(dir.path().join("services/price.svc.md"), text.replace("\"order", "\"call/order")).unwrap();
     assert_eq!(rows(&format!("<call><by>c1</by><order>{items}</order></call>")).0, want);
+}
+
+/// The caller gets the message of the rule and nothing about how the pipeline is built.
+#[tokio::test]
+async fn a_rule_can_refuse_with_its_own_message() {
+    let dir = project();
+    let root = dir.path();
+    let rules = root.join("pipelines/rules.pipe.md");
+    let text = fs::read_to_string(&rules).unwrap();
+    let column = "| amt | decimal(18, 2) | amt |";
+    assert_eq!(text.matches(column).count(), 1);
+    fs::write(&rules, text.replace(column, "| amt | decimal(18, 2) | CASE WHEN ccy = 'JPY' THEN fail(concat(id, ' is in a currency that we do not trade')) ELSE amt END |")).unwrap();
+    let refused = service::live::try_reply(root, "price", None, GOOD.as_bytes(), "dev", 256).await.unwrap().unwrap_err();
+    assert_eq!((refused.code, refused.message.as_str()), ("refused_by_rules", "t1 is in a currency that we do not trade"));
+    let rest = GOOD.replace("JPY", "USD");
+    service::live::try_reply(root, "price", None, rest.as_bytes(), "dev", 256).await.unwrap().unwrap();
 }

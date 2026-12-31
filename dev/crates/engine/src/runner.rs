@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{bail, Context, Result};
 use connectors::rules::TableRules;
-use connectors::db::{bind_named, controls_transaction, delete_part, ends_transaction, select_all, BoundSql, Database, TableWrite, WriteMode};
+use connectors::db::{bind_named, controls_transaction, delete_part, ends_transaction, select_all, statement, BoundSql, Database, TableWrite, WriteMode};
 use connectors::{stream_excel, stream_tree, ExcelSpec, FileScript, NvmeCache, TextEncoding, TreeSpec};
 use datafusion::arrow::array::{Array, AsArray, Date32Array, Decimal128Array, RecordBatch, RecordBatchOptions, StringArray, UInt32Array, UInt64Array};
 use datafusion::arrow::compute::{cast, concat_batches, filter_record_batch, max, not, take_record_batch};
@@ -52,8 +52,9 @@ use futures::{Future, StreamExt};
 use connectors::FixedWriteSpec;
 use ir::format::{FormatFiles, FormatFolder};
 use ir::output::CsvOutput;
+use ir::rules::Rules;
 use ir::{
-    analyze_pii_lineage, expand_uri_template, normalize_table_ref, CircuitBreakerConfig, ColumnSpec, Connection, FieldType,
+    analyze_pii_lineage, expand_uri_template, fill_names, normalize_table_ref, CircuitBreakerConfig, ColumnSpec, Connection, FieldType,
     JoinContractIr, JoinKey, LookupRangeIr, MapOutput, ParamSource, ParamValue, PiiLineageReport, PipelineIR, PreflightConfig,
     ResolvedParams,
     StageKind, StageNode, TestSpec, UnmappedPolicy,
@@ -86,29 +87,40 @@ mod files;
 mod fixed;
 pub(crate) mod format;
 mod live;
+pub mod look;
+mod overview;
 pub(crate) mod parquet;
 mod pivot;
 mod record;
+mod remembered;
 mod remote;
+pub(crate) mod rules;
 mod scd2;
+pub use scd2::upkeep as dimension;
 mod sent;
 mod trial;
 mod tree;
+mod weight;
+pub use whole::read_source;
 pub use checks::{checked_days, checked_runs, Checked, CheckedDay, CheckedRun};
 pub use times::NodeTime;
 pub use record::{observed, run_records, RunRecord, Used};
-pub use types::output_types;
+pub use types::{check_expressions, output_types};
+pub use weight::{weight, Weight};
+pub use overview::{source_overview, Overview, OverviewColumn, SuggestedCheck, OVERVIEW_ROWS};
 pub use trial::{try_format, Trial, TrialColumn, TrialOptions, TrialOutput, TrialRow};
 mod surrogate;
 mod times;
 mod target;
 mod totals;
 mod types;
+mod whole;
 pub use sent::{list_sent, sent_from, settle_sent, SentAs, SentRow, SentTo, Service};
 pub use surrogate::{find_key, list_key_maps, KeyMapInfo};
 use early::{EarlySink, Flow};
 use live::{Closing, Live, ReadEnd};
-pub use dataset::{dataset_days, dataset_root, datasets_in, DatasetDay};
+pub use remembered::with_remembered;
+pub use dataset::{dataset_days, DatasetDay, DatasetPlaces};
 pub(crate) use dataset::{expected_columns, marks_in};
 use surrogate::{lock_shared_files, KeyMap};
 
@@ -129,7 +141,7 @@ use crate::udf::register_builtin_udfs;
 const DEV_PII_KEY: &str = crate::udf::DEV_TOKEN_KEY;
 
 /// How personal data is shown to whoever looks at rows.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Personal {
     /// Hidden from everybody: `C***0` in a node, tokens in a query.
     #[default]
@@ -207,6 +219,8 @@ pub struct RunSummary {
     pub pii_tainted_stages: HashMap<String, Vec<String>>,
     /// Things that did not stop the run but that someone should look at.
     pub warnings: Vec<String>,
+    /// Bytes that went to disk because the memory was too small.
+    pub on_disk: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -243,7 +257,7 @@ fn session_context(threads: usize, pool: Arc<QueryPool>) -> Result<SessionContex
         .with_target_partitions(threads.max(1))
         .set_bool("datafusion.execution.parquet.schema_force_view_types", false)
         .set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false);
-    let ctx = SessionContext::new_with_config_rt(session_cfg, Arc::new(runtime_env));
+    let ctx = crate::joins::context(session_cfg, Arc::new(runtime_env));
     register_builtin_udfs(&ctx);
     Ok(ctx)
 }
@@ -345,8 +359,10 @@ async fn stage_until(
 ) -> Result<StagedRun> {
     let mut stage = std::pin::pin!(stage_pipeline(ir, resolved, cfg));
     tokio::select! {
-        r = &mut stage => return r,
+        // Looked at first: a run that is asked to stop when it is just ready does not publish.
+        biased;
         () = stop => cfg.progress.stop(),
+        r = &mut stage => return r,
     }
     // It looks between two batches of rows. A long sort has none for a while.
     if let Ok(r) = tokio::time::timeout(TIME_TO_STOP, &mut stage).await {
@@ -381,6 +397,7 @@ pub struct StagedRun {
     dimension_artifacts: Vec<StagingArtifact>,
     pub contracts: Vec<ContractOutcome>,
     pub warnings: Vec<String>,
+    on_disk: usize,
     database_steps: Vec<DatabaseStep>,
     /// `post_sql` of sources, run after everything else.
     last_steps: Vec<DatabaseStep>,
@@ -509,6 +526,7 @@ pub async fn stage_pipeline(
     resolved: &ResolvedParams,
     cfg: &EngineConfig,
 ) -> Result<StagedRun> {
+    remembered::check_read(ir, resolved)?;
     let ir = &*ir.with_formats(&param_texts(resolved))?;
     sweep_temp_dirs();
     let cut_off = sweep_staging(&output_dirs(ir, resolved));
@@ -560,9 +578,9 @@ async fn stage_all(exec: &mut Executor<'_>, ir: &PipelineIR, resolved: &Resolved
                     StageKind::SinkCall { .. } => Box::pin(exec.prepare_calls(stage)).await,
                     _ => exec.write_sink(stage).await,
                 };
-                sink.map(|rows| written = Some(rows)).with_context(|| format!("sink '{stage_id}'"))
+                sink.map(|rows| written = Some(rows)).map_err(crate::stop::plain).with_context(|| format!("sink '{stage_id}'"))
             }
-            false => exec.run_stage(stage).await.with_context(|| format!("stage '{stage_id}'")),
+            false => exec.run_stage(stage).await.map_err(crate::stop::plain).with_context(|| format!("stage '{stage_id}'")),
         };
         exec.after_reading(stage, done).await?;
         if let Some(input) = stage.kind.sink_input() {
@@ -710,6 +728,19 @@ async fn publish_all(
                     let done = done.with_context(|| {
                         format!("sink '{id}': writing '{}' ({})", write.table, databases.outcome())
                     })?;
+                    let mut rows = done.rows;
+                    if let Some(m) = &done.missing {
+                        let found = format!("{} rows are not in '{}', such as the key '{}'", m.rows, write.table, m.example);
+                        if !matches!(ir.stages.get(id).map(|s| &s.kind), Some(StageKind::SinkDb { ignore_missing: true, .. })) {
+                            bail!(
+                                "sink '{id}': ROWS_NOT_FOUND: {found}. mode = \"update\" adds no rows ({}); use mode = \"merge\" to add them, \
+                                 or on_miss = \"ignore\" to leave them out",
+                                databases.outcome()
+                            );
+                        }
+                        rows -= m.rows;
+                        staged.warnings.push(format!("sink '{id}': {found}; they were left out"));
+                    }
                     if let Some(s) = staged.sinks.iter_mut().find(|s| s.stage_id == *id) {
                         s.method = Some(match (&s.method, write.mode) {
                             (_, WriteMode::Delete) => format!("{} rows deleted", done.rows),
@@ -722,7 +753,7 @@ async fn publish_all(
                         target: database_uri(name, &write.table),
                         mode: mode.clone(),
                         method: done.method,
-                        rows: done.rows,
+                        rows,
                     });
                 }
             }
@@ -776,11 +807,20 @@ async fn publish_all(
 
     let datasets = || ir.stages.values().filter_map(|s| Some((s.dataset.as_ref().filter(|_| s.kind.is_sink())?, *s.path_templates().first()?)));
     for (d, path) in datasets() {
-        let Some(keep) = ir.defaults.dataset.keep else { break };
+        let Some(keep) = ir.defaults.dataset.keep_of(&d.name) else { continue };
         let done = expand_uri_template(path, resolved).map_err(anyhow::Error::from).and_then(|p| dataset::delete_old_days(d, &p, keep));
         if let Err(e) = done {
             staged.warnings.push(format!("old days of dataset '{}' could not be deleted: {e:#}", d.name));
         }
+    }
+
+    if datasets().next().is_some() {
+        if let Err(e) = dataset::remember_folders(ir, resolved) {
+            staged.warnings.push(format!("the folders of the datasets could not be noted in '{}': {e:#}", resolved.state_dir.display()));
+        }
+        let places = DatasetPlaces::new(&ir.defaults, resolved);
+        let names: std::collections::BTreeSet<&str> = datasets().map(|(d, _)| d.name.as_str()).collect();
+        staged.warnings.extend(names.into_iter().filter_map(|n| places.left_behind_note(n)));
     }
 
     staged.keep_checks(ir, resolved, cfg, true);
@@ -804,9 +844,11 @@ async fn publish_all(
     let mut audit_bundle_path = None;
     if cfg.emit_audit_bundle && !(staged.artifacts.is_empty() && staged.outgoing.is_empty() && tables.is_empty()) {
         // Next to the first local output file; a run without one uses the output folder.
-        let data = datasets().next().and_then(|_| dataset::dataset_root(&ir.defaults, resolved).ok());
+        let places = DatasetPlaces::new(&ir.defaults, resolved);
+        let roots: Vec<&Path> = datasets().filter_map(|(d, _)| places.root(&d.name).ok()).collect();
+        let data = roots.first();
         let output = staged.artifacts.iter().map(|a| Path::new(&a.target_uri)).find(|p| {
-            (resolved.state_dir.as_os_str().is_empty() || !p.starts_with(&resolved.state_dir)) && data.as_ref().is_none_or(|d| !p.starts_with(d))
+            (resolved.state_dir.as_os_str().is_empty() || !p.starts_with(&resolved.state_dir)) && !roots.iter().any(|d| p.starts_with(d))
         });
         let dir = match output.and_then(Path::parent) {
             Some(d) => Some(d.to_path_buf()),
@@ -858,6 +900,7 @@ async fn publish_all(
         audit_bundle_path,
         pii_tainted_stages: std::mem::take(&mut staged.pii_tainted_stages),
         warnings: std::mem::take(&mut staged.warnings),
+        on_disk: staged.on_disk,
     })
 }
 
@@ -901,14 +944,40 @@ pub fn check_format_folder(folder: &str, defaults: &ir::ProjectDefaults) -> Resu
     Ok((good, wrong))
 }
 
+/// Check the files of rules directly in `folder`. For each its name, and what it is for or what is
+/// wrong with it.
+pub fn check_rules_folder(folder: &str, defaults: &ir::ProjectDefaults) -> Vec<(String, Result<String>)> {
+    let folder = folder.trim_end_matches('/');
+    let mut out = Vec::new();
+    for path in ir::rules::format_paths(&defaults.root, folder) {
+        let name = path[folder.len() + 1..].trim_end_matches(".format.md");
+        // Those of folders below are checked with them, and mistakes in others with the formats.
+        if name.contains('/') {
+            continue;
+        }
+        if let Some(found) = check_rules_file(&path, defaults).filter(|f| f.as_ref().map_or_else(|e| !e.is::<ir::IrError>(), |_| true)) {
+            out.push((name.to_string(), found));
+        }
+    }
+    out
+}
+
+/// What a file of rules is for, or what is wrong with it; `None` when it describes a file.
+pub fn check_rules_file(path: &str, defaults: &ir::ProjectDefaults) -> Option<Result<String>> {
+    match Rules::load(path, defaults) {
+        Ok(r) => r.map(|r| rules::check_file(&r, defaults)),
+        Err(e) => Some(Err(e.into())),
+    }
+}
+
 /// A value for each parameter that is only known when the pipeline runs.
-pub fn stand_ins(p: &PipelineIR) -> HashMap<String, String> {
+fn stand_ins(p: &PipelineIR) -> HashMap<String, String> {
     let later = p.params.iter().filter(|d| d.default.is_none());
     // Any value of the right type will do.
     let later = later.map(|d| {
         let value = match d.param_type {
             ir::FieldType::String => "x",
-            ir::FieldType::Int64 | ir::FieldType::Decimal { .. } => "0",
+            ir::FieldType::Int64 | ir::FieldType::Decimal { .. } | ir::FieldType::Double => "0",
             ir::FieldType::Boolean => "true",
             ir::FieldType::Date => "2000-01-01",
             ir::FieldType::Timestamp => "2000-01-01 00:00:00",
@@ -918,10 +987,18 @@ pub fn stand_ins(p: &PipelineIR) -> HashMap<String, String> {
     later.collect()
 }
 
+/// The values of a pipeline before anybody runs it.
+pub fn resolve_stand_ins(root: &Path, p: &PipelineIR, env: &str) -> std::result::Result<ResolvedParams, ir::IrError> {
+    let mut sys = ResolvedParams::default_sys(&p.defaults.timezone);
+    // The calendar need not have the year of a date that only stands in.
+    sys.insert("calendar".into(), String::new());
+    ir::resolve_params(root, &p.param_sets, &p.params, env, &stand_ins(p), Some(sys))
+}
+
 /// Fails when the environment lacks something the pipeline names. Values that can only be given
 /// at run time are not asked for.
 pub fn check_env(root: &Path, p: &PipelineIR, env: &str) -> Result<()> {
-    let resolved = ir::resolve_params(root, &p.param_sets, &p.params, env, &stand_ins(p), None)?;
+    let resolved = resolve_stand_ins(root, p, env)?;
     for s in p.stages.values() {
         for t in s.path_templates().into_iter().chain(s.frame.lines().map(|l| l.text.as_str())) {
             match expand_uri_template(t, &resolved) {
@@ -930,13 +1007,20 @@ pub fn check_env(root: &Path, p: &PipelineIR, env: &str) -> Result<()> {
                 Err(e) => return Err(e).with_context(|| format!("stage '{}'", s.id)),
             }
         }
+        let connection = s.kind.database();
+        for (key, sql) in ir::sql_names::statements(s) {
+            let kind = connection.and_then(|c| resolved.connections.get(c)).map(|c| c.kind);
+            fill_names(sql, &resolved, kind).with_context(|| format!("stage '{}', {key}", s.id))?;
+        }
         if let Some(c) = &s.command {
             connectors::script::locate(root, &c.command[0]).with_context(|| format!("stage '{}'", s.id))?;
         }
         if let Some((_, format)) = s.kind.format_files() {
             format::check_expressions(format).with_context(|| format!("stage '{}'", s.id))?;
         }
+        rules::check_rules(s, root).with_context(|| format!("stage '{}'", s.id))?;
     }
+    remembered::check_from(p, &resolved)?;
     dataset::check_datasets(p, &resolved)
 }
 
@@ -1059,7 +1143,7 @@ pub fn changes_at_once(ir: &PipelineIR, resolved: &ResolvedParams) -> bool {
             _ => return false,
         };
         let Some(c) = resolved.connections.get(connection) else { return false };
-        sql.into_iter().flatten().any(|q| ends_transaction(c.kind, q))
+        sql.into_iter().flatten().any(|q| ends_transaction(c.kind, &fill_names(q, resolved, Some(c.kind)).unwrap_or_else(|_| q.clone())))
     })
 }
 
@@ -1087,7 +1171,7 @@ fn database_query(
     let kind = connection(resolved, name)?.kind;
     match (table, sql) {
         (Some(t), _) => Ok(BoundSql { sql: select_all(kind, &expand_uri_template(t, resolved)?), values: Vec::new() }),
-        (None, Some(s)) => bind_named(kind, s, &resolved.params),
+        (None, Some(s)) => statement(kind, s, resolved),
         (None, None) => bail!("source.db needs a table or sql"),
     }
 }
@@ -1099,7 +1183,7 @@ pub async fn table_columns(db: &mut Database, table: &str) -> Result<Vec<(String
     Ok(schema.fields().iter().map(|f| (f.name().clone(), field_type_of(f.data_type()))).collect())
 }
 
-/// The type of a parameter that can hold such a value, unless it could not be compared exactly.
+/// The type in `[schema]` that holds such values.
 pub(crate) fn field_type_of(t: &DataType) -> Option<FieldType> {
     Some(match t {
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => FieldType::String,
@@ -1108,6 +1192,7 @@ pub(crate) fn field_type_of(t: &DataType) -> Option<FieldType> {
         DataType::Date32 => FieldType::Date,
         DataType::Timestamp(..) => FieldType::Timestamp,
         DataType::Decimal128(p, s) => FieldType::Decimal { precision: *p, scale: *s },
+        DataType::Float32 | DataType::Float64 => FieldType::Double,
         _ => return None,
     })
 }
@@ -1214,15 +1299,7 @@ pub async fn peek_pipeline_stage(
     let mut table = normalize_table_ref(target_ref);
     let busiest;
     if !exec.ctx.table_exist(table.as_str())? && !target_ref.contains('.') {
-        let mut most = None;
-        for o in ir.named_outputs(target_ref) {
-            // Good rows first, however few they are.
-            let rows = (!o.ends_with(".reject"), exec.table_rows(&normalize_table_ref(&o)).await?);
-            if most.as_ref().is_none_or(|(n, _)| rows > *n) {
-                most = Some((rows, o));
-            }
-        }
-        if let Some((_, o)) = most {
+        if let Some(o) = exec.fullest_output(target_ref).await? {
             table = normalize_table_ref(&o);
             busiest = o;
             target_ref = &busiest;
@@ -1305,6 +1382,7 @@ pub async fn source_columns(
         }
         // DataFusion only opens the file here; nothing is read until the table is queried.
         StageKind::SourceCsv { schema, .. } | StageKind::SourceParquet { schema, .. } if schema.is_empty() => {
+            exec.without_rules = true;
             // On the heap: with every node in it, this is too large for the stack of a thread.
             Box::pin(exec.run_stage(stage)).await?;
             let table = exec.ctx.table(stage_id).await?;
@@ -1470,6 +1548,12 @@ struct Executor<'a> {
     shared: Option<&'a call::Shared>,
     /// For `try_format`.
     sampling: Option<trial::Sampling>,
+    /// Bad rows are counted and never stop anything, for an overview.
+    collect_bad: bool,
+    /// Sources are only opened to see their columns.
+    without_rules: bool,
+    /// CSV files that nobody has described are read as text: guessing would turn `00123` into 123.
+    as_text: bool,
     out: StagedRun,
 }
 
@@ -1549,6 +1633,9 @@ impl<'a> Executor<'a> {
             done: HashSet::new(),
             shared: None,
             sampling: None,
+            collect_bad: false,
+            without_rules: false,
+            as_text: false,
             out: StagedRun {
                 run_id: sys("run_id").unwrap_or_else(|| "run_local".to_string()),
                 attempt_id: sys("attempt_id").and_then(|s| s.parse().ok()).unwrap_or(1),
@@ -1556,6 +1643,7 @@ impl<'a> Executor<'a> {
                 artifacts: Vec::new(),
                 dimension_artifacts: Vec::new(),
                 contracts: Vec::new(),
+                on_disk: 0,
                 warnings,
                 database_steps: Vec::new(),
                 last_steps: Vec::new(),
@@ -1577,6 +1665,7 @@ impl<'a> Executor<'a> {
     /// Say so if the memory was too small, because it costs much time.
     fn tell_about_disk(&mut self) {
         let bytes = self.store.spilled() + self.queries_on_disk.load(Ordering::Relaxed) as usize;
+        self.out.on_disk = bytes;
         if bytes >= WORTH_TELLING {
             let gb = |b: usize| b as f64 / (1u64 << 30) as f64;
             self.out.warnings.push(format!(
@@ -1719,6 +1808,19 @@ impl<'a> Executor<'a> {
             out.push(RecordBatch::new_empty(input.schema()));
         }
         Ok(out)
+    }
+
+    /// Of a stage that has only named outputs, the one with the most rows.
+    async fn fullest_output(&self, stage: &str) -> Result<Option<String>> {
+        let mut most = None;
+        for o in self.ir.named_outputs(stage) {
+            // Good rows first, however few they are.
+            let rows = (!o.ends_with(".reject"), self.table_rows(&normalize_table_ref(&o)).await?);
+            if most.as_ref().is_none_or(|(n, _)| rows > *n) {
+                most = Some((rows, o));
+            }
+        }
+        Ok(most.map(|(_, o)| o))
     }
 
     async fn table_rows(&self, table: &str) -> Result<u64> {
@@ -1979,6 +2081,12 @@ impl<'a> Executor<'a> {
     // --- Stages ---------------------------------------------------------------------------
 
     async fn run_stage(&mut self, stage: &'a StageNode) -> Result<()> {
+        let Some(rules) = stage.rules.as_ref().filter(|_| !self.without_rules) else { return self.run_kind(stage).await };
+        Box::pin(self.run_kind(stage)).await?;
+        Box::pin(self.apply_rules(stage, rules)).await
+    }
+
+    async fn run_kind(&mut self, stage: &'a StageNode) -> Result<()> {
         let id = stage.id.as_str();
         self.threads = match self.input_bytes(stage) {
             Some(bytes) => self.threads_for(bytes),
@@ -2133,12 +2241,17 @@ impl<'a> Executor<'a> {
                 Ok(())
             }
             StageKind::SourceCsv {
-                uri, has_header, schema, delimiter, encoding, on_parse_error_route, preflight, ..
+                uri, has_header, keep_text, schema, delimiter, encoding, on_parse_error_route, preflight,
             } => {
                 let paths = self.source_files(id, uri, "csv", preflight.as_ref())?;
                 let through = self.through(stage)?;
                 let encoding = encoding.as_deref().map(TextEncoding::parse).transpose()?.and_then(TextEncoding::for_reading);
                 let format = CsvFormat { delimiter: *delimiter, encoding, through: through.as_deref(), ..CsvFormat::default() };
+                let described = match schema.is_empty() && self.as_text {
+                    true => Some(files::all_text(&paths, *has_header, &format).with_context(|| format!("source '{id}'"))?),
+                    false => None,
+                };
+                let schema = described.as_ref().unwrap_or(schema);
                 if schema.is_empty() && (encoding.is_some() || through.is_some() || paths.iter().any(|p| is_gzip(p))) {
                     files::read_undescribed(&paths, *has_header, &format, self)
                         .and_then(|d| self.register(id, d))
@@ -2151,11 +2264,12 @@ impl<'a> Executor<'a> {
                     self.ctx.register_table(id, df.into_view())?;
                     return self.check_source_rows(id, preflight.as_ref()).await;
                 }
+                let exact = *keep_text || described.is_some();
                 let routed = on_parse_error_route.is_some();
                 let (has_header, schema, delimiter) = (*has_header, schema.clone(), *delimiter);
                 let threads = self.max_threads;
                 let read = move |sink: &mut RowSink| {
-                    let format = CsvFormat { delimiter, encoding, through: through.as_deref(), ..CsvFormat::default() };
+                    let format = CsvFormat { exact, delimiter, encoding, through: through.as_deref(), ..CsvFormat::default() };
                     let spec = CsvReadSpec { has_header, schema: &schema, lineage: routed, format, step: None, threads };
                     Ok(ReadEnd { counts: stream_csv(&paths, &spec, sink)?, notes: Vec::new() })
                 };
@@ -2200,13 +2314,14 @@ impl<'a> Executor<'a> {
                 self.out.warnings.extend(notes.into_iter().map(|n| format!("source '{id}': {n}")));
                 self.check_source_rows(id, preflight.as_ref()).await
             }
-            StageKind::SourceExcel { uri, sheet, range, has_header, schema, columns, on_parse_error_route, preflight } => {
+            StageKind::SourceExcel { uri, sheets, range, has_header, header_left, schema, columns, on_parse_error_route, preflight } => {
                 let paths = self.source_files(id, uri, "xlsx", preflight.as_ref())?;
                 let routed = on_parse_error_route.is_some();
                 let spec = ExcelSpec {
-                    sheet: sheet.as_deref(),
+                    sheets,
                     range: *range,
                     has_header: *has_header,
+                    header_left: *header_left,
                     schema,
                     columns,
                     lineage: routed,
@@ -2229,7 +2344,8 @@ impl<'a> Executor<'a> {
                         *p = cache.get_or_populate(p)?.path;
                     }
                 }
-                let df = self.read_parquet_files(id, &files, &paths, schema).await?;
+                let schema = self.with_rule_columns(stage, &files, schema)?;
+                let df = self.read_parquet_files(id, &files, &paths, &schema).await?;
                 self.ctx.register_table(id, df.into_view())?;
                 self.check_source_rows(id, preflight.as_ref()).await
             }
@@ -2480,7 +2596,10 @@ impl<'a> Executor<'a> {
         let expanded = expand_uri_template(uri, self.resolved)?;
         refuse_remote_uri(&expanded)?;
         if let Some(d) = self.ir.stages.get(id).and_then(|s| s.dataset.as_ref()) {
-            return dataset::files_of(d, &expanded);
+            return dataset::files_of(d, &expanded).map_err(|e| {
+                let note = DatasetPlaces::new(&self.ir.defaults, self.resolved).left_behind_note(&d.name);
+                note.map_or_else(|| anyhow::anyhow!("{e:#}"), |n| anyhow::anyhow!("{e:#}. {n}"))
+            });
         }
         let path = PathBuf::from(&expanded);
         if path.is_file() {
@@ -2535,7 +2654,9 @@ impl<'a> Executor<'a> {
 
     /// Why a bad row cannot be collected, or `None` when it can.
     fn bad_rows_are_lost(&self, id: &str, routed: bool) -> Option<String> {
-        if !routed {
+        if self.collect_bad {
+            None
+        } else if !routed {
             Some("set on_parse_error to collect such rows".to_string())
         } else if !self.peek && !self.ir.rejects_are_read(id) {
             Some(format!("on_parse_error is set, but no node reads '{id}.reject'; connect a sink to it"))
@@ -2590,6 +2711,7 @@ impl<'a> Executor<'a> {
     fn bind_statements(&mut self, id: &str, connection: &str, sql: &[String]) -> Result<Vec<BoundSql>> {
         let kind = self::connection(self.resolved, connection)?.kind;
         for s in sql {
+            let s = &fill_names(s, self.resolved, Some(kind))?;
             if controls_transaction(s) {
                 bail!(
                     "'{}': the run commits or undoes everything together at its end; leave COMMIT, ROLLBACK and \
@@ -2605,7 +2727,7 @@ impl<'a> Executor<'a> {
                 ));
             }
         }
-        sql.iter().map(|s| bind_named(kind, s, &self.resolved.params)).collect()
+        sql.iter().map(|s| statement(kind, s, self.resolved)).collect()
     }
 
     /// Run statements now; a preview undoes them when it is done.
@@ -3924,11 +4046,13 @@ impl<'a> Executor<'a> {
         let before = self.bind_statements(&stage.id, connection, pre_sql)?;
         let after = self.bind_statements(&stage.id, connection, post_sql)?;
         let replace = mode == "replace";
+        let by_key = mode == "merge" || mode == "update";
         let mut write = TableWrite {
             table: table.clone(),
             mode: match mode.as_str() {
                 "truncate" => WriteMode::Truncate,
                 "merge" if !keys.is_empty() => WriteMode::Merge,
+                "update" => WriteMode::Update,
                 _ => WriteMode::Insert,
             },
             keys: if replace { Vec::new() } else { keys.clone() },
@@ -3943,14 +4067,14 @@ impl<'a> Executor<'a> {
             None => own.insert(open_database(self.ir, self.resolved, connection).await?),
         };
         let mut checked = client.check_target(&write, &schema).await;
-        if mode == "merge" && keys.is_empty() {
+        if by_key && keys.is_empty() {
             let Some(primary) = checked?.primary else {
                 bail!(
-                    "merge without 'keys' goes by the primary key, but '{table}' has none or the input lacks a column of it; \
+                    "{mode} without 'keys' goes by the primary key, but '{table}' has none or the input lacks a column of it; \
                      add keys = [...] for the columns that tell rows apart"
                 );
             };
-            (write.mode, write.keys) = (WriteMode::Merge, primary);
+            (write.mode, write.keys) = (if mode == "update" { WriteMode::Update } else { WriteMode::Merge }, primary);
             checked = client.check_target(&write, &schema).await;
         }
         let delete = delete_when.as_ref().map(|_| TableWrite { mode: WriteMode::Delete, ..write.clone() });
@@ -4005,7 +4129,7 @@ impl<'a> Executor<'a> {
                 self.warn(format!("sink '{}': the input has no rows, so nothing in '{table}' was replaced", stage.id));
             }
         }
-        if write.mode == WriteMode::Merge {
+        if by_key {
             let keys = &write.keys;
             let exprs: Vec<String> = keys.iter().map(|k| quote(k)).collect();
             let from = quote(&source);
@@ -4013,7 +4137,7 @@ impl<'a> Executor<'a> {
             if found[0] != "0" {
                 bail!(
                     "DUPLICATE_KEYS: {} keys appear more than once in the input, such as '{}'; \
-                     a merge cannot tell which row should win",
+                     it is not known which row should win",
                     found[0],
                     found[1]
                 );
@@ -4021,6 +4145,9 @@ impl<'a> Executor<'a> {
             let empty: Vec<String> = exprs.iter().map(|k| format!("{k} IS NULL")).collect();
             let nulls =
                 self.count_sql(&format!("SELECT count(*) FROM {from} WHERE {}", empty.join(" OR "))).await?;
+            if nulls > 0 && mode == "update" {
+                bail!("NULL_KEYS: {nulls} rows have an empty key ({}); it is not known which rows of the table they mean", keys.join(", "));
+            }
             if nulls > 0 {
                 bail!("NULL_KEYS: {nulls} rows have an empty key ({}); a merge would insert them again on every run", keys.join(", "));
             }
@@ -4146,6 +4273,8 @@ impl<'a> Executor<'a> {
                 let mut values = HashMap::new();
                 for (i, c) in b.columns().iter().enumerate() {
                     let param_type = field_type_of(c.data_type())
+                        // Two servers may not agree that two such numbers are equal.
+                        .filter(|t| *t != FieldType::Double)
                         .with_context(|| format!("column '{}' cannot be a key of mode = \"replace\"", keys[i]))?;
                     values.insert(format!("k{i}"), ParamValue { value: format_cell(c, row), param_type, source: ParamSource::Runtime });
                 }
@@ -4844,7 +4973,7 @@ fn build_port_projection_sql(
     let mut items: Vec<String> = out
         .mapping
         .iter()
-        .map(|m| format!("CAST(({}) AS {}) AS {}", m.expr, m.field_type.to_sql_type(), m.target))
+        .map(|m| format!("CAST(({}) AS {}) AS {}", m.expr, m.field_type.to_sql_type(), quote(&m.target)))
         .collect();
 
     match out.unmapped {

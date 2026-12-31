@@ -91,6 +91,8 @@ If there is only one start time, write `start`, `days`, and `holiday` in the `sc
 
 When running multiple times a day, the pipeline output path must add `${param.run_time}` (the pipeline must declare `run_time`), otherwise the subsequent run will overwrite the previous one. Use the command `--at 1000` to specify the 10:00 run.
 
+No fixed time, only started by hand or by another system: `start = "manual"`. Run `clearpipe schedule start <id> --date 2026-12-22`; the business date always comes from `--date`. It cannot have a `deadline`, and `schedule enable` is not needed.
+
 ## Condition: `run_if`
 
 If not met, skip this task and only follow its downstream until the convergence point.
@@ -104,6 +106,7 @@ If not met, skip this task and only follow its downstream until the convergence 
 
 - Upstream `status` is `done`, `failed`, or `skipped`. Used upstream must be written in `after`.
 - To ensure subsequent tasks run regardless of whether they were skipped, write both the skipped task and its predecessor in `after`, such as the `notice` above. If you only write `after = ["score"]`, it will also be skipped if `score` is skipped.
+- To start when the first of several upstream jobs is done: `after = { any = ["a", "b"] }`. It starts once; failed and skipped do not count as done. It cannot use `rows` and `status` of these jobs, and must not read what they write, because the other one may still be running. `after = ["a", "b"]` waits for all.
 - `require` means "start only when condition is met", while `run_if` means "do not run if condition is not met". Do not confuse them.
 
 ## Parallel Branches
@@ -136,3 +139,5 @@ Rules:
 ## Specify machine: `worker`
 
 Only applies to pipelines. Machines are selected automatically by default; only write `worker = "dmz"` if the user requires a specific task to run on a certain machine, where the name is the name used when running `clearpipe worker --name dmz` on that machine. The `[scheduler]` in `clearpipe.toml` must have `workers`, otherwise `schedule check` will error. To write intermediate files for the next task to read to `${env.work_dir}/…`, the relevant pipelines will stay on the same machine. See [WORKERS.md](../WORKERS.md).
+
+The program decides how much RAM a job gets. Write `memory_mb = 8192` on a pipeline job only when the user asks for it; `cores = 4` matters only in Kubernetes.

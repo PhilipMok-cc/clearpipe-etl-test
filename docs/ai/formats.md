@@ -2,7 +2,7 @@
 
 This document is also an executable pipeline. A format file describes how a file is read, cleaned, and what is considered valid; where to write is determined by the pipeline.
 
-When to use: when files need cleaning, require a date from the file name or header, need row count or range checks, or when the format changes by date. If the file is very clean and only needs types, using `[schema]` in [nodes.md](nodes.md) is enough.
+When to use: when files need cleaning, require a date from the file name or header, need row count or range checks, or when the format changes by date. If the file is very clean and only needs types, using `[schema]` in [nodes.md](nodes.md) is enough. Only for CSV and fixed-width files; to clean and check datasets, database tables, Excel, JSON, XML and Parquet use [rules.md](rules.md).
 
 ~~~~toml pipeline
 id = "guide_formats"
@@ -28,7 +28,7 @@ One file per `formats/<name>.format.md`. Example: [data/guide_cust.format.md](da
 | Column | What to fill |
 | --- | --- |
 | `column` | Output column name |
-| `type` | `string`, `int`, `decimal(18, 2)`, `date(yyyyMMdd)`, `timestamp`, `boolean`. `!` means a value is required, `?` means it can be blank. `skip` does not load. Add `pii` for personal data |
+| `type` | `string`, `int`, `decimal(18, 2)`, `double` (only for rates), `date(yyyyMMdd)`, `timestamp`, `boolean`. `!` means a value is required, `?` means it can be blank. `skip` does not load. Add `pii` for personal data |
 | `from` | Leave empty: same column name within the file. `"Cust No"` (double quotes): another column name within the file. Other: added column, see the table below |
 | `clean` | SQL expression for cleaning; shows the original text from the file |
 | `check` | Condition; shows the value after cleaning and type conversion |
@@ -60,6 +60,7 @@ Configuration:
 | --- | --- |
 | `name` | The filename pattern. `{ }` indicates available variables; `{biz_date}` recognizes `20261222` and `2026-12-22`, others use `{biz_date:yyMMdd}` |
 | `format`, `encoding`, `delimiter`, `has_header` | Same as `source.file`. `quote = "none"`: quotes are treated as plain text; `"single"`: use single quotes |
+| `keep_text = true` | Text in a CSV file keeps the spaces around it, and `NULL` is an ordinary text; without it both are taken away. `clean` sees the text as written too, e.g. `nullif(trim(note), '')` |
 | `skip_lines = 2` | Number of lines to skip before the CSV header (or the first row of data), such as a report name |
 | `check` | Conditions between columns (e.g., `close_date >= open_date`) or for the entire file (e.g., `count(*) between 1 and 500000`). Fails if conditions are not met |
 | `warn` | Same syntax as `check`, but only issues a warning |

@@ -22,7 +22,7 @@ use crate::rules::{EmptyKeys, Limit, TableRules, TextUnit, TimeRange};
 use crate::blocking::{Batches, Each, Worker};
 use crate::db::{
     check_fractions, compare_columns, create_table, declared_type, exact, simple, BoundSql, Holds, Rows, TableWrite,
-    TargetColumn, TypeNames, Value, WriteMode, Written, BATCH_ROWS,
+    TargetColumn, TypeNames, Value, first_missing, key_of, Missing, WriteMode, Written, BATCH_ROWS,
 };
 use crate::upper::{quote, quote_exact, same, shown, split, split_table};
 
@@ -114,11 +114,7 @@ impl Session {
 
 fn open(c: &Connection) -> Result<Link> {
     let at = || format!("connection '{}' ({}:{}/{})", c.name, c.host, c.port, c.database);
-    let password = std::env::var(&c.password_env).ok();
-    let missing = match password {
-        Some(_) => String::new(),
-        None => format!("; environment variable {} is not set", c.password_env),
-    };
+    let (password, missing) = crate::secrets::password(&c.password_env);
     let mut settings = vec![
         ("DATABASE", c.database.clone()),
         ("HOSTNAME", c.host.clone()),
@@ -518,8 +514,12 @@ struct Target {
 }
 
 impl Target {
+    fn holds(&self) -> Holds {
+        holds(&self.type_name, None, None)
+    }
+
     fn is_text(&self) -> bool {
-        holds(&self.type_name, None, None) == Holds::Text
+        self.holds() == Holds::Text
     }
 
     fn is_lob(&self) -> bool {
@@ -686,14 +686,15 @@ fn inspect(l: &Link, w: &TableWrite, input: &Schema) -> Result<(Vec<Target>, Tab
             (list, empty)
         })
         .collect();
-    if w.mode == WriteMode::Merge {
+    if w.goes_by_key() {
         let is_key = |cols: &[String]| {
             cols.len() == w.keys.len() && w.keys.iter().all(|k| cols.iter().any(|c| same(c, k)))
         };
         if !unique.iter().any(|(c, _)| is_key(c)) {
             let cols: Vec<&str> = targets.iter().filter(|t| t.is_key).map(|t| t.name.as_str()).collect();
             bail!(
-                "merge needs a primary key or unique index on exactly ({}), for example: CREATE UNIQUE INDEX ... ON {} ({})",
+                "{} needs a primary key or unique index on exactly ({}), for example: CREATE UNIQUE INDEX ... ON {} ({})",
+                w.mode.name(),
                 w.keys.join(", "),
                 quote_table(&w.table),
                 cols.join(", ")
@@ -702,12 +703,14 @@ fn inspect(l: &Link, w: &TableWrite, input: &Schema) -> Result<(Vec<Target>, Tab
         if targets.iter().any(|t| t.is_key && t.is_text()) {
             let loose = catalog(l, "SELECT 1 FROM SYSIBM.SYSDUMMY1 WHERE 'a' = 'A' OR 'e' = 'é'", &[])?;
             if !loose.is_empty() {
-                bail!("this database treats texts such as 'a' and 'A' as the same, so a merge by a text key could change the wrong row");
+                bail!("this database treats texts such as 'a' and 'A' as the same, so changing rows by a text key could change the wrong row");
             }
         }
     }
     // Preparing also checks what this user may do.
-    l.prepare(&write_sql(w, &targets))?;
+    if !w.mode.changes_rows() || w.goes_by_key() {
+        l.prepare(&write_sql(w, &targets))?;
+    }
     if w.mode == WriteMode::Truncate {
         l.prepare(&format!("DELETE FROM {}", quote_table(&w.table)))?;
     }
@@ -722,7 +725,7 @@ fn write_sql(w: &TableWrite, targets: &[Target]) -> String {
         let on: Vec<String> = targets.iter().map(|t| format!("{} = {}", t.name, t.cast())).collect();
         return format!("DELETE FROM {table} WHERE {}", on.join(" AND "));
     }
-    if w.mode != WriteMode::Merge {
+    if !w.mode.changes_rows() {
         return format!("INSERT INTO {table} ({}) VALUES ({})", names.join(", "), vec!["?"; names.len()].join(", "));
     }
     let given: Vec<String> = targets.iter().map(Target::cast).collect();
@@ -747,14 +750,17 @@ fn write_sql(w: &TableWrite, targets: &[Target]) -> String {
                 }
             })
             .collect();
-        update = format!(" WHEN MATCHED AND ({}) THEN UPDATE SET {}", differs.join(" OR "), set.join(", "));
+        // An update has to count the rows that it finds, also those that stay the same.
+        let which = if w.mode == WriteMode::Update { String::new() } else { format!(" AND ({})", differs.join(" OR ")) };
+        update = format!(" WHEN MATCHED{which} THEN UPDATE SET {}", set.join(", "));
+    }
+    let using = format!("MERGE INTO {table} t USING (VALUES ({})) l ({}) ON {}{update}", given.join(", "), names.join(", "), on.join(" AND "));
+    if w.mode == WriteMode::Update {
+        return using;
     }
     let from: Vec<String> = names.iter().map(|n| format!("l.{n}")).collect();
     format!(
-        "MERGE INTO {table} t USING (VALUES ({})) l ({}) ON {}{update} WHEN NOT MATCHED THEN INSERT ({}) VALUES ({})",
-        given.join(", "),
-        names.join(", "),
-        on.join(" AND "),
+        "{using} WHEN NOT MATCHED THEN INSERT ({}) VALUES ({})",
         names.join(", "),
         from.join(", ")
     )
@@ -772,16 +778,18 @@ fn write_table(l: &Link, w: &TableWrite, schema: &Schema, batches: Batches) -> R
     }
     method += match w.mode {
         WriteMode::Merge => "array merge",
+        WriteMode::Update => "array UPDATE",
         WriteMode::Delete => "array DELETE",
         _ => "array INSERT",
     };
     let kept: Vec<Option<u32>> = targets.iter().map(|t| t.digits).collect();
     let s = l.prepare(&write_sql(w, &targets))?;
     let (mut rows, mut deleted) = (0, 0);
+    let mut missing: Option<Missing> = None;
     for b in batches {
         let b = b?;
         check_fractions(&b, &kept)?;
-        let columns = b.columns().iter().zip(&targets).map(|(a, t)| simple(a, t.is_text())).collect::<Result<Vec<_>>>()?;
+        let columns = b.columns().iter().zip(&targets).map(|(a, t)| simple(a, t.holds())).collect::<Result<Vec<_>>>()?;
         let mut from = 0;
         while from < b.num_rows() {
             let n = block_rows(&columns, from, b.num_rows() - from);
@@ -791,6 +799,18 @@ fn write_table(l: &Link, w: &TableWrite, schema: &Schema, batches: Batches) -> R
             if !w.mode.by_key() && stored != n as Len {
                 bail!("sent {n} rows, but the database stored {stored}");
             }
+            if w.mode == WriteMode::Update && stored < n as Len {
+                let gone = (n as Len - stored) as u64;
+                if let Some(m) = &mut missing {
+                    m.rows += gone;
+                } else {
+                    let row = first_missing(n, |r| {
+                        let some: Vec<ArrayRef> = parts.iter().map(|c| c.slice(r.start, r.len())).collect();
+                        Ok(u64::try_from(write_block(&s, &some, &targets, w.mode, r.len())?).unwrap_or(0))
+                    })?;
+                    missing = Missing::of(gone, key_of(&b, &w.keys, from + row)?);
+                }
+            }
             from += n;
         }
         rows += b.num_rows() as u64;
@@ -799,7 +819,7 @@ fn write_table(l: &Link, w: &TableWrite, schema: &Schema, batches: Batches) -> R
     if w.mode == WriteMode::Delete {
         rows = deleted;
     }
-    Ok(Written { rows, method })
+    Ok(Written { rows, method, missing })
 }
 
 /// How many rows to send at once: every text takes as much room as the longest one.

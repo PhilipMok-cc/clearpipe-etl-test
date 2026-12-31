@@ -1,5 +1,6 @@
 //! A draft of a format file from one CSV file.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io::{BufReader, Read};
 use std::path::Path;
@@ -14,6 +15,8 @@ use crate::format_draft::{toml_text, Draft, DraftColumn, DraftRecord};
 
 /// Rows looked at; enough to see what a column holds.
 const MOST_ROWS: usize = 200_000;
+/// Rows that are shown.
+const SHOWN_ROWS: usize = 8;
 /// Text that is not in one of these is too rare to guess at.
 const ENCODINGS: [&str; 3] = ["big5", "gb18030", "shift_jis"];
 
@@ -53,60 +56,107 @@ pub fn from_csv(path: &Path, title: &str) -> Result<Draft> {
     let texts = |r: &csv::ByteRecord| r.iter().map(|f| String::from_utf8_lossy(f).trim_start_matches('\u{feff}').trim().to_string()).collect::<Vec<_>>();
     let first = texts(&record);
     let has_header = is_header(&first);
-    let mut seen: Vec<Seen> = first.iter().map(|_| Seen::default()).collect();
-    let mut rows = 0;
     if !has_header {
         d.settings.push("has_header = false".to_string());
-        first.iter().zip(&mut seen).for_each(|(v, s)| s.add(v));
-        rows = 1;
     }
-    let mut uneven = 0;
-    while rows < MOST_ROWS && reader.read_byte_record(&mut record)? {
-        rows += 1;
-        if record.len() != first.len() {
-            uneven += 1;
-            continue;
-        }
-        for (v, s) in record.iter().zip(&mut seen) {
-            s.add(String::from_utf8_lossy(v).trim());
-        }
+    let mut table = Table::new(first, has_header);
+    while table.rows < MOST_ROWS && reader.read_byte_record(&mut record)? {
+        table.add(record.len(), record.iter().map(String::from_utf8_lossy));
     }
-    if rows == 0 {
-        d.remarks.push("The file has headings but no data, so everything is text".to_string());
-    }
-    if uneven > 0 {
-        d.remarks.push(format!("{uneven} rows of the sample have a different number of columns from the headings; they would be bad rows"));
-    }
-
-    let mut columns: Vec<DraftColumn> = Vec::new();
-    for (i, s) in seen.iter().enumerate() {
-        let header = if has_header { first[i].clone() } else { String::new() };
-        let mut name = column_name(&header).unwrap_or_else(|| format!("col_{}", i + 1));
-        if columns.iter().any(|c| c.column == name) {
-            name = (2..).map(|n| format!("{name}_{n}")).find(|n| !columns.iter().any(|c| c.column == *n)).expect("endless");
-        }
-        let mut c = DraftColumn { column: name.clone(), ..DraftColumn::default() };
-        if has_header && !header.eq_ignore_ascii_case(&name) {
-            c.from = format!("\"{}\"", header.replace('"', "\"\""));
-        }
-        if has_header && first[..i].iter().any(|h| h.eq_ignore_ascii_case(&header)) {
-            d.remarks.push(format!("The heading {header:?} is there more than once; only the first can be read"));
-        }
-        let (kind, clean) = s.kind(&name, &mut d.remarks);
-        let empty = s.blank > 0 || rows == 0 || clean.starts_with("nullif");
-        c.kind = kind + if empty { "?" } else { "!" };
-        c.clean = clean;
-        // The same few values again and again are codes.
-        if s.filled >= 100 && s.few && s.values.len() <= 10 && c.kind.starts_with("string") {
-            c.add_note(&format!("the sample has only: {}", s.values.iter().cloned().collect::<Vec<_>>().join(", ")));
-        }
-        columns.push(c);
-    }
-    if columns.iter().any(|c| c.kind.ends_with('!')) {
-        d.remarks.push(format!("! after a type means it always has a value, because all {rows} rows of the sample do; change it to ? where it may be empty"));
-    }
+    d.sample = std::mem::take(&mut table.sample);
+    let columns = table.columns(&mut d);
     d.records.push(DraftRecord { columns, ..DraftRecord::default() });
     Ok(d)
+}
+
+/// Rows of a sample, and what is known of them so far.
+pub(crate) struct Table {
+    first: Vec<String>,
+    has_header: bool,
+    seen: Vec<Seen>,
+    pub(crate) rows: usize,
+    uneven: usize,
+    /// The first rows, for a person to look at.
+    pub(crate) sample: Vec<Vec<String>>,
+}
+
+impl Table {
+    pub(crate) fn new(first: Vec<String>, has_header: bool) -> Self {
+        let seen = first.iter().map(|_| Seen::default()).collect();
+        let mut t = Self { first, has_header, seen, rows: 0, uneven: 0, sample: Vec::new() };
+        if !has_header {
+            let first = t.first.clone();
+            t.add(first.len(), first.iter().map(|v| v.as_str().into()));
+        }
+        t
+    }
+
+    pub(crate) fn headings(&self) -> &[String] {
+        &self.first
+    }
+
+    /// The same rows, with other names.
+    pub(crate) fn with_names(self, names: Option<Vec<String>>) -> Self {
+        Self { first: names.unwrap_or(self.first), ..self }
+    }
+
+    pub(crate) fn add<'a>(&mut self, fields: usize, row: impl Iterator<Item = Cow<'a, str>>) {
+        self.rows += 1;
+        if fields != self.first.len() {
+            self.uneven += 1;
+            return;
+        }
+        let keep = self.sample.len() < SHOWN_ROWS;
+        let mut kept = Vec::new();
+        for (v, s) in row.zip(&mut self.seen) {
+            s.add(v.trim());
+            if keep {
+                kept.push(v.trim().chars().take(200).collect());
+            }
+        }
+        if keep {
+            self.sample.push(kept);
+        }
+    }
+
+    pub(crate) fn columns(self, d: &mut Draft) -> Vec<DraftColumn> {
+        let Self { first, has_header, seen, rows, uneven, .. } = self;
+        if rows == 0 {
+            d.remarks.push("The file has headings but no data, so everything is text".to_string());
+        }
+        if uneven > 0 {
+            d.remarks.push(format!("{uneven} rows of the sample have a different number of columns from the headings; they would be bad rows"));
+        }
+
+        let mut columns: Vec<DraftColumn> = Vec::new();
+        for (i, s) in seen.iter().enumerate() {
+            let header = if has_header { first[i].clone() } else { String::new() };
+            let mut name = column_name(&header).unwrap_or_else(|| format!("col_{}", i + 1));
+            if columns.iter().any(|c| c.column == name) {
+                name = (2..).map(|n| format!("{name}_{n}")).find(|n| !columns.iter().any(|c| c.column == *n)).expect("endless");
+            }
+            let mut c = DraftColumn { column: name.clone(), ..DraftColumn::default() };
+            if has_header && !header.eq_ignore_ascii_case(&name) {
+                c.from = format!("\"{}\"", header.replace('"', "\"\""));
+            }
+            if has_header && first[..i].iter().any(|h| h.eq_ignore_ascii_case(&header)) {
+                d.remarks.push(format!("The heading {header:?} is there more than once; only the first can be read"));
+            }
+            let (kind, clean) = s.kind(&name, &mut d.remarks);
+            let empty = s.blank > 0 || rows == 0 || clean.starts_with("nullif");
+            c.kind = kind + if empty { "?" } else { "!" };
+            c.clean = clean;
+            // The same few values again and again are codes.
+            if s.filled >= 100 && s.few && s.values.len() <= 10 && c.kind.starts_with("string") {
+                c.add_note(&format!("the sample has only: {}", s.values.iter().cloned().collect::<Vec<_>>().join(", ")));
+            }
+            columns.push(c);
+        }
+        if columns.iter().any(|c| c.kind.ends_with('!')) {
+            d.remarks.push(format!("! after a type means it always has a value, because all {rows} rows of the sample do; change it to ? where it may be empty"));
+        }
+        columns
+    }
 }
 
 /// What a `source.file` needs to read one CSV file without a format file.
@@ -116,10 +166,12 @@ pub struct ReadWith {
     /// `delimiter`, `encoding` and `has_header`, only where they are not the usual ones.
     pub settings: serde_json::Map<String, serde_json::Value>,
     pub remarks: Vec<String>,
+    pub sample: Vec<Vec<String>>,
 }
 
 pub fn read_with(path: &Path) -> Result<ReadWith> {
-    let d = from_csv(path, "")?;
+    let mut d = from_csv(path, "")?;
+    let sample = std::mem::take(&mut d.sample);
     let mut settings = serde_json::Map::new();
     let lines: toml_edit::DocumentMut = d.settings.join("\n").parse()?;
     for (k, v) in lines.iter().filter(|(k, _)| *k != "name") {
@@ -128,38 +180,56 @@ pub fn read_with(path: &Path) -> Result<ReadWith> {
     }
     // The first is about the pattern of the file name, the one about ! about the format file.
     let mut remarks: Vec<String> = d.remarks.into_iter().skip(1).filter(|r| !r.starts_with("! ")).collect();
-    let mut columns = Vec::new();
-    for c in d.records.into_iter().flat_map(|r| r.columns) {
-        let must = c.kind.chars().last().filter(|m| ['!', '?'].contains(m)).unwrap_or('?');
-        // Values are taken as they are here; what would have to be cleaned first stays text.
-        let kind = match c.clean.as_str() {
-            "" => c.kind.clone(),
-            clean => {
-                let name = c.header();
-                remarks.push(if clean.starts_with("replace") {
-                    format!("{name} has numbers such as 1,234, so it is read as text; a format file can clean it")
-                } else {
-                    format!("{name} has dates such as 00000000, so it is read as text; a format file can clean it")
-                });
-                format!("string{must}")
-            }
-        };
-        columns.push((c.header().replace("\"\"", "\""), kind));
+    let columns = d.records.into_iter().flat_map(|r| r.columns).map(|c| (c.header().replace("\"\"", "\""), uncleaned(&c, &mut remarks))).collect();
+    Ok(ReadWith { columns, settings, remarks, sample })
+}
+
+/// The type of a column that is read as it is.
+pub(crate) fn uncleaned(c: &DraftColumn, remarks: &mut Vec<String>) -> String {
+    let must = c.kind.chars().last().filter(|m| ['!', '?'].contains(m)).unwrap_or('?');
+    // Values are taken as they are here; what would have to be cleaned first stays text.
+    match c.clean.as_str() {
+        "" => c.kind.clone(),
+        clean => {
+            let name = c.header();
+            remarks.push(if clean.starts_with("replace") {
+                format!("{name} has numbers such as 1,234, so it is read as text; a format file can clean it")
+            } else {
+                format!("{name} has dates such as 00000000, so it is read as text; a format file can clean it")
+            });
+            format!("string{must}")
+        }
     }
-    Ok(ReadWith { columns, settings, remarks })
+}
+
+/// Where a date is in the name of a file.
+pub struct DateIn {
+    pub at: std::ops::Range<usize>,
+    pub date: NaiveDate,
+    /// `2026-12-22`, not `20261222`.
+    pub dashes: bool,
+}
+
+/// The date in the last part of a path.
+pub fn date_in(path: &str) -> Option<DateIn> {
+    let start = path.rfind('/').map_or(0, |i| i + 1);
+    let digits = regex::Regex::new(r"\d{8}|\d{4}-\d{2}-\d{2}").expect("valid regex");
+    let found = digits.find_iter(&path[start..]).find_map(|m| {
+        let date = NaiveDate::parse_from_str(&m.as_str().replace('-', ""), "%Y%m%d").ok().filter(|d| (1950..2100).contains(&chrono::Datelike::year(d)))?;
+        Some(DateIn { at: start + m.start()..start + m.end(), date, dashes: m.as_str().contains('-') })
+    });
+    found
 }
 
 /// `cust_HK_20261222.csv`: the date becomes `{biz_date}`.
 fn name_pattern(file: &str, remarks: &mut Vec<String>) -> String {
     let file = file.strip_suffix(".gz").unwrap_or(file);
-    let digits = regex::Regex::new(r"\d{8}|\d{4}-\d{2}-\d{2}").expect("valid regex");
-    let is_date = |t: &str| NaiveDate::parse_from_str(&t.replace('-', ""), "%Y%m%d").is_ok_and(|d| (1950..2100).contains(&chrono::Datelike::year(&d)));
-    let Some(found) = digits.find_iter(file).find(|m| is_date(m.as_str())) else {
+    let Some(found) = date_in(file) else {
         remarks.push("The file name has no date; when other files have different parts in the name, write them as {name} in name".to_string());
         return file.to_string();
     };
-    remarks.push(format!("In name only the date {} changes; when another part changes too, such as the region, write it as {{region}}", found.as_str()));
-    format!("{}{{biz_date}}{}", &file[..found.start()], &file[found.end()..])
+    remarks.push(format!("In name only the date {} changes; when another part changes too, such as the region, write it as {{region}}", &file[found.at.clone()]));
+    format!("{}{{biz_date}}{}", &file[..found.at.start], &file[found.at.end..])
 }
 
 fn encoding(start: &[u8], d: &mut Draft) -> Result<Option<&'static Encoding>> {
@@ -200,7 +270,7 @@ fn is_header(first: &[String]) -> bool {
     first.iter().all(named) && first.iter().collect::<BTreeSet<_>>().len() * 2 > first.len()
 }
 
-fn column_name(header: &str) -> Option<String> {
+pub(crate) fn column_name(header: &str) -> Option<String> {
     let mut out = String::new();
     for c in header.chars() {
         if c.is_alphanumeric() || c == '_' {

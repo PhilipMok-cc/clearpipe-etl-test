@@ -59,7 +59,23 @@ pub fn secrets(root: &Path, env: &str) -> BTreeMap<String, Value> {
         need.extend(wanted.then_some((s.name, s.secret_env)));
     }
     need.extend(load_kafka_servers(root, env).unwrap_or_default().into_values().filter(|s| s.user.is_some()).map(|s| (s.name, s.password_env)));
-    need.into_iter().map(|(name, var)| (name, json!({ "set": std::env::var_os(&var).is_some_and(|v| !v.is_empty()), "name": var }))).collect()
+    need.into_iter().map(|(name, var)| (name, { let at = connectors::secrets::place(root, &var); json!({ "set": at.is_some(), "at": at, "name": var }) })).collect()
+}
+
+/// Keep the password of a connection on this machine, or take it away again.
+/// Which one is meant comes from the connection, so nothing else can be written from a page.
+pub async fn change_password(project: &Project, name: &str, password: Option<String>) -> Result<Value> {
+    let (root, env) = (project.root.clone(), &project.settings.env);
+    let secrets = secrets(&root, env);
+    let Some(var) = secrets.get(name).and_then(|s| s["name"].as_str()).map(String::from) else {
+        bail!("'{name}' needs no password in the environment '{env}'");
+    };
+    tokio::task::spawn_blocking(move || match password {
+        Some(p) => connectors::secrets::keep(&root, &var, &p),
+        None => connectors::secrets::forget(&root, &var),
+    })
+    .await??;
+    Ok(json!({}))
 }
 
 pub fn connections_error(root: &Path) -> Option<String> {
@@ -210,6 +226,12 @@ pub async fn try_connection(project: &Project, name: &str) -> Result<Value> {
 
 /// Tables to offer; the name of another can still be typed.
 const TABLES: usize = 5000;
+
+/// The databases that are set up for this environment.
+pub fn databases(project: &Project) -> Result<Value> {
+    let all: BTreeSet<String> = load_connections(&project.root, &project.settings.env)?.into_keys().collect();
+    Ok(json!({ "databases": all }))
+}
 
 /// Only what the catalog of the database says; nothing of a row.
 async fn ask<T>(project: &Project, name: &str, work: impl AsyncFnOnce(&mut connectors::db::Database) -> Result<T>) -> Result<T> {

@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use crate::arrive::Plan;
 use crate::def::{self, From};
 use crate::inbox;
-use crate::live::{check, missing_keys};
+use crate::live::{self, check, missing_keys};
 use crate::settings::Settings;
 use crate::store::{self, Counts, Place, Status};
 
@@ -26,6 +26,9 @@ pub struct Row {
     /// or `stuck`: it reads messages and has stopped until something else works again.
     pub state: String,
     pub message: String,
+    /// The design has changed since it was loaded, and it waits for somebody to choose the new
+    /// one. Never in `dev`, where it takes the new design by itself.
+    pub changed: bool,
     pub status: Option<Status>,
     /// How it is doing on each of its workers; empty when it runs here.
     pub places: Vec<Place>,
@@ -54,6 +57,7 @@ pub fn list(root: &Path) -> Result<Vec<Row>> {
     let statuses = store::statuses(&db)?;
     let serving = store::process(&db)?.is_some_and(|p| p.alive());
     let hour_ago = store::now() / 60_000 - 59;
+    let waits = Settings::load(root).is_ok_and(|s| s.env != "dev");
     let mut out = Vec::new();
     for f in files {
         let status = statuses.get(&f.id).filter(|_| serving).cloned();
@@ -82,6 +86,8 @@ pub fn list(root: &Path) -> Result<Vec<Row>> {
         for (_, c) in store::minutes(&db, &f.id, hour_ago)? {
             all.merge(&c);
         }
+        let loaded_at = status.as_ref().and_then(|s| s.loaded_at).filter(|_| waits && is_on && from != From::File.name());
+        let changed = loaded_at.is_some_and(|t| live::design_changed_since(root, &f.id, t));
         let (loaded, not_loaded, to_load) = inbox::counts(&db, &f.id, store::now() - DAY_MS)?;
         let places = if serving { store::places(&db, &f.id)? } else { Vec::new() };
         out.push(Row {
@@ -92,6 +98,7 @@ pub fn list(root: &Path) -> Result<Vec<Row>> {
             on: is_on,
             state,
             message,
+            changed,
             status,
             places,
             calls: all.calls(),
@@ -196,6 +203,24 @@ pub fn rename(root: &Path, from: &str, to: &str) -> Result<()> {
     }
     t.commit()?;
     Ok(())
+}
+
+/// Have a service that is on use the design as it is now. Outside `dev` this is the only way it
+/// takes a new one while it works.
+pub fn use_new(root: &Path, id: &str) -> Result<()> {
+    let s = Settings::load(root)?;
+    let db = store::open(root)?;
+    if !store::enabled(&db)?.iter().any(|s| s == id) {
+        bail!("the service “{id}” is not on");
+    }
+    let wrong = check(root, id, &s.env);
+    if !wrong.is_empty() {
+        bail!("{}", wrong.join("\n"));
+    }
+    if def::load(root, id)?.from == From::File {
+        bail!("“{id}” waits for files; each file is loaded with the design of that moment");
+    }
+    store::renew(&db, id)
 }
 
 pub fn switch(root: &Path, id: &str, on: bool, keys_are_here: bool) -> Result<()> {

@@ -21,6 +21,7 @@ const LAYOUT: &str = ".pipe.layout.json";
 const FORMAT: &str = ".format.md";
 const SCHEDULE: &str = ".sched.md";
 const SERVICE: &str = ".svc.md";
+const COMPARE: &str = ".compare.md";
 const PROJECT: &str = "clearpipe.toml";
 const CONNECTIONS: &str = "connections.toml";
 const KINDS: [&str; 8] = ["pipeline", "subflow", "format", "schedule", "service", "params", "calendar", "connection"];
@@ -132,10 +133,10 @@ fn names_it(kind: &str, id: &str, file: &str, key: &str, value: &str, new: &str)
     let same = match kind {
         "pipeline" | "subflow" if file.ends_with(SCHEDULE) => return (key == "pipeline" && v == short(id)).then(|| short(new)),
         "pipeline" | "subflow" => in_file(&[PIPE, SERVICE]) && key == "pipe" && v == id,
-        "format" => file.ends_with(PIPE) && key == "format_file" && v == id,
+        "format" => in_file(&[PIPE, COMPARE]) && key == "format_file" && v == id,
         "params" => file.ends_with(PIPE) && key == "param_sets" && v == id,
         "calendar" => in_file(&[SCHEDULE, SERVICE, PROJECT]) && key == "calendar" && v == id,
-        "connection" => in_file(&[PIPE, SCHEDULE, SERVICE]) && key == "connection" && v == id,
+        "connection" => in_file(&[PIPE, SCHEDULE, SERVICE, COMPARE, FORMAT]) && key == "connection" && v == id,
         "schedule" => file.ends_with(SCHEDULE) && key == "schedule" && v == id,
         _ => false,
     };
@@ -145,7 +146,7 @@ fn names_it(kind: &str, id: &str, file: &str, key: &str, value: &str, new: &str)
 /// Every file that may name something.
 fn all_files(root: &Path) -> Vec<String> {
     let mut out: Vec<String> = [PROJECT.to_string()].into_iter().filter(|f| root.join(f).exists()).collect();
-    for (folder, end) in [("pipelines", PIPE), ("schedules", SCHEDULE), ("services", SERVICE)] {
+    for (folder, end) in [("pipelines", PIPE), ("schedules", SCHEDULE), ("services", SERVICE), ("compares", COMPARE), ("formats", FORMAT)] {
         find(root, folder, end, &mut out);
     }
     out.sort();

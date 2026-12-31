@@ -41,6 +41,7 @@ First create a project and set the environment name to `prod` for this host, see
 - Before installation, it will perform another check using the prod environment; if it fails, it will not install. Tests will not be re-executed because the baseline has already been tested.
 - Executions that have already started or are in the queue will finish using the old design; subsequent executions will use the new design. If a failure occurs, using `resume` will use the currently installed design.
 - New schedules and services will not be automatically enabled. Old ones will maintain their original status.
+- API and Kafka services that are running do not take the new design by themselves, except in `dev`. After the installation, press "Use the new version" on the page of the service, or run `clearpipe service use <service>`; see [SERVICES.md](SERVICES.md).
 - If the new design does not include a certain service but it is still enabled, you must disable it before installation.
 
 ### Modify after installation

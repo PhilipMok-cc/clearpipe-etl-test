@@ -5,7 +5,7 @@
 
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt()};`);
   const T = window.TEXT.map;
-  const SAMPLE = { string: "A1", int64: 1, decimal: "12.50", boolean: true, date: "2026-12-31", timestamp: "2026-12-31T23:59:59" };
+  const SAMPLE = { string: "A1", int64: 1, decimal: "12.50", double: 0.05, boolean: true, date: "2026-12-31", timestamp: "2026-12-31T23:59:59" };
   const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 
   /** The body as the service describes it, with values in the place of types. */

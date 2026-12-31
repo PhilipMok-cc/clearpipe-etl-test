@@ -10,6 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context, Result};
 use chrono::{NaiveDate, Utc};
 use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::datatypes::{Field, Schema};
+use engine::convert::field_type_to_arrow;
 use engine::runner::call::{call, prepare, reads_elsewhere, shared_files, without_writes, Reply, Shared};
 use engine::{output_types, param_texts, EngineConfig, Progress};
 use ir::{compile_outline, compile_pipeline, resolve_params, FlowInput, KafkaServer, PipelineIR, ProjectDefaults, ResolvedParams, StageKind};
@@ -142,6 +144,17 @@ pub(crate) fn definition_files(root: &Path, id: &str, defaults: &ProjectDefaults
     files
 }
 
+/// Was a file of the design written after `since`, in milliseconds? For the page, which has no
+/// loaded service to compare with.
+pub fn design_changed_since(root: &Path, id: &str, since: i64) -> bool {
+    let defaults = ProjectDefaults::load_from_dir(root).unwrap_or_default();
+    let service = def::load(root, id).ok();
+    let ir = service.as_ref().and_then(|s| compile(root, s, &defaults).ok());
+    let written = |p: &PathBuf| fs::metadata(p).and_then(|m| m.modified()).ok()?.duration_since(UNIX_EPOCH).ok();
+    let files = definition_files(root, id, &defaults, service.as_ref(), ir.as_ref());
+    files.iter().filter_map(written).any(|t| t.as_millis() as i64 > since)
+}
+
 /// How the files of a service look when it cannot be loaded, to see when somebody mends it.
 pub fn broken_stamp(root: &Path, id: &str) -> Stamp {
     let defaults = ProjectDefaults::load_from_dir(root).unwrap_or_default();
@@ -217,6 +230,13 @@ pub struct TriedReply {
     pub unknown: Vec<String>,
 }
 
+/// Is this a mistake in the design, which no data can put right: a column or a function that
+/// does not exist, or values that do not fit together?
+fn is_design_error(e: &anyhow::Error) -> bool {
+    let text = format!("{e:#}");
+    text.contains("Schema error:") || text.contains("Error during planning:") || text.contains("No field named") || text.contains("Invalid function")
+}
+
 /// The files of a service, ready to compute.
 fn ready(root: &Path, s: &Service, env: &str) -> Result<(PipelineIR, ResolvedParams)> {
     if s.from == From::File {
@@ -257,7 +277,7 @@ pub async fn try_reply(root: &Path, id: &str, map: Option<Maps>, body: &[u8], en
     let done = tokio::time::timeout(s.timeout.max(Duration::from_secs(60)), work).await;
     let reply = match done.context("it took too long and was stopped")? {
         Ok(r) => r,
-        Err(e) if matches!(classify(&e), Class::Data) => return Ok(Err(Refused { code: "refused_by_rules", message: format!("{e:#}") })),
+        Err(e) if matches!(classify(&e), Class::Data) => return Ok(Err(Refused { code: "refused_by_rules", message: refusal(&e) })),
         Err(e) => return Err(e),
     };
     let answer = Answer { status: 200, code: "ok".to_string(), body: write_outputs(&reply.outputs)?, form, detail: None };
@@ -344,7 +364,10 @@ fn problems(s: &Service, ir: &PipelineIR) -> Vec<String> {
     if known("biz_date") && !given("biz_date") && s.calendar.is_none() {
         out.push("the pipeline has biz_date; set a calendar such as calendar = \"hkg\", and the service uses the business day of today".to_string());
     }
-    for p in ir.params.iter().filter(|p| p.required && p.default.is_none() && p.name != "biz_date" && !given(&p.name)) {
+    for p in ir.params.iter().filter(|p| p.from.is_some() && !given(&p.name)) {
+        out.push(format!("the parameter “{}” takes its value from an earlier day, which is only for batch runs; give it a value in [params]", p.name));
+    }
+    for p in ir.params.iter().filter(|p| p.required && p.is_open() && p.name != "biz_date" && !given(&p.name)) {
         out.push(format!("the pipeline needs the parameter “{}”; put it in [params]", p.name));
     }
     out
@@ -438,11 +461,10 @@ pub(crate) fn resolve_with(
     let mut over: HashMap<String, String> = s.params.iter().cloned().collect();
     over.extend(given.iter().map(|(k, v)| (k.clone(), v.clone())));
     let mut sys = ResolvedParams::default_sys(&ProjectDefaults::load_from_dir(root)?.timezone);
+    if let Some(c) = &s.calendar {
+        sys.insert("calendar".into(), c.clone());
+    }
     if let Some(d) = day {
-        let calendar = load_calendars(root).remove(s.calendar.as_deref().unwrap_or_default());
-        if let Some(Ok(c)) = calendar {
-            sys.insert("prev_biz_date".into(), c.prev(d)?.to_string());
-        }
         sys.insert("today_biz_date".into(), d.to_string());
         if ir.params.iter().any(|p| p.name == "biz_date") {
             over.entry("biz_date".to_string()).or_insert_with(|| d.to_string());
@@ -485,8 +507,23 @@ impl Live {
             Ok(stamp(files))
         };
         // Taken first: a file that changes while it is read is then seen as changed afterwards.
+        let loaded_at = SystemTime::now();
         let stamp = look()?;
         let shared = Box::pin(prepare(&ir, &resolved, &cfg)).await?;
+        // A design that names something that does not exist would fail every call. It is worked
+        // out once without rows and without writing, before it takes the place of one that works.
+        let dry = without_writes(&ir);
+        let empty = inputs_of(&ir).into_iter().map(|i| {
+            let fields: Vec<Field> = i.columns.iter().map(|c| Field::new(&c.name, field_type_to_arrow(&c.field_type), true)).collect();
+            (i.name, RecordBatch::new_empty(Arc::new(Schema::new(fields))))
+        });
+        let trial = EngineConfig { target_partitions: 1, ..cfg.clone() };
+        if let Err(e) = Box::pin(call(&dry.ir, &resolved, &trial, &shared, empty.collect())).await {
+            // Rules may well refuse a call without rows; that says nothing about the design.
+            if is_design_error(&e) {
+                return Err(e.context("the rules cannot be worked out"));
+            }
+        }
         let running = service.max_running.unwrap_or(cores);
         Ok(Self {
             inputs: readers(&service, &ir)?,
@@ -495,7 +532,7 @@ impl Live {
             running: Semaphore::new(running),
             waiting: Semaphore::new(running * (1 + WAITING_PER_RUNNING)),
             refresh_at: reads_elsewhere(&ir).then(|| Instant::now() + service.refresh),
-            loaded_at: SystemTime::now(),
+            loaded_at,
             // A call is small; more threads would only get in the way of other calls.
             cfg: EngineConfig { target_partitions: 1, ..cfg },
             service,
@@ -516,6 +553,14 @@ impl Live {
         let mut files = definition_files(root, &self.service.id, &defaults, Some(&self.service), Some(&self.ir));
         files.extend(shared_files(&self.ir, &self.resolved, &self.cfg).ok()?);
         Some(stamp(files))
+    }
+
+    /// Has anything that decides what it does changed since it was loaded? Its reference data
+    /// does not count.
+    pub fn design_changed(&self, root: &Path) -> bool {
+        let Ok(defaults) = ProjectDefaults::load_from_dir(root) else { return true };
+        let now = stamp(definition_files(root, &self.service.id, &defaults, Some(&self.service), Some(&self.ir)));
+        now.iter().any(|f| !self.stamp.contains(f))
     }
 
     /// Is it time to read databases again, or has a new business day begun?
@@ -648,12 +693,18 @@ pub(crate) fn column_text(c: &ir::ColumnSpec) -> String {
     format!("{t}{}{}", if c.nullable { "?" } else { "!" }, if c.pii { " pii" } else { "" })
 }
 
+/// Why the rules refuse what was sent. A rule that says it with `fail` speaks to the caller.
+fn refusal(e: &anyhow::Error) -> String {
+    let text = format!("{e:#}");
+    engine::stop::message(&text).map(str::to_string).unwrap_or(text)
+}
+
 /// The caller hears about its own data; what is wrong on this side stays in the records.
 fn failed(e: &anyhow::Error) -> Answer {
     let text = format!("{e:#}");
     match classify(e) {
         Class::Data => {
-            let mut a = Answer::error(422, "refused_by_rules", &text);
+            let mut a = Answer::error(422, "refused_by_rules", &refusal(e));
             // The message may show values that were sent.
             a.detail = Some(e.to_string());
             a

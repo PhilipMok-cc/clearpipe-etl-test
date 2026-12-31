@@ -162,6 +162,42 @@ fn taken_by_this_program() -> usize {
     system.process(me).map_or(0, |p| p.memory() as usize)
 }
 
+/// The most memory that this program has had at any time, in bytes; `None` where the system does not say.
+pub fn most_memory_used() -> Option<u64> {
+    // What `getrusage` says on Linux has the memory of the program that started this one in it.
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"))?;
+        Some(line.trim().trim_end_matches("kB").trim().parse::<u64>().ok()? << 10)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        Some(usage()?.ru_maxrss as u64)
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+/// What this program has taken of all cores together.
+pub fn cpu_time() -> Option<Duration> {
+    #[cfg(unix)]
+    {
+        let u = usage()?;
+        let of = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000);
+        Some(of(u.ru_utime) + of(u.ru_stime))
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+#[cfg(unix)]
+fn usage() -> Option<libc::rusage> {
+    let mut u = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: the system fills in the whole struct, of which all zeros is valid too.
+    unsafe { (libc::getrusage(libc::RUSAGE_SELF, u.as_mut_ptr()) == 0).then(|| u.assume_init()) }
+}
+
 /// The allocators of Linux and macOS keep much of what is freed, for the next time.
 fn give_back_freed_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -273,6 +309,12 @@ struct Queries {
     fixed: usize,
 }
 
+/// Whether a consumer gets an equal share. A merge join can write to disk too, but it keeps little and
+/// does so when it is refused: a share of its own would be taken from the sorts below it.
+fn shares(c: &MemoryConsumer) -> bool {
+    c.can_spill() && !c.name().starts_with("SMJStream")
+}
+
 impl QueryPool {
     #[cfg(test)]
     pub fn new(memory: Arc<Memory>) -> Self {
@@ -313,7 +355,7 @@ impl QueryPool {
 
     fn change(&self, r: &MemoryReservation, by: impl Fn(&mut usize)) {
         let mut q = self.state();
-        by(if r.consumer().can_spill() { &mut q.spillable } else { &mut q.fixed });
+        by(if shares(r.consumer()) { &mut q.spillable } else { &mut q.fixed });
         by(self.memory.lock().queries.entry(self.run).or_default());
     }
 }
@@ -330,11 +372,11 @@ impl MemoryPool for QueryPool {
     }
 
     fn register(&self, consumer: &MemoryConsumer) {
-        self.state().spillers += consumer.can_spill() as usize;
+        self.state().spillers += shares(consumer) as usize;
     }
 
     fn unregister(&self, consumer: &MemoryConsumer) {
-        self.state().spillers -= consumer.can_spill() as usize;
+        self.state().spillers -= shares(consumer) as usize;
     }
 
     fn grow(&self, r: &MemoryReservation, by: usize) {
@@ -350,7 +392,7 @@ impl MemoryPool for QueryPool {
         let mut m = self.memory.lock();
         let full = m.is_full();
         let sure = m.sure_for_queries();
-        let spills = r.consumer().can_spill();
+        let spills = shares(r.consumer());
         // What cannot go to disk may go on when the program takes too much: the run would fail.
         let pool = match m.left_by_others(self.run).min(m.limit / 4 * 3).max(sure) {
             more if more > sure && spills && full => sure,

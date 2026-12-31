@@ -96,6 +96,7 @@ impl Desk {
         let orders: Orders = serde_json::from_slice(body)?;
         let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
         store::enable_as(&db, &orders.on)?;
+        store::renew_as(&db, &orders.renew)?;
         let mut news = self.outbox.lock().unwrap_or_else(PoisonError::into_inner).news(orders.got);
         for (id, status) in store::statuses(&db)? {
             let reading = store::reading(&db, &id)?;

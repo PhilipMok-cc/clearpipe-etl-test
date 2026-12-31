@@ -175,6 +175,8 @@ d   = "date! at 日期"
 - If the table does not start from the top-left corner, add `range = "B4:F"`: the header is at B4, up to column F, until the last row.
 - No header: `has_header = false`, use column letters, for example `"decimal(18, 2) at C"`.
 - When there is only one worksheet, you do not need to write `sheet`.
+- Several worksheets of one kind as one table: `sheet = ["Jan", "Feb"]`, or `sheet = "*"` (all), or `sheet = "2026-*"`. Write `[columns]` once; the column `_source_sheet` is added, do not write it yourself.
+- The names are in the first column and each further column is a record: `header = "left"`. A table with months as column names is not of this kind: read it as usual, then use `transform.unpivot`.
 
 ## Read Big5 or compressed CSV
 

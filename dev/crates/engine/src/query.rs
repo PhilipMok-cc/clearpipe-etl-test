@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use datafusion::arrow::array::{new_null_array, ArrayRef, BooleanArray, Date32Array, RecordBatch, StringArray};
 use datafusion::arrow::csv::WriterBuilder;
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::catalog::{MemorySchemaProvider, SchemaProvider, Session, TableProvider};
 use datafusion::common::{DFSchema, DataFusionError, ScalarValue, TableReference};
 use datafusion::execution::context::{SQLOptions, SessionState};
@@ -28,7 +28,7 @@ use ir::ProjectDefaults;
 
 use crate::convert::format_cell;
 use crate::runner::parquet::{type_words, Footer};
-use crate::runner::{dataset_days, datasets_in, marks_in, Personal};
+use crate::runner::{dataset_days, marks_in, DatasetPlaces, Personal};
 use crate::udf::{register_builtin_udfs, shape_udf};
 
 /// The business date and the part of each row, taken from the name of its file.
@@ -43,17 +43,17 @@ pub struct Datasets<'a> {
     pub personal: Personal,
 }
 
-/// The folder with the datasets of an environment, without a pipeline that names its settings.
-pub fn dataset_folder(root: &Path, defaults: &ProjectDefaults, env: &str) -> Result<PathBuf> {
+/// Where the datasets of an environment are, without a pipeline that names its settings.
+pub fn dataset_places<'a>(root: &Path, defaults: &'a ProjectDefaults, env: &str) -> Result<DatasetPlaces<'a>> {
     let mut sets = Vec::new();
-    if defaults.dataset.dir.contains("${env.") {
+    if defaults.dataset.dirs().any(|d| d.contains("${env.")) {
         for f in fs::read_dir(root.join("params")).into_iter().flatten().flatten() {
             sets.extend(f.file_name().to_string_lossy().strip_suffix(".toml").map(String::from));
         }
         sets.retain(|s| ir::load_param_set(root, s, env).is_ok());
         sets.sort();
     }
-    crate::runner::dataset_root(defaults, &ir::resolve_params(root, &sets, &[], env, &HashMap::new(), None)?)
+    Ok(DatasetPlaces::new(defaults, &ir::resolve_params(root, &sets, &[], env, &HashMap::new(), None)?))
 }
 
 /// One dataset, for a list.
@@ -63,6 +63,10 @@ pub struct Listed {
     /// Pipeline and node.
     pub writers: Vec<(String, String)>,
     pub readers: Vec<(String, String)>,
+    /// Where its files are.
+    pub folder: String,
+    /// Other folders with the number of days that are only there, and so are not read.
+    pub left_behind: Vec<(String, usize)>,
     /// Newest first; `latest` for a dataset without dates.
     pub days: Vec<String>,
     /// Of the newest day.
@@ -82,18 +86,19 @@ pub struct ListedColumn {
 
 /// The datasets that have files.
 pub fn dataset_names(from: &Datasets<'_>) -> Result<BTreeSet<String>> {
-    Ok(datasets_in(&dataset_folder(from.root, from.defaults, from.env)?)?.into_iter().collect())
+    Ok(dataset_places(from.root, from.defaults, from.env)?.names()?.into_iter().collect())
 }
 
 /// All datasets that a pipeline names or that have files.
 pub fn list_datasets(from: &Datasets<'_>) -> Result<Vec<Listed>> {
-    let root = dataset_folder(from.root, from.defaults, from.env)?;
+    let places = dataset_places(from.root, from.defaults, from.env)?;
     let nodes = dataset_nodes(from.defaults);
-    let names: BTreeSet<String> = datasets_in(&root)?.into_iter().chain(nodes.keys().cloned()).collect();
+    let names: BTreeSet<String> = places.names()?.into_iter().chain(nodes.keys().cloned()).collect();
     let mut out = Vec::new();
     for name in names {
         let used = nodes.get(&name).cloned().unwrap_or_default();
-        let days = dataset_days(&root.join(name.replace('.', "/")))?;
+        let folder = places.folder(&name)?;
+        let days = dataset_days(&folder)?;
         let list = |all: &[ir::DatasetNode]| all.iter().map(|n| (n.pipeline.clone(), n.node.clone())).collect();
         let (mut columns, mut problem) = (Vec::new(), None);
         if !days.is_empty() {
@@ -110,6 +115,8 @@ pub fn list_datasets(from: &Datasets<'_>) -> Result<Vec<Listed>> {
             readers: list(&used.readers),
             parts: days.last().iter().flat_map(|d| &d.files).filter_map(|(p, _)| p.clone()).collect(),
             days: days.iter().rev().map(|d| ir::dates::parse_day(&d.day).map_or(d.day.clone(), |x| x.to_string())).collect(),
+            left_behind: places.left_behind(&name).into_iter().map(|(p, days)| (p.display().to_string(), days.len())).collect(),
+            folder: folder.display().to_string(),
             name,
             columns,
             problem,
@@ -196,7 +203,7 @@ async fn open(
     let config = SessionConfig::new()
         .set_bool("datafusion.execution.parquet.schema_force_view_types", false)
         .set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false);
-    let ctx = SessionContext::new_with_config_rt(config, Arc::new(runtime.build()?));
+    let ctx = crate::joins::context(config, Arc::new(runtime.build()?));
     register_builtin_udfs(&ctx);
     for (name, path) in tables {
         let shown = path.display();
@@ -234,6 +241,35 @@ async fn open(
 
 /// Make the datasets that the query names known as `prefix.name`.
 fn register_datasets(ctx: &SessionContext, from: &Datasets<'_>, sql: &str) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for name in tables_named(ctx, sql, from.personal)? {
+        if name.dotted {
+            names.push(name.text);
+        } else if !ctx.table_exist(name.text.as_str())? {
+            bail!("there is no table '{}'; a dataset is written as prefix.name, such as risk.customer", name.text);
+        }
+    }
+    let (tables, notes) = open_datasets(from, &names, sql, &random_key()?)?;
+    add_tables(ctx, tables)?;
+    Ok(notes)
+}
+
+/// A key that nobody can work out, for the marks of covered values.
+pub fn random_key() -> Result<String> {
+    let mut key = [0u8; 16];
+    getrandom::fill(&mut key).map_err(|e| anyhow::anyhow!("no random numbers: {e}"))?;
+    Ok(hex::encode(key))
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Named {
+    pub text: String,
+    /// Written as `prefix.name`.
+    pub dotted: bool,
+}
+
+/// The tables that a query reads. Refuses everything but one `SELECT`.
+pub(crate) fn tables_named(ctx: &SessionContext, sql: &str, personal: Personal) -> Result<Vec<Named>> {
     let state = ctx.state();
     let dialect = state.config_options().sql_parser.dialect;
     let statement = state.sql_to_statement(sql, &dialect)?;
@@ -247,66 +283,86 @@ fn register_datasets(ctx: &SessionContext, from: &Datasets<'_>, sql: &str) -> Re
     if !select {
         bail!("only a SELECT is allowed here; nothing was changed");
     }
-    if explains && from.personal == Personal::Shape {
+    if explains && personal == Personal::Shape {
         bail!("EXPLAIN needs the right to see personal data");
     }
-    let mut names: Vec<String> = Vec::new();
+    let mut names = Vec::new();
     for t in state.resolve_table_references(&statement)? {
         match t {
-            TableReference::Partial { schema, table } if &*schema != "information_schema" => names.push(format!("{schema}.{table}")),
-            TableReference::Bare { table } if !ctx.table_exist(table.as_ref())? => {
-                bail!("there is no table '{table}'; a dataset is written as prefix.name, such as risk.customer")
-            }
+            TableReference::Partial { schema, table } if &*schema != "information_schema" => names.push(Named { text: format!("{schema}.{table}"), dotted: true }),
+            TableReference::Bare { table } => names.push(Named { text: table.to_string(), dotted: false }),
             _ => {}
         }
     }
     names.sort();
     names.dedup();
-    if names.is_empty() {
-        return Ok(Vec::new());
-    }
-    let root = dataset_folder(from.root, from.defaults, from.env)?;
-    let writers = dataset_nodes(from.defaults);
+    Ok(names)
+}
+
+pub(crate) type Table = (String, Arc<dyn TableProvider>);
+
+/// Tables with a name such as `risk.customer`.
+pub(crate) fn add_tables(ctx: &SessionContext, tables: Vec<Table>) -> Result<()> {
     let mut schemas: BTreeMap<String, Arc<MemorySchemaProvider>> = BTreeMap::new();
-    let mut notes = Vec::new();
-    // Nobody can work out the marks of a value that they know, or compare them with another query.
-    let mut key = [0u8; 16];
-    getrandom::fill(&mut key).map_err(|e| anyhow::anyhow!("no random numbers: {e}"))?;
-    let key = hex::encode(key);
-    for name in names {
-        let (prefix, short) = name.split_once('.').expect("joined above");
-        let folder = root.join(prefix).join(short);
-        // Only a real name may become a path.
-        let days = if ir::dataset::is_name(&name) { dataset_days(&folder)? } else { Vec::new() };
-        if days.is_empty() {
-            let known = datasets_in(&root)?;
-            let known = if known.is_empty() { "none".to_string() } else { known.join(", ") };
-            bail!("dataset '{name}' has no data in environment '{}'; those with data: {known}", from.env);
-        }
-        let known = writers.get(&name).map_or_else(Vec::new, |n| known_pii(&name, &n.writers, from.defaults));
-        let table = DatasetTable::open(&days, known, from.personal, &key)?;
-        if !table.masked.is_empty() {
-            let mut masked: Vec<&str> = table.masked.iter().map(String::as_str).collect();
-            masked.sort();
-            let columns = masked.join(", ");
-            notes.push(match from.personal {
-                Personal::Shape => format!("{name}: personal data is covered in {columns}; what follows ~ is the same for equal values in this query and does not belong to the value"),
-                _ if from.env == "dev" && crate::udf::token_key_is_built_in() => {
-                    format!("{name}: personal data is replaced by tokens in {columns}; they are made with the built-in development key, so set {} before using real data", crate::udf::TOKEN_KEY)
-                }
-                _ => format!("{name}: personal data is replaced by tokens in {columns}"),
-            });
-        }
-        if days.len() > 1 && !sql.to_ascii_lowercase().contains(BIZ_DATE) {
-            notes.push(format!("{name}: all {} days were read; add WHERE {BIZ_DATE} = '2026-12-22' to read one", days.len()));
-        }
-        schemas.entry(prefix.to_string()).or_default().register_table(short.to_string(), Arc::new(table))?;
+    for (name, table) in tables {
+        let (prefix, short) = name.split_once('.').with_context(|| format!("'{name}' has no prefix"))?;
+        schemas.entry(prefix.to_string()).or_default().register_table(short.to_string(), table)?;
     }
+    let state = ctx.state();
     let catalog = ctx.catalog(&state.config_options().catalog.default_catalog).context("no catalog")?;
     for (prefix, schema) in schemas {
         catalog.register_schema(&prefix, schema)?;
     }
-    Ok(notes)
+    Ok(())
+}
+
+/// The datasets `names`, with what the user should know. Values that are covered carry a mark made with `key`.
+pub(crate) fn open_datasets(from: &Datasets<'_>, names: &[String], sql: &str, key: &str) -> Result<(Vec<Table>, Vec<String>)> {
+    if names.is_empty() {
+        return Ok(Default::default());
+    }
+    let places = dataset_places(from.root, from.defaults, from.env)?;
+    let writers = dataset_nodes(from.defaults);
+    let mut tables: Vec<Table> = Vec::new();
+    let mut notes = Vec::new();
+    for name in names {
+        // Only a real name may become a path.
+        let real = ir::dataset::is_name(name);
+        let days = if real { dataset_days(&places.folder(name)?)? } else { Vec::new() };
+        let left_behind = if real { places.left_behind_note(name) } else { None };
+        if let (true, Some(note)) = (days.is_empty(), &left_behind) {
+            bail!("{note}");
+        }
+        notes.extend(left_behind);
+        if days.is_empty() {
+            let known = places.names()?;
+            let known = if known.is_empty() { "none".to_string() } else { known.join(", ") };
+            bail!("dataset '{name}' has no data in environment '{}'; those with data: {known}", from.env);
+        }
+        let known = writers.get(name).map_or_else(Vec::new, |n| known_pii(name, &n.writers, from.defaults));
+        let table = DatasetTable::open(&days, known, from.personal, key)?;
+        if !table.masked.is_empty() {
+            notes.push(covered_note(name, table.masked.iter().map(String::as_str).collect(), from.personal, from.env));
+        }
+        if days.len() > 1 && !sql.to_ascii_lowercase().contains(BIZ_DATE) {
+            notes.push(format!("{name}: all {} days were read; add WHERE {BIZ_DATE} = '2026-12-22' to read one", days.len()));
+        }
+        tables.push((name.clone(), Arc::new(table)));
+    }
+    Ok((tables, notes))
+}
+
+/// How the personal data in `columns` of a table is shown.
+pub(crate) fn covered_note(name: &str, mut columns: Vec<&str>, personal: Personal, env: &str) -> String {
+    columns.sort();
+    let columns = columns.join(", ");
+    match personal {
+        Personal::Shape => format!("{name}: personal data is covered in {columns}; what follows ~ is the same for equal values in this query and does not belong to the value"),
+        _ if env == "dev" && crate::udf::token_key_is_built_in() => {
+            format!("{name}: personal data is replaced by tokens in {columns}; they are made with the built-in development key, so set {} before using real data", crate::udf::TOKEN_KEY)
+        }
+        _ => format!("{name}: personal data is replaced by tokens in {columns}"),
+    }
 }
 
 struct DatasetFile {
@@ -352,7 +408,12 @@ impl DatasetTable {
         masked.retain(|m| personal != Personal::Plain && newest.schema.field_with_name(m).is_ok());
         let mut fields: Vec<Field> = Vec::new();
         for f in newest.schema.fields().iter().filter(|f| ![BIZ_DATE, PART].contains(&f.name().as_str())) {
-            let kind = if masked.contains(f.name()) { DataType::Utf8 } else { f.data_type().clone() };
+            let kind = match f.data_type() {
+                _ if masked.contains(f.name()) => DataType::Utf8,
+                // Other days may reach the year 9999, which nanoseconds do not.
+                DataType::Timestamp(TimeUnit::Nanosecond, None) => DataType::Timestamp(TimeUnit::Microsecond, None),
+                t => t.clone(),
+            };
             fields.push(Field::new(f.name(), kind, true));
         }
         fields.push(Field::new(BIZ_DATE, DataType::Date32, true));
@@ -433,7 +494,7 @@ impl TableProvider for DatasetTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {

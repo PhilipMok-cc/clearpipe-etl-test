@@ -1,11 +1,14 @@
 //! Files are read while the next node works on their rows, and written while the rows are computed.
 //! That must not change any result, count or error.
 
+mod common;
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use common::Job;
 use engine::{run_pipeline_with_config, EngineConfig, RunSummary};
 use ir::{compile_pipeline, resolve_params, ProjectDefaults};
 use pipemd::parse_pipe_md;
@@ -170,4 +173,31 @@ async fn an_error_of_the_next_node_stops_the_reader_and_the_writer() {
     let e = error(run(&body, d.path(), 4096).await);
     assert!(e.starts_with("sink 'o'"), "{e}");
     is_clean(d.path());
+}
+
+/// A join without an equality whose left side does not fit in memory: never fewer rows, and never a row twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_that_does_not_fit_in_memory_never_gives_another_answer() {
+    // Wide rows, or the query would run on one thread.
+    let wide = "x".repeat(5000);
+    let rows: String = (0..3000).map(|i| format!("{i},{},{wide}\n", i % 97)).collect();
+    let many = "(SELECT b.v, b.n FROM t a JOIN t b ON a.v < b.v) x";
+    let few = "(SELECT v FROM t WHERE n < 5) d";
+    for (name, sql) in [
+        ("inner", format!("SELECT count(*) AS n, sum(x.v) AS v FROM {many} JOIN {few} ON d.v < x.v")),
+        ("right", format!("SELECT count(*) AS n, sum(x.v) AS v FROM {many} RIGHT JOIN {few} ON d.v > x.v + 1")),
+        ("left", format!("SELECT count(*) AS n, sum(x.v) AS v FROM {many} LEFT JOIN {few} ON d.v > x.v + 1")),
+        ("not exists", format!("SELECT count(*) AS n, sum(x.v) AS v FROM {many} WHERE NOT EXISTS (SELECT 1 FROM {few} WHERE d.v > x.v + 1)")),
+    ] {
+        let job = Job::new()
+            .csv("src", "n = \"int64\"\nv = \"int64\"\nwide = \"string\"", &format!("n,v,wide\n{rows}"))
+            .node("q", "transform.sql", &format!("sql = \"\"\"{sql}\"\"\"\n[inputs]\nt = \"src\""))
+            .out("out", "q");
+        let run = async |memory| {
+            let cfg = EngineConfig { target_partitions: 4, memory_limit_mb: memory, ..Default::default() };
+            job.run_with(&cfg).await.map(|_| std::fs::read_to_string(job.path().join("out.csv")).unwrap())
+        };
+        let right = run(4000).await.unwrap();
+        assert_eq!(run(64).await.unwrap(), right, "{name}");
+    }
 }

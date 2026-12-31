@@ -31,7 +31,10 @@ const TEMPORARY: &str = "clearpipe-job-";
 /// What the program needs to run the job exactly as the master prepared it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Order {
+    /// The pipeline; empty for a comparison.
     pub file: String,
+    #[serde(default)]
+    pub compare: Option<Compare>,
     /// The master's environment; a worker may have another one.
     pub env: String,
     pub values: Vec<UsedParam>,
@@ -45,6 +48,12 @@ pub struct Order {
     /// Where each earlier attempt of the same job kept its unfinished files. This one cleans up
     /// what an attempt left that was cut off together with everything around it.
     pub earlier: Vec<Vec<PathBuf>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Compare {
+    pub id: String,
+    pub day: chrono::NaiveDate,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -165,15 +174,14 @@ impl Apart {
             if cut() {
                 return Ok(Ended::Cut);
             }
-            if live.stopped() && !asked {
-                asked = true;
-                let _ = say(&mut to, &FromMaster::Stop);
-            }
+            pass_on_stop(live, &mut asked, &mut to);
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(FromJob::Phase(p)) => {
                     if !phase(&p) {
                         return Ok(Ended::Cut);
                     }
+                    // Before the answer: with that the job begins to publish.
+                    pass_on_stop(live, &mut asked, &mut to);
                     let _ = say(&mut to, &FromMaster::Noted);
                 }
                 Ok(FromJob::At(s)) => live.set(s),
@@ -185,6 +193,13 @@ impl Apart {
                 Err(RecvTimeoutError::Disconnected) => return Ok(Ended::Silent(job.0.wait()?)),
             }
         }
+    }
+}
+
+fn pass_on_stop(live: &Progress, asked: &mut bool, to: &mut ChildStdin) {
+    if live.stopped() && !*asked {
+        *asked = true;
+        let _ = say(to, &FromMaster::Stop);
     }
 }
 
@@ -321,16 +336,22 @@ fn take(root: &Path) -> Result<Outcome> {
             }
         }
     });
-    let p = Project::of_release(root, &order.release)?.resolve(&order)?;
-    clean_up(&order.earlier, false);
-    *UNPUBLISHED.lock().unwrap_or_else(PoisonError::into_inner) = unfinished_folders(&p.0, &p.1);
+    let project = Project::of_release(root, &order.release)?;
+    let work = if let Some(what) = order.compare.clone() {
+        Work::Compare { design: project.design, env: order.env.clone(), what, mem_mb: order.mem_mb }
+    } else {
+        let p = project.resolve(&order)?;
+        clean_up(&order.earlier, false);
+        *UNPUBLISHED.lock().unwrap_or_else(PoisonError::into_inner) = unfinished_folders(&p.0, &p.1);
+        Work::Pipeline { ir: Box::new(p.0), resolved: Box::new(p.1), mem_mb: order.mem_mb }
+    };
     let task = Task {
         batch_id: 0,
         job_id: String::new(),
         attempt: 0,
         timeout: order.timeout_ms.map(Duration::from_millis),
         live,
-        work: Work::Pipeline { ir: Box::new(p.0), resolved: Box::new(p.1), mem_mb: order.mem_mb },
+        work,
     };
     let noted = Mutex::new(noted);
     let phase = |p: &str| {
@@ -342,11 +363,34 @@ fn take(root: &Path) -> Result<Outcome> {
             UNPUBLISHED.lock().unwrap_or_else(PoisonError::into_inner).clear();
         }
     };
-    let outcome = LocalRunner.run(task, &phase);
-    if matches!(outcome, Outcome::Done { .. }) {
+    let begun = std::time::Instant::now();
+    let mut outcome = LocalRunner.run(task, &phase);
+    if let Outcome::Done { usage, .. } = &mut outcome {
+        if let Some(u) = usage {
+            u.peak_mb = engine::most_memory_used().unwrap_or(0) >> 20;
+            u.cores = engine::cpu_time().unwrap_or_default().as_secs_f32() / begun.elapsed().as_secs_f32().max(0.001);
+            u.had_cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        }
         clean_up(&order.earlier, true);
     }
     Ok(outcome)
+}
+
+/// For what people look at: jobs come first.
+pub fn at_low_priority(program: &Path) -> Command {
+    #[cfg(unix)]
+    {
+        let mut c = Command::new("nice");
+        c.args(["-n", "10"]).arg(program);
+        c
+    }
+    #[cfg(windows)]
+    {
+        const BELOW_NORMAL: u32 = 0x4000;
+        let mut c = Command::new(program);
+        std::os::windows::process::CommandExt::creation_flags(&mut c, BELOW_NORMAL);
+        c
+    }
 }
 
 /// The executable that is running now.

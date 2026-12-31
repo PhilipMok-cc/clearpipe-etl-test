@@ -27,6 +27,7 @@ pub fn field_type_to_arrow(ft: &FieldType) -> DataType {
         FieldType::Date => DataType::Date32,
         FieldType::Timestamp => DataType::Timestamp(TimeUnit::Microsecond, None),
         FieldType::Decimal { precision, scale } => DataType::Decimal128(*precision, *scale),
+        FieldType::Double => DataType::Float64,
     }
 }
 
@@ -64,6 +65,7 @@ pub fn param_to_scalar(param: &ParamValue) -> Result<ScalarValue> {
             let scaled = parse_decimal_i128(param.value.trim(), *scale)?;
             Ok(ScalarValue::Decimal128(Some(scaled), *precision, *scale))
         }
+        FieldType::Double => Ok(ScalarValue::Float64(Some(double(param.value.trim())?))),
     }
 }
 
@@ -193,7 +195,15 @@ fn build_array(ft: &FieldType, cells: &[Option<&str>]) -> Result<ArrayRef> {
             let arr = Decimal128Array::from(vals).with_precision_and_scale(*precision, *scale)?;
             Ok(Arc::new(arr))
         }
+        FieldType::Double => {
+            let vals = cells.iter().map(|c| c.map(double).transpose()).collect::<Result<Vec<_>>>()?;
+            Ok(Arc::new(Float64Array::from(vals)))
+        }
     }
+}
+
+fn double(s: &str) -> Result<f64> {
+    ir::parse_double(s).with_context(|| format!("'{s}' is not a number"))
 }
 
 /// Accepts `YYYY-MM-DD HH:MM:SS` (or `T`) with an optional fraction of up to six digits.

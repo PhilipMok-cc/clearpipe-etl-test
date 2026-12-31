@@ -14,11 +14,13 @@ use std::time::SystemTime;
 use pipemd::{parse_pipe_md, BlockKind};
 use toml_edit::{DocumentMut, Item};
 
+use crate::calendar::DayWord;
 use crate::compiler::{parse_frontmatter, Frontmatter, PipelineIR, StageKind};
 use crate::dates::parse_day;
 use crate::dictionary::Asset;
 use crate::lineage::{lineage, lineage_across, Lineage, Place, Port};
 use crate::defaults::ProjectDefaults;
+use crate::params::ParamFrom;
 use crate::pii::analyze_pii_lineage;
 use crate::schema::FieldType;
 use crate::sql_columns::Seen;
@@ -32,11 +34,25 @@ pub struct DatasetSettings {
     pub dir: String,
     /// Days to keep before the newest business date; `None`: nothing is ever deleted.
     pub keep: Option<u32>,
+    /// `[dataset.risk]`: what is different for the datasets with one prefix.
+    pub own: BTreeMap<String, OwnSettings>,
 }
+
+/// What is `None` is as for all datasets.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnSettings {
+    pub dir: Option<String>,
+    pub keep: Option<Option<u32>>,
+}
+
+/// Where datasets are when nobody says it.
+pub const DIR: &str = "datasets";
+/// `keep` for datasets of which nothing is deleted.
+const FOREVER: &str = "forever";
 
 impl Default for DatasetSettings {
     fn default() -> Self {
-        Self { dir: "datasets".to_string(), keep: None }
+        Self { dir: DIR.to_string(), keep: None, own: BTreeMap::new() }
     }
 }
 
@@ -46,14 +62,51 @@ impl DatasetSettings {
         let Some(item) = doc.get("dataset") else { return Ok(out) };
         let table = item.as_table_like().ok_or("[dataset] must be a table")?;
         for (key, value) in table.iter() {
+            if let Some(own) = value.as_table_like() {
+                if !is_word(key) {
+                    return Err(format!("[dataset.{key}] must have the prefix of datasets as its name: lower-case letters, digits and _"));
+                }
+                out.own.insert(key.to_string(), OwnSettings::read(own.iter(), &format!("[dataset.{key}]"))?);
+            }
+        }
+        let all = OwnSettings::read(table.iter().filter(|(_, v)| !v.is_table_like()), "[dataset]")?;
+        out.dir = all.dir.unwrap_or(out.dir);
+        out.keep = all.keep.flatten();
+        Ok(out)
+    }
+
+    /// `name` is a dataset, `risk.customer`, or only its prefix.
+    fn own(&self, name: &str) -> Option<&OwnSettings> {
+        self.own.get(name.split('.').next().unwrap_or_default())
+    }
+
+    pub fn dir_of(&self, name: &str) -> &str {
+        self.own(name).and_then(|o| o.dir.as_deref()).unwrap_or(&self.dir)
+    }
+
+    pub fn keep_of(&self, name: &str) -> Option<u32> {
+        self.own(name).and_then(|o| o.keep).unwrap_or(self.keep)
+    }
+
+    /// Every folder that is written down.
+    pub fn dirs(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.dir.as_str()).chain(self.own.values().filter_map(|o| o.dir.as_deref()))
+    }
+}
+
+impl OwnSettings {
+    fn read<'a>(settings: impl Iterator<Item = (&'a str, &'a Item)>, at: &str) -> Result<Self, String> {
+        let mut out = Self::default();
+        for (key, value) in settings {
             match (key, value.as_str().map(str::trim)) {
-                ("dir", Some(dir)) if !dir.is_empty() => out.dir = dir.trim_end_matches('/').to_string(),
-                ("dir", _) => return Err("[dataset] dir must be the path of a folder in quotes".to_string()),
+                ("dir", Some(dir)) if !dir.trim_end_matches('/').is_empty() => out.dir = Some(dir.trim_end_matches('/').to_string()),
+                ("dir", _) => return Err(format!("{at} dir must be the path of a folder in quotes")),
+                ("keep", Some(FOREVER)) => out.keep = Some(None),
                 ("keep", text) => {
                     let days = text.and_then(|t| t.strip_suffix('d')).and_then(|n| n.trim().parse().ok()).filter(|n| *n > 0);
-                    out.keep = Some(days.ok_or("[dataset] keep must be a number of days, such as \"90d\"")?);
+                    out.keep = Some(Some(days.ok_or(format!("{at} keep must be a number of days, such as \"90d\", or \"forever\""))?));
                 }
-                (other, _) => return Err(format!("[dataset] has no setting '{other}'; it has: dir, keep")),
+                (other, _) => return Err(format!("{at} has no setting '{other}'; it has: dir, keep")),
             }
         }
         Ok(out)
@@ -74,10 +127,11 @@ pub struct DatasetUse {
 
 /// `prefix.name` of lower-case letters, digits and `_`.
 pub fn is_name(name: &str) -> bool {
-    let word = |w: &str| {
-        w.starts_with(|c: char| c.is_ascii_lowercase()) && w.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    };
-    name.split_once('.').is_some_and(|(a, b)| word(a) && word(b))
+    name.split_once('.').is_some_and(|(a, b)| is_word(a) && is_word(b))
+}
+
+fn is_word(w: &str) -> bool {
+    w.starts_with(|c: char| c.is_ascii_lowercase()) && w.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 fn text(doc: &DocumentMut, key: &str) -> Result<Option<String>, String> {
@@ -93,9 +147,9 @@ fn text(doc: &DocumentMut, key: &str) -> Result<Option<String>, String> {
 
 /// The folder of a dataset as a path template.
 fn folder(name: &str, defaults: &ProjectDefaults) -> String {
-    let dir = &defaults.dataset.dir;
+    let dir = defaults.dataset.dir_of(name);
     let dir = match dir.starts_with("${") || defaults.root.as_os_str().is_empty() {
-        true => dir.clone(),
+        true => dir.to_string(),
         false => crate::project_of(&defaults.root).join(dir).to_string_lossy().into_owned(),
     };
     format!("{dir}/${{sys.env}}/{}", name.replace('.', "/"))
@@ -125,7 +179,10 @@ pub(crate) fn fill_in_path(doc: &mut DocumentMut, day: Option<&str>, defaults: &
     if text(doc, "format")?.is_some_and(|f| f != "parquet") {
         return Err("a dataset is always a Parquet file; leave out 'format', or give a 'uri' for another format".to_string());
     }
-    for key in ["connection", "command", "format_file", "query", "pages", "body", "soap"] {
+    if doc.contains_key("format_file") {
+        return Err(format!("leave out 'format_file': a file in formats/ with dataset = \"{name}\" holds the rules of the dataset, for every pipeline that reads it"));
+    }
+    for key in ["connection", "command", "query", "pages", "body", "soap"] {
         if doc.contains_key(key) {
             return Err(format!("'{key}' is not possible with 'dataset'; use 'uri' for files of other systems"));
         }
@@ -142,11 +199,14 @@ pub(crate) fn fill_in_path(doc: &mut DocumentMut, day: Option<&str>, defaults: &
     let at = match date.as_deref() {
         None => today.unwrap_or_else(|| LATEST.to_string()),
         Some(_) if writes => return Err("'date' is for reading; a dataset is written for the business date of the run".to_string()),
-        Some("previous") => "${sys.prev_biz_date}".to_string(),
         Some(d) if d.starts_with("${") && d.ends_with('}') && d.matches("${").count() == 1 && !d.contains(':') => d.to_string(),
-        Some(d) => match parse_day(d) {
-            Some(d) => d.format("%Y%m%d").to_string(),
-            None => return Err(format!("date = \"{d}\" must be \"previous\", a date such as \"2026-12-22\", or one parameter such as \"${{param.base_date}}\"")),
+        Some(d) => match (DayWord::parse(d), parse_day(d)) {
+            (Some(word), _) => format!("${{sys.{}}}", word.key()),
+            (None, Some(d)) => d.format("%Y%m%d").to_string(),
+            (None, None) => {
+                let words = DayWord::EXAMPLES;
+                return Err(format!("date = \"{d}\" must be {words}, a date such as \"2026-12-22\", or one parameter such as \"${{param.base_date}}\""));
+            }
         },
     };
     let base = format!("{}/{at}", folder(&name, defaults));
@@ -164,6 +224,25 @@ pub(crate) fn fill_in_path(doc: &mut DocumentMut, day: Option<&str>, defaults: &
 /// May this text be the name of a part?
 pub fn is_part(p: &str) -> bool {
     p.starts_with(char::is_alphanumeric) && p.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') && p != LATEST
+}
+
+/// `from = "state.load_orders.last_ts"` of a parameter, and its `part`.
+pub(crate) fn param_from(settings: &toml_edit::Table) -> Result<Option<ParamFrom>, String> {
+    let text = |key: &str| match settings.get(key) {
+        None => Ok(None),
+        Some(v) => v.as_str().map(|t| Some(t.trim().to_string())).ok_or(format!("'{key}' must be text in quotes")),
+    };
+    let part = text("part")?;
+    let Some(from) = text("from")? else {
+        return if part.is_some() { Err("'part' goes with 'from'".to_string()) } else { Ok(None) };
+    };
+    let Some((dataset, column)) = from.rsplit_once('.').filter(|(d, c)| is_name(d) && !c.trim().is_empty()) else {
+        return Err(format!("from = \"{from}\" must be a dataset and one of its columns, such as \"state.load_orders.last_ts\""));
+    };
+    if let Some(p) = part.as_deref().filter(|p| !p.contains("${") && !is_part(p)) {
+        return Err(format!("part = \"{p}\" becomes the name of a file; use letters, digits, - and _"));
+    }
+    Ok(Some(ParamFrom { dataset: dataset.to_string(), column: column.to_string(), part, day: "biz_date".to_string() }))
 }
 
 /// Take the settings about the dataset out of a file node that [`fill_in_path`] has seen.
@@ -264,6 +343,10 @@ fn outline(raw: &str, defaults: &ProjectDefaults) -> Option<Outline> {
         };
         nodes.push(OutlineNode { id: get("id").unwrap_or_default(), writes: ty.starts_with("sink"), asset, part: get("part"), date: get("date") });
     }
+    for (p, from) in fm.params.iter().filter_map(|p| Some((p, p.from.as_ref()?))) {
+        let asset = Asset::Dataset(from.dataset.clone());
+        nodes.push(OutlineNode { id: format!("params.{}", p.name), writes: false, asset, part: from.part.clone(), date: Some("previous".to_string()) });
+    }
     Some(Outline { pipeline: fm.id().to_string(), dated: day_param(&fm).is_some(), nodes })
 }
 
@@ -288,6 +371,12 @@ pub fn dataset_nodes(defaults: &ProjectDefaults) -> BTreeMap<String, DatasetNode
     out
 }
 
+/// The files in `pipelines/` with a node that reads `asset`.
+pub fn readers_of(asset: &Asset, defaults: &ProjectDefaults) -> Vec<String> {
+    let reads = |o: &Outline| o.nodes.iter().any(|n| !n.writes && n.asset == *asset);
+    outlines(defaults).into_iter().filter(|(_, o)| reads(o)).map(|(file, _)| file).collect()
+}
+
 /// Personal data is marked where it is read first. Sources of what another pipeline writes, be it
 /// a file or a table, take over the marks of that pipeline, and its columns for the dictionary.
 pub(crate) fn take_over(ir: &mut PipelineIR, own: &[String]) {
@@ -310,7 +399,7 @@ pub(crate) fn take_over(ir: &mut PipelineIR, own: &[String]) {
         let mut marked: BTreeSet<String> = BTreeSet::new();
         let mut columns = Vec::new();
         for (_, port) in Lineage::default().source(node).iter().filter(|(k, _)| !k.ends_with(".reject")) {
-            let upstream = |place: &str| {
+            let ask = |place: &str| {
                 let asset = match (Place::of(place), &node.kind) {
                     (Place::Table(t), StageKind::SourceDb { connection, .. }) => Some(Asset::table(connection, t)),
                     _ => Asset::of(node),
@@ -318,16 +407,25 @@ pub(crate) fn take_over(ir: &mut PipelineIR, own: &[String]) {
                 let files = asset.as_ref().and_then(|a| writers.get(a));
                 asset.as_ref().zip(files).map(|(a, f)| known(a, f, &ir.defaults)).unwrap_or_default()
             };
-            let pii = |place: &str| upstream(place).pii;
+            // A wide table asks about one place for each of its columns.
+            let asked: RefCell<HashMap<String, Arc<Known>>> = RefCell::default();
+            let upstream = |place: &str| {
+                let before = asked.borrow().get(place).cloned();
+                before.unwrap_or_else(|| {
+                    let k = ask(place);
+                    asked.borrow_mut().insert(place.to_string(), k.clone());
+                    k
+                })
+            };
             for c in &port.columns {
                 let raw = c.from.iter().filter(|(_, seen)| **seen == Seen::Raw);
-                if raw.into_iter().any(|((place, name), _)| pii(place).iter().any(|p| p.eq_ignore_ascii_case(name))) {
+                if raw.into_iter().any(|((place, name), _)| upstream(place).pii.iter().any(|p| p.eq_ignore_ascii_case(name))) {
                     marked.insert(c.name.clone());
                 }
             }
-            marked.extend(port.rest.iter().flat_map(|place| pii(place)));
+            marked.extend(port.rest.iter().flat_map(|place| upstream(place).pii.clone()));
             if let [place] = port.rest.as_slice() {
-                columns = upstream(place).all;
+                columns = upstream(place).all.clone();
             }
         }
         if !ir.defaults.pii_propagation {
@@ -351,7 +449,7 @@ pub(crate) fn pipeline_files(dir: &Path) -> Vec<String> {
     files
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 struct Known {
     columns: Vec<(String, Option<FieldType>)>,
     /// Also those that come from files and tables of other pipelines, as they are written.
@@ -359,10 +457,62 @@ struct Known {
     pii: Vec<String>,
 }
 
+/// An asset, the files that write it, and what was said about it.
+type Question = (Asset, Vec<String>, Arc<Known>);
+
+/// What compiling the writers of an asset gave. It depends on nothing but the answers that they were
+/// given about the assets that they read, so the same answers in the same order give it again.
+/// In a circle the answers depend on where the walk began; without this, every walk around it
+/// compiled every pipeline in it once more.
+#[derive(Clone)]
+struct Worked {
+    asked: Vec<Question>,
+    gave: Arc<Known>,
+}
+
 thread_local! {
     /// What was found while one pipeline is compiled: its datasets come from pipelines that may
-    /// read datasets themselves. `None`: being looked at now, further up.
-    static FOUND: RefCell<HashMap<Asset, Option<Known>>> = RefCell::default();
+    /// read datasets themselves. `None`: being looked at now, further up. The flag says that the
+    /// answer does not depend on where the walk began, so that it holds for other questions too.
+    static FOUND: RefCell<HashMap<Asset, Option<(Arc<Known>, bool)>>> = RefCell::default();
+    /// How many questions are being answered, one inside the other.
+    static ASKING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// An answer that depends on where the walk began was used since this was last set to false.
+    static UNSURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The questions that each answer being worked out has asked so far, the outermost first.
+    static ASKED: RefCell<Vec<Vec<Question>>> = RefCell::default();
+    /// See [`Worked`].
+    static WORKED: RefCell<HashMap<Asset, Vec<Worked>>> = RefCell::default();
+    /// How many callers want the answers kept: see [`remember`].
+    static KEEPING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Do `work`, which compiles many pipelines of one project, and keep what is found out about the
+/// pipelines above them until it is done. Without this, each pipeline of a chain compiles the whole
+/// chain above it again: for a list of 100 pipelines in a row that was a second, now it is a few
+/// milliseconds. The files must not change meanwhile, so `work` must not wait for anything.
+pub fn remember<T>(work: impl FnOnce() -> T) -> T {
+    let _keep = Keep::new();
+    work()
+}
+
+/// As long as one of these lives, the answers are kept: see [`remember`].
+pub(crate) struct Keep(());
+
+impl Keep {
+    pub(crate) fn new() -> Self {
+        KEEPING.set(KEEPING.get() + 1);
+        Self(())
+    }
+}
+
+impl Drop for Keep {
+    fn drop(&mut self) {
+        if KEEPING.replace(KEEPING.get() - 1) == 1 && ASKING.get() == 0 {
+            FOUND.with_borrow_mut(HashMap::clear);
+            WORKED.with_borrow_mut(HashMap::clear);
+        }
+    }
 }
 
 /// Tell the sources what their datasets hold, and stop when names and dates do not fit together.
@@ -405,7 +555,7 @@ pub(crate) fn connect(ir: &mut PipelineIR, own: &[String]) -> Result<(), (String
         }
         let known = known_dataset(&d.name, writers, &ir.defaults);
         if let Some(d) = ir.stages.get_mut(&id).and_then(|s| s.dataset.as_mut()) {
-            (d.columns, d.pii) = (known.columns, known.pii);
+            (d.columns, d.pii) = (known.columns.clone(), known.pii.clone());
         }
     }
     Ok(())
@@ -413,32 +563,104 @@ pub(crate) fn connect(ir: &mut PipelineIR, own: &[String]) -> Result<(), (String
 
 /// Columns with personal data, as far as the pipelines that write the dataset tell.
 pub fn known_pii(name: &str, writers: &[DatasetNode], defaults: &ProjectDefaults) -> Vec<String> {
-    known_dataset(name, writers, defaults).pii
+    known_dataset(name, writers, defaults).pii.clone()
 }
 
-fn known_dataset(name: &str, writers: &[DatasetNode], defaults: &ProjectDefaults) -> Known {
+/// All columns, where the pipelines that write the dataset tell them; otherwise none.
+pub fn known_columns(name: &str, writers: &[DatasetNode], defaults: &ProjectDefaults) -> Vec<(String, Option<FieldType>)> {
+    known_dataset(name, writers, defaults).columns.clone()
+}
+
+fn known_dataset(name: &str, writers: &[DatasetNode], defaults: &ProjectDefaults) -> Arc<Known> {
     let mut files: Vec<String> = writers.iter().map(|w| w.file.clone()).collect();
     files.dedup();
     known(&Asset::Dataset(name.to_string()), &files, defaults)
 }
 
 /// `files` in `pipelines/` write it.
-fn known(asset: &Asset, files: &[String], defaults: &ProjectDefaults) -> Known {
-    let (before, first) = FOUND.with_borrow_mut(|f| {
-        let first = f.is_empty();
+fn known(asset: &Asset, files: &[String], defaults: &ProjectDefaults) -> Arc<Known> {
+    let answer = answer(asset, files, defaults);
+    ASKED.with_borrow_mut(|a| {
+        if let Some(a) = a.last_mut() {
+            // Asked again meanwhile, it is the same.
+            if !a.iter().any(|q| q.0 == *asset) {
+                a.push((asset.clone(), files.to_vec(), answer.clone()));
+            }
+        }
+    });
+    answer
+}
+
+fn answer(asset: &Asset, files: &[String], defaults: &ProjectDefaults) -> Arc<Known> {
+    let before = FOUND.with_borrow_mut(|f| {
         let before = f.get(asset).cloned();
         if before.is_none() {
             f.insert(asset.clone(), None);
         }
-        (before, first)
+        before
     });
     if let Some(k) = before {
-        return k.unwrap_or_default();
+        // Pipelines that read each other in a circle: what is known of one depends on where the
+        // walk began, and so does everything that is worked out from it.
+        if !matches!(k, Some((_, true))) {
+            UNSURE.set(true);
+        }
+        return k.map(|k| k.0).unwrap_or_default();
     }
+    /// The count goes down also when compiling panics.
+    struct Asked;
+    impl Drop for Asked {
+        fn drop(&mut self) {
+            ASKING.set(ASKING.get() - 1);
+            ASKED.with_borrow_mut(Vec::pop);
+        }
+    }
+    ASKING.set(ASKING.get() + 1);
+    ASKED.with_borrow_mut(|a| a.push(Vec::new()));
+    let asked = Asked;
+    let unsure_before = UNSURE.replace(false);
+    let out = worked_before(asset, defaults).unwrap_or_else(|| {
+        let gave = Arc::new(work_out(asset, files, defaults));
+        let asked = ASKED.with_borrow(|a| a.last().cloned()).unwrap_or_default();
+        WORKED.with_borrow_mut(|w| w.entry(asset.clone()).or_default().push(Worked { asked, gave: gave.clone() }));
+        gave
+    });
+    drop(asked);
+    let sure = !UNSURE.get();
+    UNSURE.set(unsure_before || !sure);
+    FOUND.with_borrow_mut(|f| {
+        f.insert(asset.clone(), Some((out.clone(), sure)));
+        // The outermost question is answered. Without a caller that keeps them, the answers go; with
+        // one, those stay that hold wherever the walk begins.
+        if ASKING.get() == 0 {
+            match KEEPING.get() {
+                0 => {
+                    f.clear();
+                    WORKED.with_borrow_mut(HashMap::clear);
+                }
+                _ => f.retain(|_, k| matches!(k, Some((_, true)))),
+            }
+        }
+    });
+    out
+}
+
+/// What the writers of `asset` gave before, if they get the same answers now. The questions are
+/// asked again, which is what compiling would do: up to the first other answer they are the same.
+fn worked_before(asset: &Asset, defaults: &ProjectDefaults) -> Option<Arc<Known>> {
+    let all = WORKED.with_borrow(|w| w.get(asset).cloned())?;
+    let same = |(asset, files, said): &Question| {
+        let now = known(asset, files, defaults);
+        Arc::ptr_eq(&now, said) || now == *said
+    };
+    all.iter().find(|w| w.asked.iter().all(same)).map(|w| w.gave.clone())
+}
+
+fn work_out(asset: &Asset, files: &[String], defaults: &ProjectDefaults) -> Known {
     let mut out = Known::default();
     for file in files {
         let raw = fs::read_to_string(defaults.root.join("pipelines").join(file)).unwrap_or_default();
-        let Some(ir) = parse_pipe_md(&raw).ok().and_then(|d| crate::compile_pipeline(&d, defaults).ok()) else { continue };
+        let Some((ir, _)) = parse_pipe_md(&raw).ok().and_then(|d| crate::compiler::compile_to_follow(&d, defaults).ok()) else { continue };
         let writes = |s: &&crate::StageNode| s.kind.is_sink() && Asset::of(s).as_ref() == Some(asset);
         let mut sinks: Vec<_> = ir.stages.values().filter(writes).collect();
         sinks.sort_by_key(|s| &s.id);
@@ -463,11 +685,5 @@ fn known(asset: &Asset, files: &[String], defaults: &ProjectDefaults) -> Known {
         }
     }
     out.pii.sort();
-    FOUND.with_borrow_mut(|f| match first {
-        true => f.clear(),
-        false => {
-            f.insert(asset.clone(), Some(out.clone()));
-        }
-    });
     out
 }

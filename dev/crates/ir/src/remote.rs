@@ -16,7 +16,7 @@ use crate::IrError;
 pub struct FileServer {
     pub name: String,
     pub kind: FileServerKind,
-    /// The access key id for S3.
+    /// The access key id for S3, the client id for OAuth2.
     pub user: Option<String>,
     /// Holds the password, secret key, token or, with `key_file`, the passphrase of the key.
     pub secret_env: String,
@@ -57,6 +57,8 @@ pub enum HttpAuth {
     Bearer,
     /// In a header of this name.
     Header(String),
+    /// The secret buys a token there, and the token goes with the requests.
+    OAuth2 { token_url: String, scope: Option<String> },
 }
 
 impl FileServer {
@@ -87,11 +89,14 @@ fn file_server(name: &str, kind: &str, t: &dyn TableLike) -> Result<FileServer, 
     let own: &[&str] = match kind {
         "s3" => &["bucket", "region", "endpoint", "tls", "ca_file"],
         "sftp" => &["host", "port", "host_key", "key_file"],
-        _ => &["url", "auth", "auth_header", "headers", "tls", "ca_file"],
+        _ => &["url", "auth", "auth_header", "token_url", "scope", "headers", "tls", "ca_file"],
     };
     for (k, v) in t.iter() {
-        if ["password", "secret", "token", "secret_access_key", "secret_key", "api_key", "passphrase"].contains(&k) {
+        if ["password", "secret", "client_secret", "token", "access_token", "secret_access_key", "secret_key", "api_key", "passphrase"].contains(&k) {
             return Err("holds a secret; put it in an environment variable and name that in password_env".to_string());
+        }
+        if k == "client_id" && kind == "http" {
+            return Err("has 'client_id'; write it as 'user'".to_string());
         }
         if !["type", "user", "password_env"].contains(&k) && !own.contains(&k) {
             return Err(format!("has an unknown setting '{k}'; {kind} has: user, password_env, {}", own.join(", ")));
@@ -135,18 +140,23 @@ fn file_server(name: &str, kind: &str, t: &dyn TableLike) -> Result<FileServer, 
             if auth_header.is_some() != (auth == "header") {
                 return Err("'auth_header' names the header for auth = \"header\", such as \"X-API-Key\"".to_string());
             }
-            if user.is_some() != (auth == "basic") {
-                return Err("'user' goes with auth = \"basic\", which needs it".to_string());
+            if user.is_some() != ["basic", "oauth2"].contains(&auth.as_str()) {
+                return Err("'user' goes with auth = \"basic\" and \"oauth2\", which need it; for oauth2 it is the client ID".to_string());
+            }
+            let (token_url, scope) = (text("token_url"), text("scope"));
+            if token_url.is_some() != (auth == "oauth2") || (scope.is_some() && auth != "oauth2") {
+                return Err("'token_url' and 'scope' go with auth = \"oauth2\", which needs 'token_url': the address that gives the token".to_string());
             }
             let auth = match auth.as_str() {
                 "none" if t.contains_key("password_env") => {
-                    return Err("password_env is not used without 'auth'; set it to basic, bearer or header".to_string())
+                    return Err("password_env is not used without 'auth'; set it to basic, bearer, header or oauth2".to_string())
                 }
                 "none" => HttpAuth::None,
                 "basic" => HttpAuth::Basic,
                 "bearer" => HttpAuth::Bearer,
                 "header" => HttpAuth::Header(auth_header.unwrap_or_default()),
-                other => return Err(format!("auth = \"{other}\" is not known; use none, basic, bearer or header")),
+                "oauth2" => HttpAuth::OAuth2 { token_url: token_url.unwrap_or_default(), scope },
+                other => return Err(format!("auth = \"{other}\" is not known; use none, basic, bearer, header or oauth2")),
             };
             let headers = t.get("headers").and_then(Item::as_table_like);
             let headers: Vec<(String, String)> = headers
@@ -406,6 +416,11 @@ mod tests {
             ("type = \"sftp\"\nhost = \"h\"\nuser = \"u\"\nport = \"22\"", "'port' has a value of the wrong kind"),
             ("type = \"http\"\nurl = \"https://x\"\nauth = \"barer\"", "is not known"),
             ("type = \"http\"\nurl = \"https://x\"\nauth = \"header\"", "auth_header"),
+            ("type = \"http\"\nurl = \"https://x\"\nauth = \"oauth2\"\nuser = \"id\"", "needs 'token_url'"),
+            ("type = \"http\"\nurl = \"https://x\"\nauth = \"oauth2\"\ntoken_url = \"https://x/t\"", "the client ID"),
+            ("type = \"http\"\nurl = \"https://x\"\nauth = \"bearer\"\nscope = \"a\"", "go with auth = \"oauth2\""),
+            ("type = \"http\"\nurl = \"https://x\"\nauth = \"oauth2\"\nclient_id = \"id\"", "write it as 'user'"),
+            ("type = \"http\"\nurl = \"https://x\"\nauth = \"oauth2\"\nclient_secret = \"s\"", "holds a secret"),
             ("type = \"http\"\nurl = \"https://x\"\npassword_env = \"P\"", "not used without 'auth'"),
             ("type = \"http\"\nurl = \"https://x\"\nheaders = { X-Api-Key = \"k\" }", "looks like a secret"),
         ] {

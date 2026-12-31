@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use chrono::NaiveDate;
 use ir::format::{Fit, FormatFile, FormatFolder, PartValue};
+use ir::calendar::DayWord;
 use ir::dates::DatePattern;
 use ir::{expand_uri_template, FieldType, ParamDef, PipelineIR, ProjectDefaults, ResolvedParams, StageKind, StageNode};
 use regex::Regex;
@@ -95,7 +96,7 @@ fn sample(p: &ParamDef) -> String {
     match p.param_type {
         FieldType::Date => "2000-01-01",
         FieldType::Timestamp => "2000-01-01T00:00:00",
-        FieldType::Int64 | FieldType::Decimal { .. } => "0",
+        FieldType::Int64 | FieldType::Decimal { .. } | FieldType::Double => "0",
         FieldType::Boolean => "true",
         FieldType::String => "x",
     }
@@ -110,7 +111,10 @@ fn source_uri(s: &StageNode) -> Option<&str> {
 fn resolve_for_now(root: &Path, s: &Service, ir: &PipelineIR, env: &str) -> Result<ResolvedParams> {
     let open = ir.params.iter().filter(|p| p.default.is_none() && !s.params.iter().any(|(n, _)| *n == p.name));
     let given = open.map(|p| (p.name.clone(), sample(p))).collect();
-    resolve_with(root, s, ir, env, &given, None)
+    // The calendar need not have the year of a date that only stands in.
+    let mut s = s.clone();
+    s.calendar = Some(String::new());
+    resolve_with(root, &s, ir, env, &given, None)
 }
 
 impl Pattern {
@@ -284,6 +288,12 @@ impl Plan {
                         bail!("“{id}” in input does not read a file of this machine directly; for now a service can only wait for files on this machine or a network disk");
                     }
                     let Some(uri) = source_uri(stage) else { bail!("“{id}” in input is not a source.file") };
+                    let worked_out = |p: &&ParamDef| p.param_type == FieldType::Date && p.default.as_deref().is_some_and(|d| DayWord::parse(d).is_some());
+                    let by_param = ir.params.iter().filter(worked_out).any(|p| [":", "}"].iter().any(|end| uri.contains(&format!("${{param.{}{end}", p.name))) && read(&p.name).is_none());
+                    let by_sys = uri.split("${sys.").skip(1).filter_map(|t| t.split(['}', ':']).next()).any(|k| k == "prev_biz_date" || DayWord::parse(k).is_some());
+                    if by_param || by_sys {
+                        bail!("the file name of “{id}” in input has a date worked out from biz_date, so a service cannot wait for it; wait for the file of the day itself");
+                    }
                     all.push((id.clone(), Pattern::new(uri, &resolved, read).with_context(|| format!("“{id}” in input"))?));
                 }
                 Look::Inputs(all)
@@ -512,7 +522,10 @@ pub fn check(root: &Path, s: &Service, defaults: &ProjectDefaults, env: &str) ->
             }
         }
     }
-    let fixed = |p: &ParamDef| p.default.is_some() || s.params.iter().any(|(n, _)| *n == p.name) || (p.name == "biz_date" && s.calendar.is_some());
+    for p in ir.params.iter().filter(|p| p.from.is_some() && !s.params.iter().any(|(n, _)| *n == p.name)) {
+        out.push(format!("the parameter “{}” takes its value from an earlier day, which is only for batch runs; give it a value in [params]", p.name));
+    }
+    let fixed = |p: &ParamDef| !p.is_open() || s.params.iter().any(|(n, _)| *n == p.name) || (p.name == "biz_date" && s.calendar.is_some());
     for p in ir.params.iter().filter(|p| !fixed(p)) {
         if given.iter().any(|g| !g.contains(&p.name)) {
             out.push(match p.name.as_str() {

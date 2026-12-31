@@ -75,6 +75,8 @@ pub async fn check(folder: &Path, files: &BTreeMap<String, File>, env: &str, tes
             Ok((_, wrong)) => c.problems.extend(wrong.iter().map(|(n, e)| problem(&format!("{f}/{n}"), e))),
             Err(e) => c.problems.push(problem(f, &e)),
         }
+        let rules = engine::check_rules_folder(f, &defaults);
+        c.problems.extend(rules.iter().filter_map(|(n, r)| Some(problem(&format!("{f}/{n}"), r.as_ref().err()?))));
     }
     let envs = environments(files);
     for path in files.keys().filter(|p| p.starts_with("params/")) {
@@ -96,7 +98,11 @@ pub async fn check(folder: &Path, files: &BTreeMap<String, File>, env: &str, tes
             engine::check_formats(&p)?;
             Ok(p)
         };
-        let p = match compile() {
+        let compiled = match compile() {
+            Ok(p) => Box::pin(engine::check_expressions(folder, &p, env)).await.map(|()| p),
+            e => e,
+        };
+        let p = match compiled {
             Ok(p) => p,
             Err(e) => {
                 c.problems.push(problem(path, &e));
@@ -138,6 +144,12 @@ pub async fn check(folder: &Path, files: &BTreeMap<String, File>, env: &str, tes
                     Ok((s, _)) => c.problems.extend(project.issues(s).into_iter().filter(|i| !i.here).map(|i| Problem { file: file.clone(), text: i.job.map_or(i.text.clone(), |j| format!("{j}: {}", i.text)) })),
                 }
             }
+        }
+    }
+    let defaults = ProjectDefaults::load_from_dir(folder).unwrap_or_default();
+    for (id, d) in compare::def::load_all(folder) {
+        if let Err(e) = d.and_then(|d| d.compile(&defaults)) {
+            c.problems.push(problem(&format!("compares/{id}.compare.md"), &e));
         }
     }
     for s in service::def::load_all(folder) {
@@ -266,7 +278,7 @@ pub fn overview(root: &Path, env: &str) -> Result<Value> {
         v
     }).collect();
     let kept: Vec<Value> = versions::kept(root)?.into_iter().map(|i| {
-        json!({ "name": i.name, "at": i.made_at, "note": i.about.note, "project": i.project, "fingerprint": i.fingerprint, "needs": set(&i.about.needs, env), "now": installed.as_ref().is_some_and(|n| n.name == i.name) })
+        json!({ "name": i.name, "at": i.made_at, "note": i.about.note, "project": i.project, "fingerprint": i.fingerprint, "needs": set(root, &i.about.needs, env), "now": installed.as_ref().is_some_and(|n| n.name == i.name) })
     }).collect();
     let (touched, problem) = match installed.as_ref().map(|i| versions::changed(root, &i.name)) {
         Some(Ok(t)) => (t, None),
@@ -277,9 +289,9 @@ pub fn overview(root: &Path, env: &str) -> Result<Value> {
 }
 
 /// The variables that this environment needs, and whether this program has them. Never what they hold.
-fn set(needs: &[Need], env: &str) -> Vec<Value> {
+fn set(root: &Path, needs: &[Need], env: &str) -> Vec<Value> {
     let here = needs.iter().filter(|n| n.env.is_empty() || n.env == env);
-    here.map(|n| json!({ "name": n.name, "what": n.what, "set": std::env::var_os(&n.name).is_some_and(|v| !v.is_empty()) })).collect()
+    here.map(|n| json!({ "name": n.name, "what": n.what, "set": connectors::secrets::place(root, &n.name).is_some() })).collect()
 }
 
 // ---- installing ----
@@ -342,7 +354,7 @@ pub async fn install(scheduler: &Scheduler, env: &str, p: &Package, agreed: Opti
     }
     let mut said = json!({
         "name": p.info.name, "project": p.info.project, "at": p.info.made_at, "note": p.info.about.note, "fingerprint": p.info.fingerprint,
-        "env": env, "from": before.as_ref().map(|b| &b.name), "files": files, "lost": lost, "notes": notes, "needs": set(&p.info.about.needs, env),
+        "env": env, "from": before.as_ref().map(|b| &b.name), "files": files, "lost": lost, "notes": notes, "needs": set(root, &p.info.about.needs, env),
     });
     let stamp = versions::stamp_of(&[&serde_json::to_string(&said)?, latest.as_deref().unwrap_or_default()]);
     let Some(agreed) = agreed else {

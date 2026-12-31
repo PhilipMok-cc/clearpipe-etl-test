@@ -24,7 +24,7 @@ The project folder contains `clearpipe.toml`, `pipelines/`, `params/`, `schedule
 
 - `schedules/<id>.sched.md`: One file per schedule, the filename must match the `id` inside.
 - `calendars/<id>.toml`: Holiday table. Each schedule selects which one to use. Years not written will stop and prompt.
-- `.clearpipe/scheduler.db`: Execution state and logs, do not commit to Git. To back up, include the `-wal` file or stop the main program first.
+- `.clearpipe/scheduler.db`: Execution state and logs, do not commit to Git. Back it up with `clearpipe backup`, which works while the program runs; see [BACKUP.md](BACKUP.md). Do not just copy this file.
 
 ## Schedule configuration (`~~~~toml schedule`)
 
@@ -32,7 +32,7 @@ The project folder contains `clearpipe.toml`, `pipelines/`, `params/`, `schedule
 | --- | --- | --- |
 | `id` | ID | Required |
 | `calendar` | Holiday table | Project `[defaults]`, otherwise `daily` |
-| `start`, `days`, `holiday` | When to start, see "When to start" | `start` is required; every business day |
+| `start`, `days`, `holiday` | When to start, see "When to start" | `start` is required, `"manual"` when there is no fixed time; every business day |
 | `deadline` | Deadline, see "Deadline" | None |
 | `previous` | `"required"` waits for the previous one to complete (multiple runs per day wait for the previous run of that day); `"independent"` each day is independent, multiple days run simultaneously during backfill. If a job reads output files from earlier dates in the same schedule (e.g., calculating monthly accumulation), you must use `"required"`, otherwise it cannot start. This is not visible in the database tables, so you must pay attention | `independent` |
 | `run_on` | Currently only `"local"` is allowed | `local` |
@@ -92,6 +92,27 @@ The job is written only once and shared by both start times. Each section can ha
 - Start times added later only count from that point forward and will not backfill previous days; use backfill if needed.
 - If another schedule being waited for has a run with the same name (same time or `when`), it will only wait for that one; otherwise, it waits for all runs of that day.
 
+### No fixed time: only started by hand or by another system
+
+```toml
+start = "manual"
+```
+
+Such a schedule never starts by itself. Press "Start" on the page, or let a person or another system run:
+
+```bash
+clearpipe schedule start demo_fix --date 2026-12-22
+```
+
+- **Whoever starts it says the business date** (`--date`; on the page, the chosen day). It is never worked out from the time of day. The days to choose from are those of any schedule, by the calendar and `days`; not holidays, and not days to come.
+- A day that nobody started is not a missed run: the calendar does not mark it and nobody gets a message.
+- A backfill is possible and takes the days in their order.
+- `previous = "required"` only waits for an earlier day **that was started and is not done**, not for days that nobody started.
+- It cannot have a `deadline`, and automatic start cannot be switched on (`schedule enable`).
+- For fixed times and another kind of run by hand in one schedule, write two `when` blocks, one of them with `start = "manual"`, and start that one with `--at <id>`.
+- Another schedule that waits for it with `require` waits for the run of the same business date. If nobody starts it, it waits until `wait_limit`.
+- If the other schedule also has fixed times, only those are waited for, and a run by hand too once somebody has started it.
+
 ## Whether this branch runs
 
 `run_if` is written in the first task of the branch. If it is not met, it and all its downstream tasks will be skipped until the merge point:
@@ -108,6 +129,20 @@ run_if = "check.status = 'failed'"          # Remediation branch that runs only 
 - If an intermediate task is optional but the subsequent task must run, list the task before it in the subsequent task's `after`: `after = ["load", "extra_check"]`.
 - When an upstream fails, only tasks with specified `status` conditions will continue. After the remediation branch finishes, the batch is still considered failed because the original issue remains unresolved.
 - When resuming, branches after a failed task will be re-evaluated for running; other determined branches remain unchanged. Backfill uses the same set of conditions.
+
+## Start when the first is done
+
+```toml
+after = { any = ["load_a", "load_b"] }
+```
+
+- As soon as one of them has succeeded, this job starts, and it starts only once. The others go on, and nothing waits for them.
+- A failed or skipped job does not count as done. If all are skipped, this job is skipped too; if none succeeds, it does not start.
+- If another one fails later, the job that has started is not affected, but the run still counts as failed. Resuming only does the failed one again.
+- Running again from one of them (`--from-job load_a`) does not run this job again; name it if you want that.
+- If an upstream job runs once for each item of a list, the first item that is done is enough.
+- `run_if` cannot use `status` and `rows` of these jobs, because they may still be running. It does not go with `one_by_one`.
+- What this job reads must come from a job that is certainly done. If it reads a dataset whose writer may not be done, the check reports it.
 
 ## Deadline
 
@@ -142,8 +177,8 @@ timeout = "30m"
 | Setting | Description | Default |
 | --- | --- | --- |
 | `id` | ID | Required |
-| `pipeline`, `call` or `command` | pipeline file, external API like `"POST https://…"`, or external command like `["send.sh", "HK"]` | Choose one of three |
-| `after` | Upstream job | None |
+| `pipeline`, `compare`, `call` or `command` | pipeline file, the id of a comparison of an old and a new system (see [ai/compare.md](ai/compare.md)), external API like `"POST https://…"`, or external command like `["send.sh", "HK"]` | Choose one of four |
+| `after` | Upstream jobs: `["a", "b"]` starts when all are done, `{ any = ["a", "b"] }` when the first of them is done, see "Start when the first is done" | None |
 | `run_if` | Condition; if not met, skip this branch. See "Whether this branch runs" | Run as usual |
 | `require` | `{ all = [ … ] }` all must be met, `{ any = [ … ] }` any one | None |
 | `params` | Parameters used only in this job; if values are written as a list, it runs once for each item. See "Run once for each item" | None |
@@ -155,6 +190,7 @@ timeout = "30m"
 | `repeatable` | It is fine to execute API or command repeatedly; can automatically retry | `false` |
 | `late_ok` | Do not count towards deadline | `false` |
 | `worker` | Specify which host to execute on, only applicable to pipeline, see [WORKERS.md](WORKERS.md) | Automatic selection |
+| `memory_mb`, `cores` | How much RAM (MB) this job may use; in Kubernetes, the RAM and cores of its Worker. Only for pipelines; `cores` matters only in Kubernetes, see [WORKERS.md](WORKERS.md#workers-that-kubernetes-opens-and-closes) | chosen automatically |
 | `backup` | Backup job, runs only if not finished after deadline | `false` |
 
 `require` means "start only when met", `run_if` means "do not run if not met"; both can be used together.
@@ -181,6 +217,8 @@ Waiting for S3 or SFTP files:
 Order from high to low: current assignment, job `params`, `when` `params`, schedule `[params]`, and pipeline defaults. `biz_date` is provided automatically and does not need to be written; for multiple runs per day, `run_time` is provided, e.g., `1030`.
 
 Values can be fixed numbers, or `${schedule.biz_date}`, `${schedule.prev_biz_date}`, `${schedule.month_end}`, `${schedule.run_time}`, calculated based on this schedule's holiday calendar. Within the pipeline, `${sys.prev_biz_date}` is also calculated according to the holiday calendar, and `${sys.today_biz_date}` will be the current running date.
+
+A parameter that the pipeline declares as `date` can also be `previous`, `last_month_end_business` or `last_month_end_calendar`, with `- 1` or `- 1d` after it; see [DATASETS.md](DATASETS.md#a-date-of-its-own-for-each-source). When it is the `default` of the pipeline, the schedule need not repeat it. `${schedule.month_end}` is the calendar month end of the same month, not of the month before.
 
 ## Per-item execution and parallel branches
 
@@ -268,7 +306,7 @@ External system notifies that data is ready: `POST /api/schedule/notify`, conten
 
 Each pipeline runs in its own process. If it exhausts memory or stops unexpectedly, only this job is affected; the main program and other jobs continue as usual; insufficient memory will trigger one automatic retry.
 
-When the main program stops, running pipelines will also stop. The main program will resume on its own after restarting. Unpublished jobs will retry directly; for files, `truncate`, `replace`, and `merge`, the redo results are identical, so they will also retry automatically. The following cases will not automatically retry; they will stop and be marked as "manual confirmation required," waiting for a person to check before choosing to resume or "verified, treated as completed":
+When the main program stops, running pipelines will also stop. The main program will resume on its own after restarting. Unpublished jobs will retry directly; for files, `truncate`, `replace`, `merge`, and `update`, the redo results are identical, so they will also retry automatically. The following cases will not automatically retry; they will stop and be marked as "manual confirmation required," waiting for a person to check before choosing to resume or "verified, treated as completed":
 
 - `sink.db` uses `insert`, or the pipeline has its own SQL (`pre_sql`, `post_sql`, `exec.db`), and it is interrupted during commit;
 - The pipeline has immediately effective SQL that cannot be rolled back (e.g., MySQL `TRUNCATE`), and it is interrupted or encounters an error midway;
@@ -305,6 +343,7 @@ When the main program is running, commands will be handed over to it; otherwise,
 [scheduler]
 max_jobs = 4           # Maximum number of jobs running simultaneously per host
 # workers = "0.0.0.0:7423"   # Specify how many hosts to execute with; Master accepts Worker addresses, see WORKERS.md
+# master_runs_pipelines = false   # the Master only hands out work, and Workers run all pipelines
 # job_memory_mb = 4096 # Fixed memory limit for each job; if not specified, use the current free memory of this host, shared by concurrent jobs
 public_url = "http://127.0.0.1:7421"   # Address used for external system replies and notification messages
 

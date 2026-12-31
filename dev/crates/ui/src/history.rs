@@ -33,11 +33,11 @@ pub async fn turn() -> MutexGuard<'static, ()> {
 /// and as a change from outside.
 pub fn is_edit(path: &str, body: &[u8]) -> bool {
     match path {
-        "/api/new" | "/api/source" | "/api/rename" | "/api/copy" | "/api/delete" | "/api/config" | "/api/params" | "/api/calendar" | "/api/service/map" => true,
+        "/api/new" | "/api/source" | "/api/rename" | "/api/copy" | "/api/delete" | "/api/config" | "/api/params" | "/api/calendar" | "/api/service/map" | "/api/compare/save" | "/api/compare/delete" => true,
         "/api/schedule/save" | "/api/schedule/create" | "/api/schedule/layout" => true,
         // The others only read.
         "/api/pipeline/tests" => serde_json::from_slice::<Value>(body).is_ok_and(|v| !v["change"].is_null()),
-        "/api/pipeline/run" | "/api/pipeline/test" | "/api/pipeline/peek" | "/api/pipeline/columns" => false,
+        "/api/pipeline/run" | "/api/pipeline/test" | "/api/pipeline/peek" | "/api/pipeline/overview" | "/api/pipeline/columns" | "/api/pipeline/dates" => false,
         p => p.starts_with("/api/pipeline/"),
     }
 }
@@ -81,6 +81,7 @@ pub(crate) fn key_of(file: &str) -> String {
         "pipelines" => cut(&[".pipe.md", ".pipe.layout.json"]).map(|n| format!("pipeline:pipelines/{n}.pipe.md")),
         "schedules" => cut(&[".sched.md", ".sched.layout.json"]).map(|n| format!("schedule:{n}")),
         "services" => cut(&[".svc.md"]).map(|n| format!("service:{n}")),
+        "compares" => cut(&[".compare.md"]).map(|n| format!("compare:{n}")),
         "params" => cut(&[".toml"]).map(|n| format!("params:{n}")),
         "calendars" => cut(&[".toml"]).map(|n| format!("calendar:{n}")),
         // `cust.20270401.format.md` is a version of `cust.format.md`.
@@ -100,6 +101,7 @@ pub(crate) fn main_file(key: &str) -> String {
     match kind {
         "schedule" => format!("schedules/{id}.sched.md"),
         "service" => format!("services/{id}.svc.md"),
+        "compare" => format!("compares/{id}.compare.md"),
         "params" => format!("params/{id}.toml"),
         "calendar" => format!("calendars/{id}.toml"),
         "connection" => CONNECTIONS.to_string(),

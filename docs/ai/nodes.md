@@ -39,6 +39,8 @@ Format is determined by the file extension: `.csv`, `.json`, `.xml`, `.parquet`,
 
 CSV: Map columns by header name. Other settings: `delimiter = "|"`, `has_header = false` (map columns by order). `encoding = "big5"` (if not specified, defaults to UTF-8; incorrect values will cause an error). `uri` can be a file, folder, or `txn_*.csv`.
 
+When a CSV file is read, spaces around a text are removed, and both the word `NULL` (in capital or small letters) and an empty cell mean that there is no value. To keep the text as it is written, add `keep_text = true`: columns of type `string` keep their spaces and the word `NULL`, and only an empty cell (also `""`) has no value. Columns of other types are read as before.
+
 Parquet: `[schema]` is optional. If provided, it will verify columns, types, and `!` for each file; it will stop if they do not match; output will only contain specified columns.
 
 Files ending in `.gz` will be automatically decompressed, e.g., `txn.csv.gz`; for compressed files in a folder, use `txn_*.csv.gz`. Writing files works the same way, they will be automatically compressed. Parquet and Excel cannot have `.gz` added.
@@ -218,16 +220,19 @@ otherwise = true
 | `txn_id` | `string` | `txn_id` | |
 
 - Every output must have a Mapping table; columns not listed will not be output.
+- `target` keeps its capital and small letters; quotes are not needed. SQL further on needs double quotes for a name with capitals: `"CustomerID"`; settings such as `keys` and `order_by` take `CustomerID` as it is. For new columns, small letters are easier.
 - **There must be an `otherwise = true`**, otherwise rows that do not match any `when` will be dropped, with only a single `warning`.
 - `[stage_vars]` are for intermediate calculations; subsequent steps can use previous ones.
 - Calculation only, no split: write only one output `[outputs.main]` with `otherwise = true` and do not write `when`. One Mapping table is sufficient; downstream uses `tr_calc.main`.
 - If you only want to filter, you must also use two outputs to write unwanted rows to another file.
 - `expr` is SQL (DataFusion). Other functions: `ROUND_HALF_UP(x, 2)`, `ROUND_HALF_EVEN(x, 2)`, `TRUNC_DEC(x, 2)`, `NORM_CDF(x)`, `NORM_INV(p)`, `TO_FLOAT(x)`, `NULLTOEMPTY(s)`, `NULLTOZERO(n)`, `DS_FIELD(s, '|', 2)`, `DS_LEFT(s, 3)`, `DS_RIGHT(s, 3)`, `PADSTRING(s, 10, ' ')`, `ISVALID('date', s)`, `CHECK_HKID(s)`, `MASK_PII(s)`.
+- `fail('message')` stops the run and shows the message, for what should never happen: `COALESCE(rate, fail(concat('no rate for ', ccy)))` or `CASE WHEN … THEN … ELSE fail('unknown status') END`. It only stops when it is really calculated for a row, and it fits a column of any type. **Use it only in the later parts of a `CASE` or `COALESCE`**, not after `AND` or `OR`, where it may be calculated too early. The message goes into the records, so leave out personal data. To keep the other rows, use `.reject` or another output instead.
 - Dividing `decimal` only keeps the decimal places of the dividend plus 4 additional places; any excess will be silently truncated: `amount / 1000000` with `decimal(18, 2)` will lose precision. Convert the dividend to more decimal places first: `CAST(amount AS decimal(24, 8)) / 1000000`.
 - Use floating point for intermediate calculations of ratios and models: results of `EXP`, `LN`, `SQRT`, `POWER`, `NORM_CDF`, and `NORM_INV` are already floating point; convert other numbers using `TO_FLOAT(x)`, e.g., `TO_FLOAT(pd) * lgd * 1.06`. If one number in the expression is a float, the remaining `decimal` values will automatically follow, preventing overflow. Use `decimal(38, 12)` or similar when writing to a column.
 - Writing `0.6` directly in an expression is a float and will turn the entire amount into a float. When multiplying an amount, use `CAST(0.6 AS decimal(2, 1))`. Writing it directly inside functions like `ROUND_HALF_UP` will trigger a `FS-LINT-009` warning from `lint`. Integers (e.g., `amount * 6 / 10`) do not have this issue.
 - Amounts cannot be summed or allocated using `TO_FLOAT`; you must use `decimal`. Only when multiplying by an amount in the final risk formula can it be calculated within the same expression, and it must be written using `ROUND_HALF_UP(CAST(… AS decimal(38, 8)), 2)`.
 - The decimal places for division between two `decimal` values are limited (per DataFusion rules, e.g., `decimal(12, 0) / decimal(12, 0)` only yields 4 decimal places); to retain more places, first `CAST` the dividend to a higher precision.
+- `PERCENTILE_CONT` keeps only the decimal places of a `decimal` column: half way between 16.52 and 16.53 it gives 16.52, not 16.525. For more places convert to floating point first: `PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY TO_FLOAT(amount))`.
 - Subtracting two dates already results in the number of days (integer); do not use `date_part` again.
 
 - If a column contains JSON or XML: `JSON_GET(body, 'customer/name')`, `XML_GET(body, 'order/@id')`, see [nodes-more.md](nodes-more.md#json-get).
@@ -305,8 +310,9 @@ report = "un_report"
 ~~~~
 
 - Write only one `SELECT` statement. Use the name on the left side of `[inputs]` after `FROM`.
-- `CAST(… AS DOUBLE)` cannot be used; `lint` will report `[ERROR]`. For intermediate calculations in model formulas, use `TO_FLOAT(x)`.
-- The result of `TO_FLOAT` can be output directly and will be a `double` within the file. This is limited to ratios and model results; amounts must be converted back to `decimal`.
+- `CAST(… AS DOUBLE)` cannot be used; `lint` will report `[ERROR]`, except for a column of type `double` in a Mapping or a format file. For intermediate calculations in model formulas, use `TO_FLOAT(x)`.
+- The result of `TO_FLOAT` can be output directly; its type is `double`. This is limited to ratios and model results; amounts must be converted back to `decimal`.
+- Do not use a `double` column in `keys` or with `=`: two numbers that look the same may differ in the last digit. Use `CAST(rate AS decimal(12, 8))` first.
 - Adding months: `due_date + INTERVAL '3 months'`. If the date does not exist, it defaults to the last day of that month (e.g., November 30 + 3 months is February 28). To write "more than 3 months passed," use `$biz_date >= due_date + INTERVAL '3 months'`.
 - Do not use `NOW()` or `CURRENT_DATE`; use `$biz_date`.
 - If you need to specify the order of rows, use `ORDER BY`. If not specified, the order is determined by the system and will be the same every time you rerun.

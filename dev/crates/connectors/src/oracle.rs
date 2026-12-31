@@ -20,7 +20,7 @@ use crate::rules::{EmptyKeys, Limit, TableRules, TextUnit, TimeRange};
 use crate::blocking::{Batches, Each, Worker};
 use crate::db::{
     check_fractions, compare_columns, create_table, declared_type, exact, simple, BoundSql, Holds, Rows, TableWrite,
-    TargetColumn, TypeNames, Value, WriteMode, Written,
+    TargetColumn, TypeNames, Value, first_missing, key_of, Missing, WriteMode, Written,
 };
 use crate::upper::{is_block, quote, quote_exact, same, shown, split, split_table};
 
@@ -54,6 +54,7 @@ pub(crate) fn placeholder(n: usize, t: &FieldType, value: &str) -> String {
         FieldType::Date => format!("TO_DATE(:p{n}, 'YYYY-MM-DD')"),
         FieldType::Timestamp => format!("TO_TIMESTAMP(REPLACE(:p{n}, 'T', ' '), 'YYYY-MM-DD HH24:MI:SS.FF')"),
         FieldType::Decimal { precision, scale } => format!("CAST(:p{n} AS NUMBER({precision}, {scale}))"),
+        FieldType::Double => format!("CAST(:p{n} AS BINARY_DOUBLE)"),
     }
 }
 
@@ -122,8 +123,8 @@ impl Target {
         matches!(self.data_type.as_str(), "CHAR" | "NCHAR")
     }
 
-    fn is_text(&self) -> bool {
-        holds(&self.data_type, None) == Holds::Text
+    fn holds(&self) -> Holds {
+        holds(&self.data_type, None)
     }
 
     fn is_lob(&self) -> bool {
@@ -134,11 +135,7 @@ impl Target {
 impl Link {
     fn open(c: &Connection, timezone: String) -> Result<Self> {
         let at = format!("connection '{}' ({}:{}/{})", c.name, c.host, c.port, c.database);
-        let password = std::env::var(&c.password_env).ok();
-        let missing = match password {
-            Some(_) => String::new(),
-            None => format!("; environment variable {} is not set", c.password_env),
-        };
+        let (password, missing) = crate::secrets::password(&c.password_env);
         let host = if c.host.contains(':') { format!("[{}]", c.host) } else { c.host.clone() };
         let address = format!("{}://{host}:{}/{}", if c.tls { "tcps" } else { "tcp" }, c.port, c.database);
         let mut config = oracledb::Config::default()
@@ -357,12 +354,13 @@ impl Link {
             .iter()
             .map(|r| Ok(text(r, 0)?.split('\n').map(String::from).collect()))
             .collect::<Result<Vec<Vec<String>>>>()?;
-        if w.mode == WriteMode::Merge {
+        if w.goes_by_key() {
             let is_key = |cols: &Vec<String>| cols.len() == w.keys.len() && w.keys.iter().all(|k| cols.iter().any(|c| same(c, k)));
             if !unique.iter().any(is_key) {
                 let cols: Vec<&str> = targets.iter().filter(|t| t.is_key).map(|t| t.name.as_str()).collect();
                 bail!(
-                    "merge needs a primary key or unique index on exactly ({}), for example: ALTER TABLE {} ADD UNIQUE ({})",
+                    "{} needs a primary key or unique index on exactly ({}), for example: ALTER TABLE {} ADD UNIQUE ({})",
+                    w.mode.name(),
                     w.keys.join(", "),
                     quote_table(&w.table),
                     cols.join(", ")
@@ -370,7 +368,10 @@ impl Link {
             }
         }
         // Parsing also checks what this user may do.
-        let mut statements = vec![write_sql(w, &targets)];
+        let mut statements = Vec::new();
+        if !w.mode.changes_rows() || w.goes_by_key() {
+            statements.push(write_sql(w, &targets));
+        }
         if w.mode == WriteMode::Truncate {
             statements.push(format!("DELETE FROM {}", quote_table(&w.table)));
         }
@@ -422,6 +423,7 @@ impl Link {
         }
         method += match w.mode {
             WriteMode::Merge => "array merge",
+            WriteMode::Update => "array UPDATE",
             WriteMode::Delete => "array DELETE",
             _ => "array INSERT",
         };
@@ -429,13 +431,14 @@ impl Link {
         let sql = write_sql(w, &targets);
         let mut s = self.prepare(&sql)?;
         let (mut rows, mut empty) = (0u64, 0u64);
+        let mut missing: Option<Missing> = None;
         for b in batches {
             let b = b?;
             if b.num_rows() == 0 {
                 continue;
             }
             check_fractions(&b, &kept)?;
-            let arrays = b.columns().iter().zip(&targets).map(|(a, t)| simple(a, t.is_text())).collect::<Result<Vec<_>>>()?;
+            let arrays = b.columns().iter().zip(&targets).map(|(a, t)| simple(a, t.holds())).collect::<Result<Vec<_>>>()?;
             let mut cells = Vec::with_capacity(arrays.len());
             // Long texts that a merge cannot take: column, row.
             let mut long = Vec::new();
@@ -443,7 +446,7 @@ impl Link {
                 let c = Cells::new(a, t)?;
                 if let Cells::Text(texts) = &c {
                     empty += check_texts(texts, t, w.mode)?;
-                    if w.mode == WriteMode::Merge && t.is_lob() {
+                    if w.mode.changes_rows() && t.is_lob() {
                         let is_long = |v: &Option<&str>| v.is_some_and(|v| v.len() > SHORT_TEXT);
                         long.extend(texts.iter().enumerate().filter(|(_, v)| is_long(v)).map(|(r, _)| (i, r)));
                     }
@@ -460,7 +463,16 @@ impl Link {
                 rows += done.rows_affected();
                 continue;
             }
-            if w.mode != WriteMode::Merge && done.rows_affected() != b.num_rows() as u64 {
+            if w.mode == WriteMode::Update && done.rows_affected() < b.num_rows() as u64 {
+                let n = b.num_rows() as u64 - done.rows_affected();
+                if let Some(m) = &mut missing {
+                    m.rows += n;
+                } else {
+                    let row = first_missing(b.num_rows(), |r| Ok(s.execute_batch(&list[r]).map_err(explain)?.rows_affected()))?;
+                    missing = Missing::of(n, key_of(&b, &w.keys, row)?);
+                }
+            }
+            if !w.mode.changes_rows() && done.rows_affected() != b.num_rows() as u64 {
                 bail!("sent {} rows, but the database stored {}", b.num_rows(), done.rows_affected());
             }
             for (i, r) in long {
@@ -476,7 +488,7 @@ impl Link {
         if empty > 0 {
             method += &format!("; {empty} empty texts became NULL, because Oracle has no empty text");
         }
-        Ok(Written { rows, method })
+        Ok(Written { rows, method, missing })
     }
 }
 
@@ -502,7 +514,7 @@ fn write_sql(w: &TableWrite, targets: &[Target]) -> String {
         let on: Vec<String> = targets.iter().enumerate().map(|(i, t)| key_equals(t, "", &given(i, t))).collect();
         return format!("DELETE FROM {table} WHERE {}", on.join(" AND "));
     }
-    if w.mode != WriteMode::Merge {
+    if !w.mode.changes_rows() {
         let marks: Vec<String> = (1..=targets.len()).map(|i| format!(":{i}")).collect();
         return format!("INSERT INTO {table} ({}) VALUES ({})", names.join(", "), marks.join(", "));
     }
@@ -531,13 +543,19 @@ fn write_sql(w: &TableWrite, targets: &[Target]) -> String {
                 n => format!("DECODE(t.{n}, l.{n}, 0, 1) = 1"),
             })
             .collect();
-        update = format!(" WHEN MATCHED THEN UPDATE SET {} WHERE {}", set.join(", "), differs.join(" OR "));
+        update = format!(" WHEN MATCHED THEN UPDATE SET {}", set.join(", "));
+        // An update has to count the rows that it finds, also those that stay the same.
+        if w.mode == WriteMode::Merge {
+            update += &format!(" WHERE {}", differs.join(" OR "));
+        }
+    }
+    let using = format!("MERGE INTO {table} t USING (SELECT {} FROM DUAL) l ON ({}){update}", given.join(", "), on.join(" AND "));
+    if w.mode == WriteMode::Update {
+        return using;
     }
     let from: Vec<String> = names.iter().map(|n| format!("l.{n}")).collect();
     format!(
-        "MERGE INTO {table} t USING (SELECT {} FROM DUAL) l ON ({}){update} WHEN NOT MATCHED THEN INSERT ({}) VALUES ({})",
-        given.join(", "),
-        on.join(" AND "),
+        "{using} WHEN NOT MATCHED THEN INSERT ({}) VALUES ({})",
         names.join(", "),
         from.join(", ")
     )
@@ -562,7 +580,7 @@ fn check_texts(texts: &[Option<&str>], t: &Target, mode: WriteMode) -> Result<u6
             continue;
         }
         if v.is_empty() {
-            bail!("NULL_KEYS: the key {} is an empty text, which Oracle stores as NULL; a merge would insert it again on every run", t.name);
+            bail!("NULL_KEYS: the key {} is an empty text, which Oracle stores as NULL, so no row of the table is found by it", t.name);
         }
         if t.is_char() && (v.ends_with(' ') || v.len() > LONGEST_CHAR) {
             bail!("the key {} is a {} column, where 'a' and 'a ' are the same; trim the input's '{v}' first", t.name, t.data_type);

@@ -41,6 +41,11 @@ impl Load {
     /// `format` is the path of the format without its version. Nothing when the name has no date.
     pub fn find(resolved: &ResolvedParams, format: &str, version: &FormatFile, file: &str) -> Result<Option<Self>> {
         let Some((series, day)) = version.name.as_ref().and_then(|n| n.series(file)) else { return Ok(None) };
+        Self::of(resolved, format, &series, day, file).map(Some)
+    }
+
+    /// The load of `file` for `day`, of what `series` names in the format or rules at `format`.
+    pub fn of(resolved: &ResolvedParams, format: &str, series: &str, day: NaiveDate, file: &str) -> Result<Self> {
         let state = match resolved.state_dir.as_os_str().is_empty() {
             true => resolved.project_root.join(".clearpipe"),
             false => resolved.state_dir.clone(),
@@ -56,7 +61,7 @@ impl Load {
                 read(&text).with_context(|| format!("'{}' is damaged; delete it to compare with the load before it", path.display()))?
             }
         };
-        Ok(Some(Self { folder, day, file: file.to_string(), before }))
+        Ok(Self { folder, day, file: file.to_string(), before })
     }
 
     /// Keep `totals` of this load. The kinds of records of a file come one by one.

@@ -7,23 +7,25 @@ members = [
     "crates/operators",
     "crates/connectors",
     "crates/engine",
+    "crates/compare",
     "crates/devx",
     "crates/scheduler",
     "crates/service",
     "crates/versions",
+    "crates/housekeeping",
     "crates/ui",
     "crates/cli",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 
 [workspace.dependencies]
 # The version that DataFusion uses.
-sqlparser = { version = "0.62.0", features = ["visitor"] }
-datafusion = "55"
+sqlparser = { version = "0.63.0", features = ["visitor"] }
+datafusion = "56.1"
 async-trait = "0.1"
 tokio = { version = "1", features = ["full"] }
 toml_edit = "0.25"
@@ -63,10 +65,12 @@ ir = { path = "crates/ir" }
 operators = { path = "crates/operators" }
 connectors = { path = "crates/connectors" }
 engine = { path = "crates/engine" }
+compare = { path = "crates/compare" }
 devx = { path = "crates/devx" }
 scheduler = { path = "crates/scheduler" }
 service = { path = "crates/service" }
 versions = { path = "crates/versions" }
+housekeeping = { path = "crates/housekeeping" }
 ui = { path = "crates/ui" }
 
 # Keep target/ small: line numbers for our own crates, no debug info for dependencies.

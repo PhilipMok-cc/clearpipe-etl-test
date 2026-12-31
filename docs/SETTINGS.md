@@ -53,8 +53,13 @@ timeout = "3h"
 
 - Settings that cannot be separated by environment are those that change calculation results. This ensures that results tested in `dev` will yield the same results in `prod`.
 - `alert = []` explicitly states "do not notify anyone", which is different from not writing it at all.
+- When a pipeline runs on its own, the previous business day and the last month end follow this `calendar` too.
 - The meaning of `calendar` and `timeout` in a service is different; do not reuse the values here: a service must have `calendar` written to automatically provide `biz_date`; its `timeout` is the time limit for a single call.
 - Writing the wrong name will result in an error.
+
+The daily backup and the cleaning of old records are in `[housekeeping]`; without it, neither is done. See [BACKUP.md](BACKUP.md).
+
+How long the differing rows of a comparison of an old and a new system are kept is in `[compare]`, such as `keep = "90d"`; 30 days when left out. See [ai/compare.md](ai/compare.md).
 
 The shortest schedule only requires these, all others are inherited:
 
@@ -96,6 +101,21 @@ password_env = "PROD_DWH_PASSWORD"
 The syntax for `params/*.toml` is the same, see [NODES.md](NODES.md).
 
 **Passwords are not written in any configuration file and are not committed to Git.** The project only specifies which environment variable the password is in (`password_env`; if not specified, it defaults to `<connection_name>_PASSWORD`). Each host only needs its own environment password.
+
+### Where passwords are kept
+
+| How | Good for |
+| --- | --- |
+| Type it on the page of the connection; ClearPipe encrypts it and keeps it in the home folder of this machine | Your own computer, or a server that you manage with the pages |
+| An environment variable | Containers, or when another tool of your company supplies the passwords |
+
+- When both are there, the environment variable is used. ClearPipe need not be started again after you typed a password.
+- A password is only for this project folder on this machine. Type it again when the project moves to another place or another machine. When `dev` and `prod` use the same variable name, they have the same password.
+- The pages never show a password again, and it is not written to files of the project, the history, the log or packages. With accounts, only an Admin can type one, and the records only say for which connection; without accounts, it can only be typed on the machine itself.
+- The encrypted passwords are in `passwords.json` in the home folder, and the key is in `passwords.key` (AES-256-GCM). On macOS and Linux, only the user that runs ClearPipe can read the two files. On Windows they have the permissions of the home folder: its usual place is inside your own user folder, which other ordinary users cannot read. **Do not put the home folder in a shared folder**, or others may be able to read the two files.
+- **What this protects from:** a password does not get out with the files of the project, and who has only `passwords.json` cannot read it. So do not put `passwords.key` in the same backup. **What it does not:** anyone who can sign in to this machine as the same user, or as its administrator, can decrypt the passwords.
+- Without `passwords.key` they cannot be read any more; type them again.
+- This works for connections to databases, SFTP, S3, REST or SOAP services and Kafka. The keys of a Kafka registry, scripts, mail, alerts and API callers still come from environment variables only.
 
 `extends` also inherits the host address, so `prod` must write all different addresses. If you do not want the risk of connecting to the wrong place, do not use `extends` and write all settings for every environment; connections that are not written will result in an error and will not automatically use another environment's settings.
 

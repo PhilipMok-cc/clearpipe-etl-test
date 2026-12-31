@@ -12,13 +12,23 @@
     db: ["host", "port", "database", "user", "password_env", "tls", "ca_file"],
     s3: ["bucket", "region", "endpoint", "user", "password_env", "tls", "ca_file"],
     sftp: ["host", "port", "user", "password_env", "host_key", "key_file"],
-    http: ["url", "auth", "auth_header", "user", "password_env", "headers", "tls", "ca_file"],
+    http: ["url", "auth", "user", "password_env", "auth_header", "token_url", "scope", "headers", "tls", "ca_file"],
     kafka: ["brokers", "auth", "user", "password_env", "tls", "ca_file", "cert_file", "key_file", "registry", "registry_user", "registry_password_env"],
   };
   const NEED = ["host", "database", "bucket", "url", "brokers"];
   const KIND = { port: "number", tls: "bool", headers: "pairs" };
-  const options = (k, type) => (k === "auth" ? (type === "http" ? ["none", "basic", "bearer", "header"] : ["scram-sha-512", "scram-sha-256", "plain"]).map((x) => [x, x]) : undefined);
+  const options = (k, type) => (k === "auth" ? (type === "http" ? ["none", "basic", "bearer", "header", "oauth2"] : ["scram-sha-512", "scram-sha-256", "plain"]).map((x) => [x, x]) : undefined);
   let tried = null, trying = false;
+
+  // Where the password is, and a place to type it. It is kept encrypted on this machine and is
+  // never shown again. An environment variable comes first, so then there is nothing to type.
+  function password(s, dirty) {
+    const name = `<code>${esc(s.name)}</code>`, kept = s.at === "kept";
+    if (s.at === "env") return `<div class="dim">${T.secretSet(name)}</div>`;
+    return `<form class="secret ${kept ? "" : "notes"}" data-password><p>${kept ? T.kept : T.noPassword}</p>
+      <div class="row"><input type="password" name="password" autocomplete="new-password" aria-label="${T.password}" placeholder="${kept ? T.another : T.password}"${dirty ? " disabled" : ""}><button${dirty ? " disabled" : ""}>${T.keep}</button>${kept ? `<button type="button" data-forget${dirty ? " disabled" : ""}>${T.forget}</button>` : ""}${dirty ? `<span class="dim">${T.saveFirst}</span>` : ""}</div>
+      <div class="err" role="alert"></div><p class="dim">${T.keptHow(name)}</p></form>`;
+  }
 
   /** From which environment a setting comes, for one that does not have it itself. */
   function given(G, env, key) {
@@ -51,7 +61,7 @@
     const line = (k) => `<tr><td>${esc(T.fields[k])}${T.hints[k] ? `<small>${esc(T.hints[k])}</small>` : ""}</td>${envs.map((e) => cell(e, k)).join("")}</tr>`;
     const here = typeIn(G, now);
     return `<p class="dim">${T.what}</p>${G.D.error ? `<div class="err" role="alert">${esc(G.D.error)}</div>` : ""}
-      ${here && secret ? `<div class="${secret.set ? "dim" : "notes"}">${secret.set ? T.secretSet(`<code>${esc(secret.name)}</code>`) : T.secretMissing(`<code>${esc(secret.name)}</code>`)}</div>` : ""}
+      ${here && secret ? password(secret, G.dirty()) : ""}
       <div class="wide grid-edit params conn"><table><thead><tr><th></th>${head}</tr></thead><tbody>${["type", ...keys].map(line).join("")}</tbody></table></div>
       ${G.addEnv()}${G.buttons()}
       ${here ? `<h3>${T.tryTitle(esc(now))}</h3><div class="row"><button type="button" data-try${trying || G.dirty() ? " disabled" : ""}>${trying ? T.trying : T.tryIt}</button>${G.dirty() ? `<span class="dim">${T.saveFirst}</span>` : tried ? `<span class="${tried.ok ? "st ok" : "err"}" role="status">${esc(tried.ok ? T.works : tried.error)}</span>` : `<span class="dim">${T.tryWhat}</span>`}</div>` : ""}
@@ -73,6 +83,25 @@
     try { await request("/api/connection/try", { id: name }); tried = { ok: true }; } catch (x) { tried = { error: x.message }; }
     trying = false;
     if (name === id()) G.draw();
+  });
+  async function send(form, what) {
+    const err = form.querySelector(".err");
+    err.textContent = "";
+    try {
+      await request("/api/connection/password", { id: id(), password: what });
+      tried = null;
+      await G.load();
+    } catch (x) { err.textContent = x.message; }
+  }
+  body.addEventListener("submit", (e) => {
+    if (!e.target.matches("[data-password]")) return;
+    e.preventDefault();
+    const typed = e.target.elements.password;
+    if (typed.value) send(e.target, typed.value); else typed.focus();
+  });
+  body.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-forget]");
+    if (b && confirm(T.forgetSure)) send(b.closest("form"), null);
   });
   addEventListener("hashchange", () => { tried = null; G.load(); });
   G.load();

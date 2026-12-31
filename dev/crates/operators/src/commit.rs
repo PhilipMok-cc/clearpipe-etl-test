@@ -255,25 +255,23 @@ pub fn publish_staging_barrier(
         }
     }
 
-    let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(artifacts.len());
+    let mut done: Vec<Published> = Vec::with_capacity(artifacts.len());
     for art in artifacts {
         let target = PathBuf::from(&art.target_uri);
         match swap_in(&art.staging_path, &target) {
-            Ok(backup) => done.push((target, backup)),
+            Ok(backup) => {
+                let mine = stamp(&target);
+                done.push((target, backup, mine));
+            }
             Err(e) => {
-                for (target, backup) in done.into_iter().rev() {
-                    let _ = remove_any(&target);
-                    if let Some(b) = backup {
-                        let _ = fs::rename(&b, &target);
-                    }
-                }
+                put_back(done);
                 return Err(e.context("publish failed; earlier outputs were put back"));
             }
         }
     }
 
     let mut dirs: Vec<PathBuf> = Vec::new();
-    for (target, _) in &done {
+    for (target, ..) in &done {
         let dir = target.parent().unwrap_or(Path::new("")).to_path_buf();
         if !dirs.contains(&dir) {
             dirs.push(dir);
@@ -304,7 +302,7 @@ pub fn publish_staging_barrier(
         discard_staging(dir, run_id, attempt_id);
     }
 
-    Ok(done.into_iter().map(|(t, _)| t).collect())
+    Ok(done.into_iter().map(|(t, ..)| t).collect())
 }
 
 /// Best-effort removal of this run's staging directory under `dir`.
@@ -378,6 +376,32 @@ pub fn staging_folder(dir: &Path, run_id: &str, attempt_id: u64) -> PathBuf {
     dir.join("_runs").join(format!("{run_id}_{attempt_id}"))
 }
 
+/// Tells a file from another one with the same name.
+type Stamp = (u64, std::time::SystemTime);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let m = fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+/// A target that this run replaced, where the file from before is, and what the new one looks like.
+type Published = (PathBuf, Option<PathBuf>, Option<Stamp>);
+
+/// Undo what was published, the last one first.
+fn put_back(done: Vec<Published>) {
+    for (target, backup, mine) in done.into_iter().rev() {
+        // This machine may have been cut off or asleep, and another one has done the job meanwhile.
+        // What that one published is not ours to take away.
+        if stamp(&target).zip(mine).is_some_and(|(now, mine)| now != mine) {
+            continue;
+        }
+        let _ = remove_any(&target);
+        if let Some(b) = backup {
+            let _ = fs::rename(&b, &target);
+        }
+    }
+}
+
 /// Move `staged` to `target`; an existing target is first moved next to the staged file.
 fn swap_in(staged: &Path, target: &Path) -> Result<Option<PathBuf>> {
     let backup = if target.exists() {
@@ -407,5 +431,30 @@ fn remove_any(path: &Path) -> std::io::Result<()> {
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undoing_leaves_alone_what_another_machine_has_published_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |n: &str| dir.path().join(n);
+        let publish = |n: &str| {
+            fs::write(at(n), "old").unwrap();
+            fs::write(at("staged"), "mine").unwrap();
+            let backup = at(&format!("{n}.previous"));
+            fs::rename(at(n), &backup).unwrap();
+            fs::rename(at("staged"), at(n)).unwrap();
+            (at(n), Some(backup), stamp(&at(n)))
+        };
+        let done = vec![publish("a"), publish("b")];
+        fs::write(at("staged"), "of another machine").unwrap();
+        fs::rename(at("staged"), at("a")).unwrap();
+        put_back(done);
+        let read = |n: &str| fs::read_to_string(at(n)).unwrap();
+        assert_eq!((read("a"), read("b")), ("of another machine".into(), "old".into()));
     }
 }

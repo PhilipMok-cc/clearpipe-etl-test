@@ -31,7 +31,8 @@
       let notes = null;
       try { notes = JSON.parse(sessionStorage.getItem("clearpipe.remarks")); } catch { /* nothing kept */ }
       const list = notes?.id === id ? `<div class="notes">${esc([F.check, ...notes.list].join("\n"))}</div>` : "";
-      body.innerHTML = list + (v.error ? `<div class="err" role="alert">${esc(v.error)}</div>` : "") + v.versions.map((x, n) => version(x, v.versions.length, n)).join("");
+      const of = v.rules, about = of ? `<p>${esc(of.dataset ? T.forDataset(of.dataset) : of.table ? T.forTable(of.table.name, of.table.connection) : T.forKind)}</p>` : "";
+      body.innerHTML = list + about + (v.error ? `<div class="err" role="alert">${esc(v.error)}</div>` : "") + v.versions.map((x, n) => version(x, v.versions.length, n)).join("");
     } catch (e) {
       body.innerHTML = `<div class="err" role="alert">${esc(e instanceof TypeError ? window.TEXT.offline : e.message)}</div>`;
     }
@@ -41,7 +42,7 @@
     if (!b) return;
     const v = shown.versions[b.closest("[data-version]").dataset.version], how = b.dataset.do;
     const box = how === "table" ? b.closest("[data-table]") : b.closest("[data-part]");
-    window.sourceEditor.open(box, "format", v.file, how === "table" ? { table: structuredClone(v.tables[box.dataset.table]) } : how, () => {
+    window.sourceEditor.open(box, "format", v.file, how === "table" ? { table: { ...structuredClone(v.tables[box.dataset.table]), rules: !!shown.rules } } : how, () => {
       if (how !== "table") try { sessionStorage.removeItem("clearpipe.remarks"); } catch { /* nothing kept */ }
       load();
     });

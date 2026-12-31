@@ -13,10 +13,11 @@ use serde::Serialize;
 /// Larger than any file that people write by hand.
 pub(crate) const LARGEST: u64 = 1024 * 1024;
 /// Folder, whether its folders count too, and the endings that belong to the design.
-const FOLDERS: [(&str, bool, &[&str]); 7] = [
+const FOLDERS: [(&str, bool, &[&str]); 8] = [
     ("pipelines", true, &[".pipe.md", ".pipe.layout.json"]),
     ("formats", true, &[".md"]),
     ("schedules", false, &[".sched.md", ".sched.layout.json"]),
+    ("compares", false, &[".compare.md"]),
     ("services", false, &[".svc.md"]),
     ("params", false, &[".toml"]),
     ("calendars", false, &[".toml"]),

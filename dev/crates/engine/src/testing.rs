@@ -23,6 +23,7 @@ use regex::{Captures, Regex};
 use crate::convert::{format_cell, markdown_table_to_batch};
 use crate::runner::call::{call_test, prepare};
 use crate::runner::format::clean_tables;
+use crate::runner::rules::clean_rows;
 use crate::runner::{bind_sql_params, peek_pipeline_stage, run_single_stage, waterfall_config, EngineConfig};
 use crate::testing_types::InputTypes;
 use crate::udf::register_builtin_udfs;
@@ -107,7 +108,7 @@ pub async fn tables_for_test(
         }
     } else {
         for id in &ir.topo_order {
-            let Some(schema) = ir.stages.get(id).filter(|s| s.kind.is_source()).and_then(|s| s.kind.source_schema(None)) else { continue };
+            let Some(schema) = ir.stages.get(id).filter(|s| s.kind.is_source()).and_then(|s| s.source_schema(None)) else { continue };
             wanted.push((id.clone(), id.clone(), schema.into_iter().map(|c| (c.name, c.field_type)).collect()));
         }
     }
@@ -271,6 +272,10 @@ pub async fn run_pipeline_tests(ir: &PipelineIR) -> Result<Vec<TestOutcome>> {
                             }
                         }
                     }
+                    Some(_) if ir.stages[target].rules.is_some() && file.is_none() => match run_rules_test(ir, target, *match_mode, tol, params, inputs, expect).await {
+                        Ok(()) => TestStatus::Passed,
+                        Err(e) => TestStatus::Failed(format!("{e:#}")),
+                    },
                     _ if file.is_some() => TestStatus::Failed(format!("'file' is only for a source.file with a format_file, which '{target}' is not")),
                     _ => run_stage_test(ir, target, *match_mode, tol, params, inputs, expect).await,
                 };
@@ -415,6 +420,53 @@ fn run_format_test(
     Ok(())
 }
 
+/// The rules of a source, on rows as they are read.
+async fn run_rules_test(
+    ir: &PipelineIR,
+    target: &str,
+    match_mode: MatchMode,
+    tol: Tolerances,
+    params: &HashMap<String, String>,
+    inputs: &HashMap<String, MarkdownTable>,
+    expect: &HashMap<String, MarkdownTable>,
+) -> Result<()> {
+    if expect.is_empty() {
+        bail!("the test has no expected result, so it checks nothing");
+    }
+    let stage = &ir.stages[target];
+    let rules = stage.rules.as_ref().context("the source has no rules")?;
+    let given = match inputs.iter().collect::<Vec<_>>().as_slice() {
+        [(name, t)] if *name == "main" || *name == target => *t,
+        _ => bail!("the test of a source has one Input, 'main', with the rows as they are read"),
+    };
+    let types = InputTypes::new(ir, stage, &build_test_params(ir, params)).await;
+    let (good, bad) = clean_rows(rules, &ir.defaults.root, input_batch(given, &types.of("main"))?)?;
+    if let (Some((row, why)), None) = (bad.first(), expect.get("reject")) {
+        bail!("row {} of the input is a bad row: {why}", row + 1);
+    }
+    for (port, wanted) in expect {
+        let (batch, mode) = match port.as_str() {
+            "out" | "valid" => (good.clone(), match_mode),
+            "reject" => {
+                let rows: ArrayRef = Arc::new(bad.iter().map(|b| Some(b.0 as i64 + 1)).collect::<Int64Array>());
+                let why: ArrayRef = Arc::new(bad.iter().map(|b| Some(b.1.as_str())).collect::<StringArray>());
+                (RecordBatch::try_from_iter([("_source_row", rows), ("_reject_reason", why)])?, MatchMode::Subset)
+            }
+            _ => bail!("the source has no output '{port}'"),
+        };
+        compare_batches_to_table(&[batch], wanted, mode, tol).with_context(|| format!("port '{port}'"))?;
+    }
+    Ok(())
+}
+
+/// A test may leave out a date that is worked out from its `biz_date`, such as `last_month_end_business`.
+fn worked_out(ir: &PipelineIR, params: &HashMap<String, ParamValue>, value: &str) -> Option<String> {
+    let word = ir::calendar::DayWord::parse(value)?;
+    let day = ir::dates::parse_day(&params.get("biz_date")?.value)?;
+    let (id, named) = ir.defaults.calendar.as_ref().map_or((ir::defaults::CALENDAR, false), |c| (c, true));
+    Some(ir::calendar::Workdays::load(&ir.defaults.root, id, named, day).day(word).ok()?.to_string())
+}
+
 fn build_test_params(ir: &PipelineIR, test_params: &HashMap<String, String>) -> HashMap<String, ParamValue> {
     let mut param_map: HashMap<String, ParamValue> = HashMap::new();
     for def in &ir.params {
@@ -437,6 +489,14 @@ fn build_test_params(ir: &PipelineIR, test_params: &HashMap<String, String>) -> 
                 },
             );
         }
+    }
+    let days: Vec<(String, String)> = param_map
+        .iter()
+        .filter(|(_, p)| p.param_type == ir::FieldType::Date)
+        .filter_map(|(n, p)| Some((n.clone(), worked_out(ir, &param_map, &p.value)?)))
+        .collect();
+    for (name, day) in days {
+        param_map.entry(name).and_modify(|p| p.value = day);
     }
     param_map
 }
@@ -768,7 +828,7 @@ async fn run_flow_test_inner(
                 stage.kind.type_name()
             );
         }
-        let Some(schema) = stage.kind.source_schema(port) else {
+        let Some(schema) = stage.source_schema(port) else {
             bail!("source '{root}' has no output '{key}'");
         };
         let allow_lineage = port.is_none() && stage.kind.reject_route().is_some();
@@ -815,7 +875,7 @@ async fn run_flow_test_inner(
             continue;
         }
         if port == Some("reject") {
-            let Some(schema) = stage.kind.source_schema(Some("reject")) else {
+            let Some(schema) = stage.source_schema(Some("reject")) else {
                 bail!("cannot synthesize empty '{reference}': source '{root}' has no reject schema");
             };
             provided.insert(reference.clone(), empty_batch_for_schema(&schema)?);
@@ -870,6 +930,7 @@ async fn run_flow_test_inner(
             s.kind = StageKind::FlowInput { schema };
             s.remote = None;
             s.command = None;
+            s.rules = None;
             s.dependencies.clear();
         }
     }
@@ -930,7 +991,7 @@ fn resolve_flow_expect(ir: &PipelineIR, key: &str) -> Result<String> {
             }
         }
         k if k.is_source() => {
-            if k.source_schema(port).is_none() {
+            if stage.source_schema(port).is_none() {
                 bail!("expect '{key}': source '{root}' has no output '{actual}'");
             }
         }

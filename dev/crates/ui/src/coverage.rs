@@ -166,6 +166,8 @@ fn taken() -> BTreeMap<String, BTreeSet<String>> {
         let e = ir::format::FormatFiles::load("a.format.md", &defaults, "a").unwrap_err().to_string();
         format.extend(split(e.split_once(" has: ").unwrap_or_else(|| panic!("{e}")).1));
     }
+    let e = ir::rules::Rules::parse("~~~~toml format\ndataset = \"a.b\"\nzzz = 1\n~~~~\n", "a", &defaults).unwrap_err().to_string();
+    all.insert("rules".into(), split(e.split_once(" have: ").unwrap_or_else(|| panic!("{e}")).1).into_iter().collect());
     let service = all.entry("service".into()).or_default();
     for kind in ["api", "file", "kafka"] {
         let text = format!("~~~~toml service\nid = \"a\"\npipe = \"pipelines/a.pipe.md\"\nfrom = \"{kind}\"\nzzz = 1\n~~~~\n");

@@ -47,7 +47,7 @@ pub(crate) fn type_words(t: &DataType) -> String {
         DataType::Decimal32(p, s) | DataType::Decimal64(p, s) | DataType::Decimal128(p, s) | DataType::Decimal256(p, s) => {
             format!("decimal({p}, {s})")
         }
-        t if t.is_floating() => "a floating-point number".to_string(),
+        t if t.is_floating() => "double".to_string(),
         t => t.to_string(),
     }
 }
@@ -66,6 +66,9 @@ fn keeps_values(have: &DataType, want: &FieldType) -> bool {
             DataType::Decimal32(_, s) | DataType::Decimal64(_, s) | DataType::Decimal128(_, s) | DataType::Decimal256(_, s),
             FieldType::Decimal { scale, .. },
         ) => s <= scale,
+        (DataType::Float32 | DataType::Float64, FieldType::Double) => true,
+        // Whole numbers of 64 bits may have more digits than a double.
+        (have, FieldType::Double) => have.is_integer() && have.primitive_width().is_some_and(|w| w <= 4),
         _ => false,
     }
 }
@@ -84,7 +87,7 @@ pub(crate) fn check_file(f: &Footer, declared: &[ColumnSpec]) -> Result<()> {
         };
         if !keeps_values(field.data_type(), &c.field_type) {
             let hint = match field.data_type().is_floating() {
-                true => "; to use it, leave out [schema] and round it in a map",
+                true => "; write double for a rate, and for an amount leave out [schema] and round it in a map",
                 false => "",
             };
             let want = type_words(&field_type_to_arrow(&c.field_type));
@@ -132,7 +135,7 @@ impl Executor<'_> {
         if declared.is_empty() {
             let uneven = uneven_columns(&footers);
             self.out.warnings.extend(uneven.map(|n| format!("source '{id}': {n}")));
-            return Ok(self.ctx.read_parquet(path_strings(cached)?, options).await?);
+            return Ok(crate::moments::in_micros(self.ctx.read_parquet(path_strings(cached)?, options).await?)?);
         }
         for f in &footers {
             check_file(f, declared)?;

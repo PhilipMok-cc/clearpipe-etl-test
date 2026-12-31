@@ -26,7 +26,7 @@ use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use crate::rules::{code_page, Charset, EmptyKeys, Limit, TableRules, TextUnit, TimeRange};
 use crate::db::{
     compare_columns, create_table, declared_type, exact, BoundSql, Holds, Rows, TableWrite, TargetColumn, TypeNames,
-    Value, WriteMode, Written,
+    Value, Missing, WriteMode, Written,
 };
 
 const LOAD: &str = "[#_clearpipe_load]";
@@ -61,6 +61,7 @@ pub(crate) fn placeholder(at: usize, t: &FieldType) -> String {
         FieldType::Date => format!("CAST(@P{at} AS date)"),
         FieldType::Timestamp => format!("CAST(@P{at} AS datetime2(6))"),
         FieldType::Decimal { precision, scale } => format!("CAST(@P{at} AS decimal({precision}, {scale}))"),
+        FieldType::Double => format!("CAST(@P{at} AS float)"),
     }
 }
 
@@ -181,11 +182,7 @@ impl Session {
     pub(crate) async fn connect(c: &Connection, timezone: &str) -> Result<Self> {
         let at = format!("connection '{}' ({}:{}/{})", c.name, c.host, c.port, c.database);
         let zone = timezone.parse().map_err(|_| anyhow!("the time zone '{timezone}' is not known"))?;
-        let password = std::env::var(&c.password_env).ok();
-        let missing = match password {
-            Some(_) => String::new(),
-            None => format!("; environment variable {} is not set", c.password_env),
-        };
+        let (password, missing) = crate::secrets::password(&c.password_env);
         let mut config = Config::new();
         config.host(&c.host);
         config.port(c.port);
@@ -388,7 +385,9 @@ impl Session {
                 .await?;
             may_truncate = used.first().and_then(|r| r.get::<i32, _>("used")) == Some(0);
         }
-        if w.mode == WriteMode::Delete {
+        if w.mode == WriteMode::Update {
+            // It adds no rows.
+        } else if w.mode == WriteMode::Delete {
             if !yes("del") {
                 bail!("this user has no DELETE permission, which delete_when needs");
             }
@@ -398,8 +397,8 @@ impl Session {
         if w.mode == WriteMode::Truncate && !may_truncate && !yes("del") {
             bail!("this user may neither TRUNCATE nor DELETE");
         }
-        if w.mode == WriteMode::Merge && !yes("upd") {
-            bail!("this user has no UPDATE permission, which merge needs");
+        if w.mode.changes_rows() && !yes("upd") {
+            bail!("this user has no UPDATE permission, which mode = \"{}\" needs", w.mode.name());
         }
 
         let rows = self
@@ -440,7 +439,7 @@ impl Session {
                 required: on(r, "must") && !on(r, "made"),
                 // The number of an existing row cannot be changed.
                 generated: on(r, "made")
-                    || (*identity && w.mode == WriteMode::Merge && !w.keys.iter().any(|k| same(k, name))),
+                    || (*identity && w.goes_by_key() && !w.keys.iter().any(|k| same(k, name))),
             })
             .collect();
         let rules = compare_columns(w, input, &columns, same)?;
@@ -474,14 +473,15 @@ impl Session {
                     None => unique.push((id, vec![column])),
                 }
             }
-        if w.mode == WriteMode::Merge {
+        if w.goes_by_key() {
             let is_key = |cols: &[String]| {
                 cols.len() == w.keys.len() && w.keys.iter().all(|k| cols.iter().any(|c| same(c, k)))
             };
             if !unique.iter().any(|(_, cols)| is_key(cols)) {
                 let cols: Vec<String> = w.keys.iter().map(|k| quote(k)).collect();
                 bail!(
-                    "merge needs a primary key or unique index on exactly ({}), for example: ALTER TABLE {} ADD UNIQUE ({})",
+                    "{} needs a primary key or unique index on exactly ({}), for example: ALTER TABLE {} ADD UNIQUE ({})",
+                    w.mode.name(),
                     w.keys.join(", "),
                     quote_table(&w.table),
                     cols.join(", ")
@@ -514,6 +514,7 @@ impl Session {
         }
         method += "BULK INSERT";
         let rows;
+        let mut missing = None;
         if w.mode.by_key() || target.columns.iter().any(|(_, t)| t.detour().is_some()) {
             let column = |(n, t): &(String, SqlType)| match t.detour() {
                 Some(t) => format!("CAST({0} AS {1}) AS {0}", quote(n), t.shown()),
@@ -534,9 +535,9 @@ impl Session {
                     method += " + DELETE";
                     count.first().and_then(|r| r.get::<i64, _>("n")).unwrap_or_default() as u64
                 }
-                WriteMode::Merge => {
-                    self.merge(w, &table, &target).await?;
-                    method += " + merge";
+                WriteMode::Merge | WriteMode::Update => {
+                    missing = self.merge(w, &table, &target).await?;
+                    method += if w.mode == WriteMode::Update { " + UPDATE" } else { " + merge" };
                     sent
                 }
                 _ => {
@@ -549,11 +550,11 @@ impl Session {
         } else {
             rows = self.load(&table, &target, w.mode == WriteMode::Truncate, batches).await?;
         }
-        Ok(Written { rows, method })
+        Ok(Written { rows, method, missing })
     }
 
-    /// Update rows that differ, then insert the missing ones.
-    async fn merge(&mut self, w: &TableWrite, table: &str, target: &Target) -> Result<()> {
+    /// Update rows that differ, then insert the missing ones, or count them for an update.
+    async fn merge(&mut self, w: &TableWrite, table: &str, target: &Target) -> Result<Option<Missing>> {
         let is_key = |n: &str| w.keys.iter().any(|k| same(k, n));
         let keys: Vec<String> = target.columns.iter().filter(|(n, _)| is_key(n)).map(|(n, _)| quote(n)).collect();
         // The input has been checked, but the server may treat 'a' and 'A' as one key.
@@ -576,6 +577,21 @@ impl Session {
             );
         }
         let on = keys.iter().map(|k| format!("t.{k} = l.{k}")).collect::<Vec<_>>().join(" AND ");
+        let mut missing = None;
+        if w.mode == WriteMode::Update {
+            let shown = keys.iter().map(|k| format!("CAST(l.{k} AS nvarchar(200))")).collect::<Vec<_>>().join(", ', ', ");
+            // Before the update, and the rows that are found stay until then.
+            let found = self
+                .rows(
+                    &format!(
+                        "SELECT COUNT_BIG(*) AS n, MIN(CONCAT({shown}, '')) AS k FROM {LOAD} l \
+                         WHERE NOT EXISTS (SELECT 1 FROM {table} t WITH (UPDLOCK, HOLDLOCK) WHERE {on})"
+                    ),
+                    &[],
+                )
+                .await?;
+            missing = found.first().and_then(|r| Missing::of(r.get::<i64, _>("n").unwrap_or_default() as u64, text(r, "k")));
+        }
         let rest: Vec<&(String, SqlType)> = target.columns.iter().filter(|(n, _)| !is_key(n)).collect();
         if !rest.is_empty() {
             let set: Vec<String> = rest.iter().map(|(n, _)| format!("{0} = l.{0}", quote(n))).collect();
@@ -608,9 +624,13 @@ impl Session {
             ))
             .await?;
         }
+        if w.mode == WriteMode::Update {
+            return Ok(missing);
+        }
         // In a fixed order, so that numbers the table gives out are the same every time.
         let missing = format!("WHERE NOT EXISTS (SELECT 1 FROM {table} t WHERE {on}) ORDER BY {}", keys.join(", "));
-        self.insert(table, target, &missing).await
+        self.insert(table, target, &missing).await?;
+        Ok(None)
     }
 
     /// Copy rows from the temporary table.
@@ -723,6 +743,7 @@ impl Source {
             DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) => Self::Time(
                 as_type(DataType::Timestamp(TimeUnit::Microsecond, None))?.as_primitive::<TimestampMicrosecondType>().clone(),
             ),
+            t if t.is_numeric() && to.holds() == Holds::Float => Self::Float(as_type(DataType::Float64)?.as_primitive::<Float64Type>().clone()),
             DataType::Decimal128(_, s) => Self::Decimal(c.as_primitive::<Decimal128Type>().clone(), *s as u8),
             t if t.is_integer() => match to.holds() {
                 // UInt64 may not fit 64 signed bits; a decimal holds it.
@@ -738,7 +759,6 @@ impl Source {
                     Self::Int(n.as_primitive::<Int64Type>().clone())
                 }
             },
-            t if t.is_floating() => Self::Float(as_type(DataType::Float64)?.as_primitive::<Float64Type>().clone()),
             _ => Self::Text(as_type(DataType::Utf8)?.as_string::<i32>().clone()),
         })
     }

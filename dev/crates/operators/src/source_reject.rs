@@ -3,16 +3,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use datafusion::arrow::array::{
-    ArrayRef, AsArray, BooleanArray, Date32Array, Decimal128Array, Int64Array, RecordBatch, StringArray, StringBuilder,
-    TimestampMicrosecondArray,
+    ArrayRef, AsArray, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int64Array, NullBufferBuilder, RecordBatch,
+    StringArray, TimestampMicrosecondArray,
 };
+use datafusion::arrow::buffer::{Buffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, TimeUnit};
 use ir::dates::DatePattern;
 use ir::format::Quote;
-use ir::{ColumnSpec, FieldType};
+use ir::{parse_double, ColumnSpec, FieldType};
 
 use crate::blocks::{in_order, is_plain_file, threads_for_file, Blocks, Cut, Piece};
 use crate::text_file::{open_file, BadText, Through, Utf8Reader};
@@ -27,61 +28,129 @@ pub struct CsvRejectOutput {
     pub reject_rows: u64,
 }
 
+/// The values of a column, and which of them are there. Arrow's own builders cannot take back a value,
+/// which is needed when a row turns out to be bad halfway.
+struct Values<T> {
+    vals: Vec<T>,
+    given: NullBufferBuilder,
+}
+
+impl<T: Default> Values<T> {
+    fn new(rows: usize) -> Self {
+        Self { vals: Vec::with_capacity(rows), given: NullBufferBuilder::new(rows) }
+    }
+
+    fn push(&mut self, v: Option<T>) {
+        self.given.append(v.is_some());
+        self.vals.push(v.unwrap_or_default());
+    }
+
+    fn truncate(&mut self, rows: usize) {
+        self.vals.truncate(rows);
+        self.given.truncate(rows);
+    }
+}
+
+/// Text values, one after the other, and where each one ends.
+struct Texts {
+    text: Vec<u8>,
+    ends: Values<i32>,
+}
+
+impl Texts {
+    fn push(&mut self, t: Option<&str>) {
+        self.text.extend_from_slice(t.unwrap_or("").as_bytes());
+        let end = i32::try_from(self.text.len()).expect("a batch holds less than 2 GB of text");
+        self.ends.given.append(t.is_some());
+        self.ends.vals.push(end);
+    }
+
+    fn truncate(&mut self, rows: usize) {
+        self.ends.truncate(rows);
+        self.text.truncate(self.ends.vals.last().map_or(0, |&end| end as usize));
+    }
+
+    fn finish(mut self) -> Result<ArrayRef> {
+        let ends: Vec<i32> = std::iter::once(0).chain(self.ends.vals).collect();
+        let ends = OffsetBuffer::new(ScalarBuffer::from(ends));
+        Ok(Arc::new(StringArray::try_new(ends, Buffer::from_vec(self.text), self.ends.given.finish())?))
+    }
+}
+
 enum ColBuilder {
-    String(StringBuilder),
-    Int64(Vec<Option<i64>>),
-    Boolean(Vec<Option<bool>>),
-    Date(Vec<Option<i32>>),
-    Timestamp(Vec<Option<i64>>),
+    String(Texts),
+    Int64(Values<i64>),
+    Boolean(Values<bool>),
+    Date(Values<i32>),
+    Timestamp(Values<i64>),
     Decimal {
         precision: u8,
         scale: i8,
-        vals: Vec<Option<i128>>,
+        vals: Values<i128>,
     },
+    Double(Values<f64>),
 }
 
 impl ColBuilder {
-    fn new(ft: &FieldType) -> Self {
+    /// With room for so many rows, and bytes of text.
+    fn new(ft: &FieldType, rows: usize, text: usize) -> Self {
         match ft {
-            FieldType::String => Self::String(StringBuilder::new()),
-            FieldType::Int64 => Self::Int64(Vec::new()),
-            FieldType::Boolean => Self::Boolean(Vec::new()),
-            FieldType::Date => Self::Date(Vec::new()),
-            FieldType::Timestamp => Self::Timestamp(Vec::new()),
+            FieldType::String => {
+                Self::String(Texts { text: Vec::with_capacity(text), ends: Values::new(rows) })
+            }
+            FieldType::Int64 => Self::Int64(Values::new(rows)),
+            FieldType::Boolean => Self::Boolean(Values::new(rows)),
+            FieldType::Date => Self::Date(Values::new(rows)),
+            FieldType::Timestamp => Self::Timestamp(Values::new(rows)),
             FieldType::Decimal { precision, scale } => Self::Decimal {
                 precision: *precision,
                 scale: *scale,
-                vals: Vec::new(),
+                vals: Values::new(rows),
             },
+            FieldType::Double => Self::Double(Values::new(rows)),
         }
     }
 
     fn push(&mut self, cell: ParsedCell) {
         match (self, cell) {
-            (Self::String(v), ParsedCell::String(c)) => v.append_option(c),
+            (Self::String(v), ParsedCell::String(c)) => v.push(c.as_deref()),
             (Self::Int64(v), ParsedCell::Int64(c)) => v.push(c),
             (Self::Boolean(v), ParsedCell::Boolean(c)) => v.push(c),
             (Self::Date(v), ParsedCell::Date(c)) => v.push(c),
             (Self::Timestamp(v), ParsedCell::Timestamp(c)) => v.push(c),
             (Self::Decimal { vals, .. }, ParsedCell::Decimal(c)) => vals.push(c),
+            (Self::Double(v), ParsedCell::Double(c)) => v.push(c),
             _ => unreachable!("builder and parsed cell type mismatch"),
         }
     }
 
+    /// Take back what came after so many rows.
+    fn truncate(&mut self, rows: usize) {
+        match self {
+            Self::String(v) => v.truncate(rows),
+            Self::Int64(v) | Self::Timestamp(v) => v.truncate(rows),
+            Self::Boolean(v) => v.truncate(rows),
+            Self::Date(v) => v.truncate(rows),
+            Self::Decimal { vals, .. } => vals.truncate(rows),
+            Self::Double(v) => v.truncate(rows),
+        }
+    }
+
+    fn text_len(&self) -> usize {
+        if let Self::String(v) = self { v.text.len() } else { 0 }
+    }
+
     fn finish(self) -> Result<ArrayRef> {
         match self {
-            Self::String(mut v) => Ok(Arc::new(v.finish())),
-            Self::Int64(v) => Ok(Arc::new(Int64Array::from(v))),
-            Self::Boolean(v) => Ok(Arc::new(BooleanArray::from(v))),
-            Self::Date(v) => Ok(Arc::new(Date32Array::from(v))),
-            Self::Timestamp(v) => Ok(Arc::new(TimestampMicrosecondArray::from(v))),
-            Self::Decimal {
-                precision,
-                scale,
-                vals,
-            } => Ok(Arc::new(
-                Decimal128Array::from(vals).with_precision_and_scale(precision, scale)?,
+            Self::String(v) => v.finish(),
+            Self::Int64(mut v) => Ok(Arc::new(Int64Array::new(v.vals.into(), v.given.finish()))),
+            Self::Boolean(mut v) => Ok(Arc::new(BooleanArray::new(v.vals.into(), v.given.finish()))),
+            Self::Date(mut v) => Ok(Arc::new(Date32Array::new(v.vals.into(), v.given.finish()))),
+            Self::Timestamp(mut v) => Ok(Arc::new(TimestampMicrosecondArray::new(v.vals.into(), v.given.finish()))),
+            Self::Decimal { precision, scale, vals: mut v } => Ok(Arc::new(
+                Decimal128Array::new(v.vals.into(), v.given.finish()).with_precision_and_scale(precision, scale)?,
             )),
+            Self::Double(mut v) => Ok(Arc::new(Float64Array::new(v.vals.into(), v.given.finish()))),
         }
     }
 }
@@ -94,6 +163,7 @@ pub enum ParsedCell {
     Date(Option<i32>),
     Timestamp(Option<i64>),
     Decimal(Option<i128>),
+    Double(Option<f64>),
 }
 
 /// Collects rows and gives them as batches.
@@ -114,12 +184,8 @@ impl<'a> RowBuilder<'a> {
             fields.push(Field::new("_source_file", DataType::Utf8, false));
             fields.push(Field::new("_source_row", DataType::Int64, false));
         }
-        let builders = Self::builders(schema);
+        let builders = schema.iter().map(|c| ColBuilder::new(&c.field_type, 0, 0)).collect();
         Self { schema, builders, out: Arc::new(Schema::new(fields)), file, rows: Vec::new() }
-    }
-
-    fn builders(schema: &[ColumnSpec]) -> Vec<ColBuilder> {
-        schema.iter().map(|c| ColBuilder::new(&c.field_type)).collect()
     }
 
     pub fn len(&self) -> usize {
@@ -131,26 +197,44 @@ impl<'a> RowBuilder<'a> {
     }
 
     /// `cells` must be one per column, each made for that column.
-    pub fn push(&mut self, cells: Vec<ParsedCell>, source_row: i64) {
+    pub fn push(&mut self, cells: impl IntoIterator<Item = ParsedCell>, source_row: i64) {
         for (builder, cell) in self.builders.iter_mut().zip(cells) {
             builder.push(cell);
         }
         self.rows.push(source_row);
     }
 
-    fn push_cells(&mut self, cells: Vec<CsvCell>, source_row: i64) {
-        for (builder, cell) in self.builders.iter_mut().zip(cells) {
-            match (builder, cell) {
-                (ColBuilder::String(b), CsvCell::Text(t)) => b.append_value(t),
-                (_, CsvCell::Text(_)) => unreachable!("text in a column of another type"),
-                (b, CsvCell::Other(c)) => b.push(c),
+    /// Add a row of a CSV file, unless a value in it is bad.
+    fn push_record(&mut self, record: Fields, spec: &CsvReadSpec, positions: &[usize], source_row: i64) -> Result<(), String> {
+        for (i, (column, &at)) in self.schema.iter().zip(positions).enumerate() {
+            let raw = record.get(at).unwrap_or("");
+            let exact = spec.format.exact && column.field_type == FieldType::String;
+            let raw = if exact { raw } else { trimmed(raw) };
+            if let ColBuilder::String(b) = &mut self.builders[i] {
+                if !is_null(raw) || (exact && !raw.is_empty()) {
+                    b.push(Some(raw));
+                    continue;
+                }
+            }
+            match parse_cell(raw, column) {
+                Ok(cell) => self.builders[i].push(cell),
+                Err(why) => {
+                    let rows = self.rows.len();
+                    self.builders[..i].iter_mut().for_each(|b| b.truncate(rows));
+                    return Err(why);
+                }
             }
         }
         self.rows.push(source_row);
+        Ok(())
     }
 
     pub fn take_batch(&mut self) -> Result<RecordBatch> {
-        let builders = std::mem::replace(&mut self.builders, Self::builders(self.schema));
+        // The next batch is probably about as large.
+        let rows = self.rows.len();
+        let next = self.schema.iter().zip(&self.builders);
+        let next = next.map(|(c, b)| ColBuilder::new(&c.field_type, rows, b.text_len() + b.text_len() / 8)).collect();
+        let builders = std::mem::replace(&mut self.builders, next);
         let mut cols = builders.into_iter().map(ColBuilder::finish).collect::<Result<Vec<_>>>()?;
         let rows = std::mem::take(&mut self.rows);
         if let Some(f) = self.file {
@@ -210,6 +294,9 @@ pub struct CsvReadSpec<'a> {
 /// How the text is written; the default is an ordinary CSV file.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CsvFormat<'a> {
+    /// Text stays as it is written: with the spaces around it, and `NULL` is a word. Only an empty
+    /// cell has no value. Columns of another type are read as always.
+    pub exact: bool,
     pub delimiter: Option<u8>,
     pub quote: Quote,
     /// `None`: UTF-8.
@@ -220,6 +307,14 @@ pub struct CsvFormat<'a> {
 }
 
 impl CsvFormat<'_> {
+    /// What a cell says, if it has a value.
+    pub(crate) fn text<'t>(&self, cell: &'t str) -> Option<&'t str> {
+        match self.exact {
+            true => Some(cell).filter(|t| !t.is_empty()),
+            false => Some(cell.trim()).filter(|t| !is_null(t)),
+        }
+    }
+
     /// The text of a file as UTF-8.
     pub fn open(&self, path: &Path, bad: BadText) -> Result<Box<dyn Read + Send>> {
         let file = open_file(path, self.through).with_context(|| format!("failed to open CSV '{}'", path.display()))?;
@@ -250,6 +345,11 @@ impl RejectRows {
     /// For rows numbered from 1 in a later part of the file.
     pub fn add_to_rows(&mut self, before: i64) {
         self.rows.iter_mut().for_each(|r| *r += before);
+    }
+
+    /// For rows that nobody has numbered: -1 is the first one after `before`.
+    pub fn number_from(&mut self, before: i64) {
+        self.rows.iter_mut().filter(|r| **r < 0).for_each(|r| *r = before - *r);
     }
 
     pub fn len(&self) -> usize {
@@ -363,11 +463,19 @@ pub fn stream_csv(paths: &[PathBuf], spec: &CsvReadSpec, sink: &mut RowSink) -> 
 
 /// The next record, taken apart.
 struct Records {
+    marks: Marks,
+    /// Knows every way to write a record, one byte after the other.
     reader: csv_core::Reader,
-    /// The fields without their quotes, one after the other, and where each one ends.
+    /// What the reader gives: the fields without their quotes, one after the other, and their ends.
     text: Vec<u8>,
     ends: Vec<usize>,
-    fields: usize,
+    /// Whether records may be found without the reader.
+    simple: bool,
+    /// Nothing was read yet, so a byte order mark may follow.
+    start: bool,
+    /// Where each field of the record is, in the data itself or in `text`.
+    spans: Vec<(usize, usize)>,
+    in_data: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -397,27 +505,79 @@ impl Records {
             // An empty line gives nothing, but the reader no longer looks for the mark.
             reader.read_record(b"\n", &mut [0], &mut [0]);
         }
-        Self { reader, text: vec![0; 1024], ends: vec![0; 64], fields: 0 }
+        Self { marks, reader, text: vec![0; 1024], ends: vec![0; 64], simple: false, start, spans: Vec::new(), in_data: false }
+    }
+
+    /// Leave most records where they are in the data, and look for their marks eight bytes at a
+    /// time. Only for data that is UTF-8 as a whole.
+    fn simple(&mut self) {
+        let Marks { delimiter, quote } = self.marks;
+        self.simple = delimiter.is_ascii() && !matches!(delimiter, b'\r' | b'\n') && quote != Some(delimiter);
+    }
+
+    /// Find a record of which every field is either without quotes around it, or has them only at
+    /// its start and end, and which ends in a line end. Anything else is left to the reader.
+    fn find(&mut self, data: &[u8], at: &mut usize) -> bool {
+        let Marks { delimiter, quote } = self.marks;
+        let mut from = *at;
+        while matches!(data.get(from), Some(b'\r' | b'\n')) {
+            from += 1;
+        }
+        self.spans.clear();
+        loop {
+            let end = if quote.is_some() && data.get(from).copied() == quote {
+                let Some(close) = find_byte(data, from + 1, [quote.unwrap_or_default(); 3]) else { return false };
+                self.spans.push((from + 1, close));
+                close + 1
+            } else {
+                let Some(end) = find_byte(data, from, [delimiter, b'\n', b'\r']) else { return false };
+                self.spans.push((from, end));
+                end
+            };
+            from = end + 1;
+            match data.get(end) {
+                Some(&b) if b == delimiter => {}
+                Some(b'\r' | b'\n') => {
+                    *at = from;
+                    return true;
+                }
+                // A quote within quotes, text behind them, or the end of the data.
+                _ => return false,
+            }
+        }
     }
 
     /// Read from `at` on. The end of the data is the end of the last record only if it is the
     /// `last` data of the file.
     fn next(&mut self, data: &[u8], at: &mut usize, last: bool) -> Found {
+        self.in_data = self.simple && !self.start && self.find(data, at);
+        if self.in_data {
+            return Found::Record;
+        }
+        let (found, fields) = self.read(data, at, last);
+        self.start = false;
+        self.spans.clear();
+        let mut from = 0;
+        self.spans.extend(self.ends[..fields].iter().map(|&end| (std::mem::replace(&mut from, end), end)));
+        found
+    }
+
+    /// With the number of fields.
+    fn read(&mut self, data: &[u8], at: &mut usize, last: bool) -> (Found, usize) {
         use csv_core::ReadRecordResult as Got;
-        let mut written = 0;
-        self.fields = 0;
+        let (mut written, mut fields) = (0, 0);
         loop {
             if *at == data.len() && !last {
-                return if written + self.fields > 0 { Found::Unfinished } else { Found::End };
+                return (if written + fields > 0 { Found::Unfinished } else { Found::End }, fields);
             }
             let (got, read, wrote, ended) =
-                self.reader.read_record(&data[*at..], &mut self.text[written..], &mut self.ends[self.fields..]);
+                self.reader.read_record(&data[*at..], &mut self.text[written..], &mut self.ends[fields..]);
             *at += read;
             written += wrote;
-            self.fields += ended;
+            fields += ended;
             match got {
-                Got::Record => return Found::Record,
-                Got::End => return Found::End,
+                Got::Record => return (Found::Record, fields),
+                Got::End => return (Found::End, fields),
                 Got::InputEmpty => {}
                 Got::OutputFull => self.text.resize(self.text.len() * 2, 0),
                 Got::OutputEndsFull => self.ends.resize(self.ends.len() * 2, 0),
@@ -425,39 +585,65 @@ impl Records {
         }
     }
 
-    fn bytes(&self) -> impl Iterator<Item = &[u8]> {
-        let mut from = 0;
-        self.ends[..self.fields].iter().map(move |&end| &self.text[std::mem::replace(&mut from, end)..end])
+    /// `data` is what the record was read from.
+    fn bytes<'a>(&'a self, data: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+        let text = if self.in_data { data } else { &self.text };
+        self.spans.iter().map(move |&(from, end)| &text[from..end])
     }
 
-    /// The fields, or the place of the first one that is not UTF-8.
-    fn fields(&self) -> Result<Fields<'_>, usize> {
-        let ends = &self.ends[..self.fields];
-        let text = &self.text[..ends.last().copied().unwrap_or(0)];
+    /// The fields, or the place of the first one that is not UTF-8. `data` is what the record was
+    /// read from, if that is UTF-8.
+    fn fields<'a>(&'a self, data: Option<&'a str>) -> Result<Fields<'a>, usize> {
+        let spans = &self.spans;
+        if let Some(text) = data.filter(|_| self.in_data) {
+            return Ok(Fields { text, spans });
+        }
+        let text = &self.text[..spans.last().map_or(0, |s| s.1)];
         if !text.is_ascii() {
-            if let Some(i) = self.bytes().position(|f| std::str::from_utf8(f).is_err()) {
+            if let Some(i) = self.bytes(&[]).position(|f| std::str::from_utf8(f).is_err()) {
                 return Err(i);
             }
         }
-        Ok(Fields { text: std::str::from_utf8(text).unwrap_or_default(), ends })
+        Ok(Fields { text: std::str::from_utf8(text).unwrap_or_default(), spans })
     }
 
-    fn joined(&self, delimiter: u8) -> String {
-        let fields: Vec<_> = self.bytes().map(String::from_utf8_lossy).collect();
+    fn joined(&self, data: &[u8], delimiter: u8) -> String {
+        let fields: Vec<_> = self.bytes(data).map(String::from_utf8_lossy).collect();
         fields.join(&char::from(delimiter).to_string())
     }
+}
+
+/// The first place from `from` on that holds one of three bytes.
+#[inline]
+fn find_byte(data: &[u8], mut from: usize, any: [u8; 3]) -> Option<usize> {
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    let any_of_all = any.map(|b| u64::from_le_bytes([b; 8]));
+    while let Some(eight) = data.get(from..from + 8) {
+        let eight = u64::from_le_bytes(eight.try_into().unwrap_or_default());
+        // The high bit of each byte tells whether it is something else than all three.
+        let other = any_of_all.iter().fold(u64::MAX, |other, b| {
+            let x = eight ^ b;
+            other & (((x & LOW) + LOW) | x)
+        });
+        let found = !(other | LOW);
+        if found != 0 {
+            return Some(from + found.trailing_zeros() as usize / 8);
+        }
+        from += 8;
+    }
+    data.get(from..)?.iter().position(|b| any.contains(b)).map(|i| from + i)
 }
 
 #[derive(Clone, Copy)]
 struct Fields<'a> {
     text: &'a str,
-    ends: &'a [usize],
+    spans: &'a [(usize, usize)],
 }
 
 impl<'a> Fields<'a> {
     fn get(&self, i: usize) -> Option<&'a str> {
-        let from = if i == 0 { 0 } else { *self.ends.get(i - 1)? };
-        self.text.get(from..*self.ends.get(i)?)
+        let &(from, end) = self.spans.get(i)?;
+        self.text.get(from..end)
     }
 }
 
@@ -500,6 +686,20 @@ impl CsvPlan<'_> {
         Part { text, unfinished, last, rows, batches }
     }
 
+    /// Whether the record has the right number of fields, and no text that could not be converted.
+    fn check(&self, record: Fields, marked: bool) -> Result<(), String> {
+        let got = record.spans.len();
+        if got != self.width {
+            return Err(format!("COLUMN_COUNT_MISMATCH: expected {}, got {got}", self.width));
+        }
+        if let Some(e) = self.spec.format.encoding.filter(|_| marked) {
+            if let Some(i) = (0..got).find(|&i| record.get(i).is_some_and(|t| t.contains('\u{fffd}'))) {
+                return Err(format!("INVALID_TEXT: column {} is not valid {} text", i + 1, e.name()));
+            }
+        }
+        Ok(())
+    }
+
     fn batches(
         &self,
         text: &[u8],
@@ -509,6 +709,12 @@ impl CsvPlan<'_> {
         unfinished: &mut Option<usize>,
         last: bool,
     ) -> Result<Vec<(RecordBatch, RejectRows)>> {
+        let whole = std::str::from_utf8(text).ok();
+        if whole.is_some() {
+            records.simple();
+        }
+        // Only text that was converted is searched for the mark of bytes that could not be.
+        let marked = self.spec.format.encoding.is_some() && whole.is_none_or(|t| t.contains('\u{fffd}'));
         let mut out = Vec::new();
         let mut valid = RowBuilder::new(self.spec.schema, self.spec.lineage.then_some(self.file));
         let mut rejects = RejectRows::default();
@@ -519,21 +725,20 @@ impl CsvPlan<'_> {
             let found = records.next(text, at, last);
             if found == Found::Record {
                 *rows += 1;
-                let cells = match records.fields() {
-                    Ok(fields) => parse_record(fields, self.spec, &self.positions, self.width),
+                let added = match records.fields(whole) {
+                    Ok(fields) => self.check(fields, marked).and_then(|()| valid.push_record(fields, self.spec, &self.positions, *rows)),
                     Err(i) => Err(format!(
                         "CSV_PARSE_ERROR: column {} is not valid utf-8 text; set 'encoding' if the file is not utf-8, for example to big5",
                         i + 1
                     )),
                 };
-                match cells {
-                    Ok(cells) => {
-                        valid.push_cells(cells, *rows);
+                match added {
+                    Ok(()) => {
                         if self.spec.step.is_some() {
                             kept.push((*rows, from));
                         }
                     }
-                    Err(reason) => rejects.push(self.file, *rows, records.joined(self.marks.delimiter), reason),
+                    Err(reason) => rejects.push(self.file, *rows, records.joined(text, self.marks.delimiter), reason),
                 }
             } else if found == Found::Unfinished {
                 *unfinished = Some(from);
@@ -546,7 +751,7 @@ impl CsvPlan<'_> {
                         let mut again = Records::new(self.marks, false);
                         let mut at = kept[i].1;
                         again.next(text, &mut at, last);
-                        again.joined(self.marks.delimiter)
+                        again.joined(text, self.marks.delimiter)
                     };
                     batch = rejects.after(step, (0, batch), self.file, |i| kept[i].0, raw)?;
                     kept.clear();
@@ -647,7 +852,7 @@ fn read_csv_blocks(
             let mut records = Records::new(marks, true);
             let mut at = 0;
             if records.next(&text, &mut at, last) != Found::Unfinished {
-                let names = records.bytes().map(|n| Ok(std::str::from_utf8(n)?.trim_start_matches('\u{feff}').trim().to_string()));
+                let names = records.bytes(&text).map(|n| Ok(std::str::from_utf8(n)?.trim_start_matches('\u{feff}').trim().to_string()));
                 break (names.collect::<Result<Vec<_>>>().with_context(|| format!("failed to read CSV header of '{}'", path.display()))?, at);
             }
             last = read(&mut text)?;
@@ -746,35 +951,6 @@ fn read_csv_blocks(
     })
 }
 
-/// A cell of a CSV file; text is only copied into the batch.
-enum CsvCell<'a> {
-    Text(&'a str),
-    Other(ParsedCell),
-}
-
-fn parse_record<'r>(
-    record: Fields<'r>,
-    spec: &CsvReadSpec,
-    positions: &[usize],
-    width: usize,
-) -> Result<Vec<CsvCell<'r>>, String> {
-    if record.ends.len() != width {
-        return Err(format!("COLUMN_COUNT_MISMATCH: expected {width}, got {}", record.ends.len()));
-    }
-    if let Some(e) = spec.format.encoding.filter(|_| !record.text.is_ascii()) {
-        if let Some(i) = (0..width).find(|&i| record.get(i).is_some_and(|t| t.contains('\u{fffd}'))) {
-            return Err(format!("INVALID_TEXT: column {} is not valid {} text", i + 1, e.name()));
-        }
-    }
-    let cells = spec.schema.iter().zip(positions).map(|(c, &i)| (c, record.get(i).unwrap_or("")));
-    cells
-        .map(|(c, raw)| match raw.trim() {
-            t if c.field_type == FieldType::String && !is_null(t) => Ok(CsvCell::Text(t)),
-            t => parse_cell(t, c).map(CsvCell::Other),
-        })
-        .collect()
-}
-
 /// Convert a value where `None`, and nothing else, means NULL.
 pub fn parse_value(raw: Option<&str>, spec: &ColumnSpec, pattern: Option<&DatePattern>) -> Result<ParsedCell, String> {
     let Some(raw) = raw else { return parse_cell("", spec) };
@@ -801,6 +977,14 @@ pub(crate) fn is_null(raw: &str) -> bool {
     raw.is_empty() || raw.eq_ignore_ascii_case("NULL")
 }
 
+/// Without the spaces around it.
+#[inline]
+fn trimmed(raw: &str) -> &str {
+    let seen = |b: Option<&u8>| b.is_some_and(|b| (0x21..0x7f).contains(b));
+    let bytes = raw.as_bytes();
+    if seen(bytes.first()) && seen(bytes.last()) { raw } else { raw.trim() }
+}
+
 fn parse_cell(raw: &str, spec: &ColumnSpec) -> Result<ParsedCell, String> {
     if is_null(raw) {
         if !spec.nullable {
@@ -813,6 +997,7 @@ fn parse_cell(raw: &str, spec: &ColumnSpec) -> Result<ParsedCell, String> {
             FieldType::Date => ParsedCell::Date(None),
             FieldType::Timestamp => ParsedCell::Timestamp(None),
             FieldType::Decimal { .. } => ParsedCell::Decimal(None),
+            FieldType::Double => ParsedCell::Double(None),
         });
     }
 
@@ -822,14 +1007,13 @@ fn parse_cell(raw: &str, spec: &ColumnSpec) -> Result<ParsedCell, String> {
             .parse::<i64>()
             .map(|v| ParsedCell::Int64(Some(v)))
             .map_err(|_| format!("INVALID_INT:{}", spec.name)),
-        FieldType::Boolean => raw
-            .to_ascii_lowercase()
-            .parse::<bool>()
-            .map(|v| ParsedCell::Boolean(Some(v)))
-            .map_err(|_| format!("INVALID_BOOL:{}", spec.name)),
+        FieldType::Boolean if raw.eq_ignore_ascii_case("true") => Ok(ParsedCell::Boolean(Some(true))),
+        FieldType::Boolean if raw.eq_ignore_ascii_case("false") => Ok(ParsedCell::Boolean(Some(false))),
+        FieldType::Boolean => Err(format!("INVALID_BOOL:{}", spec.name)),
         FieldType::Date => {
             let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-            NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+            plain_date(raw.as_bytes())
+                .map_or_else(|| NaiveDate::parse_from_str(raw, "%Y-%m-%d"), Ok)
                 .map(|d| ParsedCell::Date(Some((d - epoch).num_days() as i32)))
                 .map_err(|_| format!("INVALID_DATE:{}", spec.name))
         }
@@ -840,10 +1024,34 @@ fn parse_cell(raw: &str, spec: &ColumnSpec) -> Result<ParsedCell, String> {
             .and_then(|v| if v.unsigned_abs() < 10u128.pow(precision as u32) { Ok(v) } else { Err(()) })
             .map(|v| ParsedCell::Decimal(Some(v)))
             .map_err(|_| format!("INVALID_DECIMAL:{}", spec.name)),
+        FieldType::Double => {
+            parse_double(raw).map(|v| ParsedCell::Double(Some(v))).ok_or_else(|| format!("INVALID_DOUBLE:{}", spec.name))
+        }
     }
 }
 
+/// `YYYY-MM-DD` written in full, which needs no pattern; `None` for all else, also a wrong date.
+fn plain_date(s: &[u8]) -> Option<NaiveDate> {
+    let &[a, b, c, d, b'-', e, f, b'-', g, h] = s else { return None };
+    NaiveDate::from_ymd_opt((number([a, b])? * 100 + number([c, d])?) as i32, number([e, f])?, number([g, h])?)
+}
+
+/// `YYYY-MM-DD HH:MM:SS`, also with a `T`.
+fn plain_moment(s: &[u8]) -> Option<NaiveDateTime> {
+    let (date, time) = s.split_at_checked(10)?;
+    let &[b' ' | b'T', a, b, b':', c, d, b':', e, f] = time else { return None };
+    Some(plain_date(date)?.and_time(NaiveTime::from_hms_opt(number([a, b])?, number([c, d])?, number([e, f])?)?))
+}
+
+fn number(two: [u8; 2]) -> Option<u32> {
+    let [a, b] = two.map(|b| b.wrapping_sub(b'0') as u32);
+    (a < 10 && b < 10).then_some(a * 10 + b)
+}
+
 fn parse_ts(s: &str) -> Result<i64, ()> {
+    if let Some(t) = plain_moment(s.as_bytes()) {
+        return Ok(t.and_utc().timestamp_micros());
+    }
     if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f") {
         return Ok(dt.and_utc().timestamp_micros());
     }
@@ -854,6 +1062,40 @@ fn parse_ts(s: &str) -> Result<i64, ()> {
 }
 
 fn parse_dec(s: &str, scale: i8) -> Result<i128, ()> {
+    let digits = s.strip_prefix(['-', '+']).unwrap_or(s).as_bytes();
+    // The largest number that this can give is below 10^37, so nothing overflows.
+    if digits.len() > 18 || scale > 19 {
+        return parse_long_dec(s, scale);
+    }
+    let (mut val, mut point) = (0u64, None);
+    for (i, b) in digits.iter().enumerate() {
+        match b {
+            b'0'..=b'9' => val = val * 10 + (b - b'0') as u64,
+            b'.' if point.is_none() && i > 0 => point = Some(i),
+            _ => return Err(()),
+        }
+    }
+    let decimals = point.map_or(0, |i| digits.len() - i - 1);
+    let missing = (scale.max(0) as usize).checked_sub(decimals).ok_or(())?;
+    if digits.is_empty() {
+        return Err(());
+    }
+    let val = val as i128 * TEN_TO[missing] as i128;
+    Ok(if s.starts_with('-') { -val } else { val })
+}
+
+/// 10 to the power of the index.
+const TEN_TO: [u64; 20] = {
+    let mut all = [1; 20];
+    let mut i = 1;
+    while i < all.len() {
+        all[i] = all[i - 1] * 10;
+        i += 1;
+    }
+    all
+};
+
+fn parse_long_dec(s: &str, scale: i8) -> Result<i128, ()> {
     let (neg, unsigned) = if let Some(r) = s.strip_prefix('-') {
         (true, r)
     } else if let Some(r) = s.strip_prefix('+') {
@@ -890,6 +1132,7 @@ fn field_type_to_dt(ft: &FieldType) -> DataType {
         FieldType::Date => DataType::Date32,
         FieldType::Timestamp => DataType::Timestamp(TimeUnit::Microsecond, None),
         FieldType::Decimal { precision, scale } => DataType::Decimal128(*precision, *scale),
+        FieldType::Double => DataType::Float64,
     }
 }
 
@@ -1009,6 +1252,81 @@ mod tests {
                     let raws = r.column(2).as_string::<i32>().iter().flatten().map(str::to_string);
                     assert_eq!(ints(r, 1).into_iter().flatten().zip(raws).collect::<Vec<_>>(), bad, "{text:?} in {size}");
                 }
+            }
+        }
+    }
+
+    /// What is found eight bytes at a time is what the reader finds that knows every way.
+    #[test]
+    fn records_are_the_same_with_and_without_the_reader() {
+        let mut seed = 11u32;
+        let mut pick = move |n: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) as usize % n
+        };
+        let pieces = [
+            ",", ",", ",", "\n", "\n", "\r\n", "\r", "\"", "\"", "\"\"", "\",\"", "\"\n\"", "'", ";", " ", "a", "long enough for two", "中文字", "\u{feff}",
+            "\u{80}", "1.5", "NULL", "\0", "\u{7f}",
+        ];
+        for i in 0..20_000 {
+            let text: String = (0..pick(24)).map(|_| pieces[pick(pieces.len())]).collect();
+            let marks = [(b',', Some(b'"')), (b';', Some(b'\'')), (b',', None), (b' ', Some(b'"')), (b'"', Some(b'"'))][i % 5];
+            let marks = Marks { delimiter: marks.0, quote: marks.1 };
+            for (start, last) in [(false, false), (false, true), (true, true)] {
+                let all = |simple: bool| {
+                    let mut records = Records::new(marks, start);
+                    if simple {
+                        records.simple();
+                    }
+                    let (mut at, mut out) = (0, Vec::new());
+                    loop {
+                        let from = at;
+                        let found = records.next(text.as_bytes(), &mut at, last);
+                        let fields = records.fields(Some(&text)).ok().unwrap();
+                        let fields: Vec<_> = (0..records.spans.len()).map(|i| fields.get(i).unwrap().to_string()).collect();
+                        match found {
+                            Found::Record => out.push((fields, records.joined(text.as_bytes(), b','))),
+                            Found::End => return (out, None),
+                            // It may start with the rest of the last line end.
+                            Found::Unfinished => return (out, Some(text[from..].trim_start_matches(['\r', '\n']).to_string())),
+                        }
+                    }
+                };
+                assert_eq!(all(true), all(false), "{text:?} {} {start} {last}", i % 5);
+            }
+        }
+    }
+
+    #[test]
+    fn numbers_and_dates_read_the_same_without_a_pattern() {
+        let mut seed = 5u32;
+        let mut pick = move |n: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) as usize % n
+        };
+        for _ in 0..40_000 {
+            let len = pick(23);
+            let text: String = (0..len).map(|_| char::from(b"0123456789012345678900000..-+ x"[pick(31)])).collect();
+            for scale in [-2, 0, 2, 6, 19, 20, 38] {
+                assert_eq!(parse_dec(&text, scale), parse_long_dec(&text, scale), "{text:?} {scale}");
+            }
+        }
+        for text in ["", "-", "+", ".", ".5", "5.", "-5.", "+-5", "-0", "1.2.3", "999999999999999999", "９", "-.1"] {
+            assert_eq!(parse_dec(text, 2), parse_long_dec(text, 2), "{text:?}");
+        }
+        let two = |n: usize| format!("{n:02}");
+        for _ in 0..15_000 {
+            let mut text = format!("{}{}-{}-{}", two(pick(100)), two(pick(100)), two(pick(14)), two(pick(33)));
+            text += &format!("{}{}:{}:{}", ["T", " "][pick(2)], two(pick(26)), two(pick(62)), two(pick(62)));
+            if pick(3) == 0 {
+                let at = pick(text.len());
+                text.replace_range(at..at + 1, ["", "7", "/", " ", "+"][pick(5)]);
+            }
+            let slow = ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"].iter().find_map(|p| NaiveDateTime::parse_from_str(&text, p).ok());
+            assert_eq!(parse_ts(&text).ok(), slow.map(|t| t.and_utc().timestamp_micros()), "{text:?}");
+            let day = &text[..text.len().min(10)];
+            if let Some(d) = plain_date(day.as_bytes()) {
+                assert_eq!(NaiveDate::parse_from_str(day, "%Y-%m-%d"), Ok(d), "{day:?}");
             }
         }
     }

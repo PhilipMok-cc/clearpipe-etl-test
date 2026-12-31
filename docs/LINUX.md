@@ -11,9 +11,9 @@ Tried in clean containers of AlmaLinux 8 and Ubuntu 20.04, not on a real server.
 ## Install
 
 ```bash
-sha256sum -c clearpipe-etl-0.1.0-linux-x64.tar.gz.sha256
-tar xzf clearpipe-etl-0.1.0-linux-x64.tar.gz
-cd clearpipe-etl-0.1.0-linux-x64
+sha256sum -c clearpipe-etl-0.2.0-linux-x64.tar.gz.sha256
+tar xzf clearpipe-etl-0.2.0-linux-x64.tar.gz
+cd clearpipe-etl-0.2.0-linux-x64
 ./clearpipe ui
 ```
 
@@ -22,6 +22,14 @@ The first start makes a home folder with a project and says where: `clearpipe` i
 So do not start it with `sudo` for a try: that sets up the folder of the machine, which your own account cannot write to ("Permission denied"). If it happened, set `CLEARPIPE_HOME="$HOME/clearpipe"`, or have root remove `/var/lib/clearpipe` when nothing in it is needed.
 
 `Ctrl+C` stops it. To keep it running, see [As a Linux service](PROJECTS.md#as-a-linux-service).
+
+## More than one machine
+
+Several servers can share the work: they use the same project folder on a shared disk, and each further one runs `clearpipe worker`. [Running the schedule on multiple machines](WORKERS.md) has the steps. So far this was only tried with several virtual machines on one Mac.
+
+## Daily backup
+
+Off until you turn it on in `clearpipe.toml`, together with the cleaning of old records. See [BACKUP.md](BACKUP.md).
 
 ## Open the pages from your own computer
 

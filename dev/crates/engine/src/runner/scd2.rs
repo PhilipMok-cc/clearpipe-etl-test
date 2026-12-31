@@ -14,6 +14,8 @@ use operators::active_as_of;
 
 use super::*;
 
+pub mod upkeep;
+
 /// Parquet metadata of `active.parquet`: the last day, all days, and the highest key ever given out.
 const BIZ_DATE_META: &str = "clearpipe.biz_date";
 const DAYS_META: &str = "clearpipe.biz_dates";
@@ -393,7 +395,7 @@ impl Executor<'_> {
 
     async fn append_file(&self, path: &Path, like: Option<&SchemaRef>, w: &mut StageWriter) -> Result<()> {
         let name = path.to_str().context("non-UTF8 path")?;
-        let df = self.ctx.read_parquet(name, ParquetReadOptions::default()).await?;
+        let df = crate::moments::in_micros(self.ctx.read_parquet(name, ParquetReadOptions::default()).await?)?;
         let mut stream = df.execute_stream().await?;
         w.push(RecordBatch::new_empty(like.cloned().unwrap_or_else(|| stream.schema())))?;
         while let Some(b) = stream.next().await {

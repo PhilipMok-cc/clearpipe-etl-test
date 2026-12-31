@@ -27,6 +27,10 @@ use crate::work::Outbox;
 /// How often it looks for services that are switched on or off, and for changed files. A file must
 /// look the same twice in a row, so that one that is still being written is left alone.
 pub(crate) const LOOK_EVERY: Duration = Duration::from_secs(1);
+/// A design in `dev` is used once its files have not changed for this long.
+const QUIET: Duration = Duration::from_secs(3);
+/// Told when a service outside `dev` should read its data again while its design waits.
+const HELD: &str = "The design has changed since this version was loaded. The service keeps the version and the data it has until you choose “Use the new version” on its page, or give clearpipe service use.";
 const TRY_AGAIN: Duration = Duration::from_secs(60);
 /// Failed calls are told in groups.
 const TELL_EVERY: Duration = Duration::from_secs(600);
@@ -63,8 +67,16 @@ pub fn build() -> String {
 
 #[derive(Default)]
 struct Watched {
-    /// How the files looked at the last look.
+    /// How the files looked at the last look, and since when they look so.
     seen: Option<Stamp>,
+    since: Option<Instant>,
+    /// Outside `dev`: the choice of a new design that was acted on, when the files are next
+    /// looked at, and whether a changed design holds up new data.
+    met: bool,
+    asked: Option<i64>,
+    chosen: bool,
+    look_at: Option<Instant>,
+    held: bool,
     /// How they looked when loading failed.
     failed: Option<Stamp>,
     retry_at: Option<Instant>,
@@ -179,29 +191,24 @@ pub async fn serve(root: PathBuf) -> Result<()> {
     Ok(())
 }
 
-/// Ctrl+C, or the system or a service manager that ends the program.
-pub async fn asked_by_system() {
+/// Ctrl+C, or the system or a service manager that ends the program. It listens from the moment it
+/// is called, not only once somebody waits for it: until then such a signal ends the program at once.
+pub fn asked_by_system() -> impl std::future::Future<Output = ()> {
     #[cfg(unix)]
-    {
+    let (mut a, mut b) = {
         use tokio::signal::unix::{signal, SignalKind};
-        if let Ok(mut t) = signal(SignalKind::terminate()) {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = t.recv() => {}
-            }
-            return;
-        }
-    }
+        (signal(SignalKind::interrupt()).ok(), signal(SignalKind::terminate()).ok())
+    };
     // Closing the window of the program; Windows then waits a few seconds for it to end.
     #[cfg(windows)]
-    if let Ok(mut closed) = tokio::signal::windows::ctrl_close() {
+    let (mut a, mut b) = (tokio::signal::windows::ctrl_c().ok(), tokio::signal::windows::ctrl_close().ok());
+    async move {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = closed.recv() => {}
+            Some(_) = async { a.as_mut()?.recv().await } => {}
+            Some(_) = async { b.as_mut()?.recv().await } => {}
+            else => std::future::pending().await,
         }
-        return;
     }
-    let _ = tokio::signal::ctrl_c().await;
 }
 
 fn modified(files: &[&PathBuf]) -> Vec<Option<std::time::SystemTime>> {
@@ -279,6 +286,11 @@ impl Manager {
         }
         if let Some(g) = &self.gate {
             g.want(&away);
+            let mut chosen = Vec::new();
+            for (s, _) in &away {
+                chosen.extend(store::renewed_at(&self.db, &s.id)?.map(|at| (s.id.clone(), at)));
+            }
+            g.renew(chosen);
         }
         for (s, _) in away {
             if self.registry.write().expect("no panic while held").remove(&s.id).is_some() {
@@ -375,7 +387,7 @@ impl Manager {
             self.folders.insert(id, (stop, thread));
         }
         for id in on {
-            if !self.loading.contains(&id) && self.should_load(&id) {
+            if !self.loading.contains(&id) && self.should_load(&id)? {
                 self.load(&id)?;
             }
         }
@@ -437,26 +449,73 @@ impl Manager {
         });
     }
 
-    fn should_load(&mut self, id: &str) -> bool {
+    fn should_load(&mut self, id: &str) -> Result<bool> {
         let known = self.registry.read().expect("no panic while held").contains_key(id);
         if !known {
-            return true;
+            return Ok(true);
         }
         let live = self.current(id);
+        if let Some(l) = live.as_ref().filter(|_| self.settings.env != "dev") {
+            return self.should_renew(id, l);
+        }
         let now = match &live {
             Some(l) => l.stamp_now(&self.root),
             None => Some(broken_stamp(&self.root, id)),
         };
         let w = self.watched.entry(id.to_string()).or_default();
-        let quiet = now.is_some() && w.seen == now;
-        w.seen.clone_from(&now);
+        if w.seen != now || w.since.is_none() {
+            w.seen.clone_from(&now);
+            w.since = Some(Instant::now());
+        }
+        // Somebody who saves several files, or one file several times, is not done yet.
+        let quiet = now.is_some() && w.since.is_some_and(|t| t.elapsed() >= QUIET);
         if w.retry_at.is_some_and(|t| Instant::now() >= t) {
-            return true;
+            return Ok(true);
         }
         let used = w.failed.as_ref().or(live.as_ref().map(|l| &l.stamp));
         // After a failure, only a new change or the next try can help.
         let old = w.failed.is_none() && live.as_ref().is_some_and(|l| l.is_old(&self.root));
-        (quiet && used != now.as_ref()) || old
+        Ok((quiet && used != now.as_ref()) || old)
+    }
+
+    /// Outside `dev` a service that works keeps its design until somebody chooses the new one.
+    /// Its files are looked at only as often as it reads its data again, not every second.
+    fn should_renew(&mut self, id: &str, live: &Arc<Live>) -> Result<bool> {
+        let asked = store::renewed_at(&self.db, id)?;
+        let w = self.watched.entry(id.to_string()).or_default();
+        let retry = w.retry_at.is_some_and(|t| Instant::now() >= t);
+        // What was chosen before it was loaded is in it already.
+        if !std::mem::replace(&mut w.met, true) {
+            w.asked = asked;
+        }
+        if w.asked != asked {
+            (w.asked, w.chosen) = (asked, true);
+            return Ok(true);
+        }
+        if w.chosen {
+            // The new design could not be loaded; it is tried again like any other failure.
+            return Ok(retry);
+        }
+        let now = Instant::now();
+        let look_at = *w.look_at.get_or_insert(now + live.service.refresh);
+        let due = w.failed.is_none() && !w.held && live.is_old(&self.root);
+        if !(retry || due || now >= look_at) {
+            return Ok(false);
+        }
+        w.look_at = Some(now + live.service.refresh);
+        let told = w.told.is_some();
+        if live.design_changed(&self.root) {
+            w.held = true;
+            // New data would come with the new design.
+            let late = live.is_old(&self.root) || live.stamp_now(&self.root).is_some_and(|s| s != live.stamp);
+            if late && !told {
+                self.watched.entry(id.to_string()).or_default().told = Some(HELD.to_string());
+                self.tell(&live.service.alert, &format!("Service “{}” reads no new data", live.service.name), HELD);
+            }
+            return Ok(false);
+        }
+        w.held = false;
+        Ok(retry || live.is_old(&self.root) || live.stamp_now(&self.root).is_some_and(|s| s != live.stamp))
     }
 
     fn load(&mut self, id: &str) -> Result<()> {
@@ -496,7 +555,7 @@ impl Manager {
                 store::set_status(&self.db, &ready(&live, ""))?;
                 self.registry.write().expect("no panic while held").insert(id.to_string(), Some(live.clone()));
                 let w = self.watched.entry(id.to_string()).or_default();
-                (w.failed, w.retry_at) = (None, None);
+                (w.failed, w.retry_at, w.held, w.look_at, w.chosen) = (None, None, false, None, false);
                 if w.told.take().is_some() {
                     self.tell(&live.service.alert, &format!("Service “{}” is back to normal", live.service.name), "The new data and settings are loaded.");
                 }

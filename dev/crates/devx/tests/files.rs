@@ -621,6 +621,95 @@ async fn a_done_file_comes_only_after_everything_is_published() {
     assert_eq!(fs::read_to_string(&a).unwrap(), "old");
     assert!(Path::new(&format!("{a}.done")).exists());
     // The reading side waits for the same name.
-    let r = Job { body: String::new(), dir: j.dir }.node("r", "source.file", &format!("uri = \"{a}\"\npreflight = {{ require_done_file = true }}\n[schema]\nold = \"string\"")).out("o", "r");
+    let r = Job { body: String::new(), dir: j.dir, head: None, sets: String::new() }.node("r", "source.file", &format!("uri = \"{a}\"\npreflight = {{ require_done_file = true }}\n[schema]\nold = \"string\"")).out("o", "r");
     r.run().await.unwrap();
+}
+
+/// 9999-12-31 stands for "no end yet" in many warehouses. It goes through the nodes and into every file.
+#[tokio::test]
+async fn the_last_day_of_9999_goes_through_a_pipeline() {
+    let rows = "id,day,at\n1,9999-12-31,9999-12-31 23:59:59.123456\n2,2020-01-01,2020-01-01 00:00:00\n";
+    let j = Job::new().csv("s", "id = \"int\"\nday = \"date\"\nat = \"timestamp\"", rows);
+    let to = |name: &str| j.path().join(name).display().to_string().replace('\\', "/");
+    let (parquet, excel, text, json) = (to("o.parquet"), to("o.xlsx"), to("text.csv"), to("o.json"));
+    let again = format!("format = \"parquet\"\nuri = \"{parquet}\"\n[schema]\nid = \"int\"\nday = \"date\"\nat = \"timestamp\"\nopened = \"timestamp\"");
+    let j = j
+        .node("m", "transform.map", "input = \"s\"\n[outputs.main]\nwhen = \"day > now() AND at > now()\"\n[outputs.rest]\notherwise = true")
+        .node("q", "transform.sql", "sql = \"SELECT id, day, at, CAST(day AS TIMESTAMP) AS opened, date_trunc('month', at) AS month FROM t WHERE day > now() AND at > day\"\n[inputs]\nt = \"s\"")
+        .node("p", "sink.file", &format!("input = \"q\"\nformat = \"parquet\"\nuri = \"{parquet}\""))
+        .node("days", "transform.sql", "sql = \"SELECT day, opened FROM t\"\n[inputs]\nt = \"q\"")
+        .node("x", "sink.file", &format!("input = \"days\"\nformat = \"excel\"\nuri = \"{excel}\""))
+        .node("n", "sink.file", &format!("input = \"q\"\nformat = \"json\"\nuri = \"{json}\""))
+        .node("w", "sink.file", &format!("input = \"q\"\nuri = \"{text}\"\nformat = \"csv\"\ntimestamp_format = \"dd/MM/yyyy HH:mm:ss.SSSSSS\""))
+        .out("o", "q");
+    let j = Job { body: j.body.replace("[outputs.rest]\notherwise = true\n~~~~\n", "[outputs.rest]\notherwise = true\n~~~~\n\n#### Mapping: `m.main`\n\n| target | type | expr | note |\n| :--- | :--- | :--- | :--- |\n| `id` | `int` | `id` | |\n| `ends` | `timestamp` | `day` | |\n\n#### Mapping: `m.rest`\n\n| target | type | expr | note |\n| :--- | :--- | :--- | :--- |\n| `id` | `int` | `id` | |\n"), ..j }
+        .out("mapped", "m.main")
+        .out("left", "m.rest");
+    j.run().await.unwrap();
+    assert_eq!(j.read("mapped"), "id,ends\n1,9999-12-31T00:00:00\n");
+    assert_eq!(j.read("left"), "id\n2\n");
+    assert_eq!(j.read("o"), "id,day,at,opened,month\n1,9999-12-31,9999-12-31T23:59:59.123456,9999-12-31T00:00:00,9999-12-01T00:00:00\n");
+    assert!(j.read("text").ends_with("\n1,9999-12-31,31/12/9999 23:59:59.123456,31/12/9999 00:00:00.000000,01/12/9999 00:00:00.000000\n"), "{}", j.read("text"));
+    assert!(fs::read_to_string(j.path().join("o.json")).unwrap().contains("9999-12-31T23:59:59.123456"));
+    let back = Job::new().node("s", "source.file", &again).out("o", "s");
+    back.run().await.unwrap();
+    assert_eq!(back.read("o").lines().nth(1), Some("1,9999-12-31,9999-12-31T23:59:59.123456,9999-12-31T00:00:00"));
+}
+
+/// A timestamp column wants the time too; a day alone is a bad row and not midnight.
+#[tokio::test]
+async fn a_day_is_not_a_timestamp() {
+    for day in ["9999-12-31", "2020-01-01"] {
+        let e = Job::new().csv("s", "t = \"timestamp\"", &format!("t\n{day}\n")).out("o", "s").error().await;
+        assert!(e.contains("INVALID_TIMESTAMP:t"), "{e}");
+    }
+}
+
+#[tokio::test]
+async fn text_can_be_kept_as_it_is_written() {
+    let read = |more: &str| {
+        let j = Job::new();
+        fs::write(j.path().join("a.csv"), "id,t,n\n1, a , 5 \n2,NULL,NULL\n3,null,\n4,,\n5,\"\",6\n6,\"  \",7\n").unwrap();
+        let uri = j.path().join("a.csv").display().to_string().replace('\\', "/");
+        j.node("s", "source.file", &format!("format = \"csv\"\nuri = \"{uri}\"\n{more}\n[schema]\nid = \"int\"\nt = \"string?\"\nn = \"int?\""))
+            .node("q", "transform.sql", "sql = \"SELECT id, concat('[', t, ']') AS a, t IS NULL AS b, n FROM x ORDER BY id\"\n[inputs]\nx = \"s\"")
+            .out("o", "q")
+    };
+    let j = read("");
+    j.run().await.unwrap();
+    let usual = j.read("o");
+    assert_eq!(usual, "id,a,b,n\n1,[a],false,5\n2,[],true,\n3,[],true,\n4,[],true,\n5,[],true,6\n6,[],true,7\n");
+    let j = read("keep_text = true");
+    j.run().await.unwrap();
+    let kept = j.read("o");
+    assert_eq!(kept, "id,a,b,n\n1,[ a ],false,5\n2,[NULL],false,\n3,[null],false,\n4,[],true,\n5,[],true,6\n6,[  ],false,7\n");
+}
+
+/// A double comes back from every kind of file as the same number.
+#[tokio::test]
+async fn doubles_go_through_every_kind_of_file() {
+    let rows = "id,rate\n1,0.1\n2,-1.5e-10\n3,\n4,0.30000000000000004\n5,1e300\n";
+    let j = Job::new().csv("s", "id = \"int\"\nrate = \"double?\"", rows);
+    let to = |name: &str| j.path().join(name).display().to_string().replace('\\', "/");
+    let files = [to("o.parquet"), to("o.json"), to("o.xml"), to("o.xlsx")];
+    let (mut j, mut back) = (j.out("csv", "s"), Job::new());
+    for (i, f) in files.iter().enumerate() {
+        j = j.node(&format!("w{i}"), "sink.file", &format!("input = \"s\"\nuri = \"{f}\""));
+        let columns = if f.ends_with("parquet") { "schema" } else { "columns" };
+        let more = if f.ends_with("xml") { "rows = \"rows/row\"\n" } else { "" };
+        back = back.node(&format!("r{i}"), "source.file", &format!("uri = \"{f}\"\n{more}[{columns}]\nid = \"int\"\nrate = \"double?\"")).out(&format!("o{i}"), &format!("r{i}"));
+    }
+    j.run().await.unwrap();
+    let want = "id,rate\n1,0.1\n2,-1.5e-10\n3,\n4,0.30000000000000004\n5,1e300\n";
+    assert_eq!(j.read("csv"), want);
+    back.run().await.unwrap();
+    for (i, f) in files.iter().enumerate() {
+        assert_eq!(back.read(&format!("o{i}")), want, "{f}");
+    }
+    // A Parquet file of doubles is no file of amounts, and one of whole numbers may be read as doubles only if they are short.
+    let read = |column: &str| Job::new().node("s", "source.file", &format!("uri = \"{}\"\n[schema]\n{column}", files[0])).out("o", "s");
+    let e = read("rate = \"decimal(18, 2)?\"").error().await;
+    assert!(e.contains("column 'rate' is double") && e.contains("write double for a rate"), "{e}");
+    let e = read("id = \"double\"").error().await;
+    assert!(e.contains("column 'id' is int, not double"), "{e}");
 }

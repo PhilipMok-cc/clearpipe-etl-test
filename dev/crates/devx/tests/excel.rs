@@ -11,7 +11,7 @@ const COLUMNS: &str = "id = \"string! at 編號\"\namt = \"decimal(9, 2) at 金�
 
 fn report(settings: &str, columns: &str) -> Job {
     Job::new()
-        .node("s", "source.file", &format!("uri = \"{REPORT}\"\n{settings}\n[columns]\n{columns}"))
+        .node("s", "source.file", &format!("uri = '{REPORT}'\n{settings}\n[columns]\n{columns}"))
         .out("w", "s")
 }
 
@@ -188,4 +188,89 @@ fn personal_data_on_a_further_sheet_is_known() {
     j = j.node("x", "sink.file", "input = \"s\"\nuri = \"out.xlsx\"\n[more_sheets]\nWho = \"who\"");
     let (ir, _) = j.build().unwrap();
     assert!(ir::analyze_pii_lineage(&ir).columns_for("x").contains("name"));
+}
+
+/// A book with these sheets of plain cells; a cell that is a number is one in the file.
+fn plain_book(sheets: &[(&str, &[&[&str]])]) -> (tempfile::TempDir, String) {
+    let t = tempfile::tempdir().unwrap();
+    let mut b = rust_xlsxwriter::Workbook::new();
+    for (name, rows) in sheets {
+        let page = b.add_worksheet().set_name(*name).unwrap();
+        for (r, row) in rows.iter().enumerate() {
+            for (c, text) in row.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
+                match text.parse::<f64>() {
+                    Ok(n) => page.write_number(r as u32, c as u16, n).unwrap(),
+                    Err(_) => page.write_string(r as u32, c as u16, *text).unwrap(),
+                };
+            }
+        }
+    }
+    let file = t.path().join("book.xlsx");
+    b.save(&file).unwrap();
+    let uri = file.display().to_string().replace('\\', "/");
+    (t, uri)
+}
+
+fn read_book(uri: &str, settings: &str, columns: &str) -> Job {
+    Job::new().node("s", "source.file", &format!("uri = \"{uri}\"\n{settings}\n[columns]\n{columns}")).out("w", "s")
+}
+
+#[tokio::test]
+async fn sheets_of_one_kind_become_one_table() {
+    let (_t, uri) = plain_book(&[
+        ("Notes", &[&["read me"]]),
+        ("2026-01", &[&["amt", "id"], &["1.5", "a"], &["2", "b"]]),
+        ("2026-02", &[&["id", "x", "amt"], &["c", "?", "3"], &["d", "?", "bad"]]),
+        ("2026-03", &[]),
+    ]);
+    let columns = "id = \"string\"\namt = \"decimal(9, 2)\"";
+    let reject = "on_parse_error = { route_to = \"reject\" }";
+    let j = read_book(&uri, &format!("sheet = \"2026-*\"\n{reject}"), columns).out("bad", "s.reject");
+    let done = j.run().await.unwrap();
+    assert_eq!(j.read("w"), "id,amt,_source_sheet,_source_file,_source_row\na,1.50,2026-01,book.xlsx,2\nb,2.00,2026-01,book.xlsx,3\nc,3.00,2026-02,book.xlsx,2\n");
+    assert!(j.read("bad").contains("book.xlsx [2026-02],3"), "{}", j.read("bad"));
+    assert!(done.warnings.iter().any(|w| w.contains("book.xlsx [2026-03]") && w.contains("left out")), "{:?}", done.warnings);
+
+    // The order is the one of the list, and the name can be used like any column.
+    let j = read_book(&uri, "sheet = [\"2026-02\", \"2026-01\"]", "id = \"string\"").node("m", "transform.sql", "sql = \"SELECT _source_sheet || id AS k FROM s\"\n[inputs]\ns = \"s\"").out("k", "m");
+    j.run().await.unwrap();
+    assert_eq!(j.read("w"), "id,_source_sheet\nc,2026-02\nd,2026-02\na,2026-01\nb,2026-01\n");
+    assert!(j.read("k").contains("2026-02c"));
+
+    for (sheet, why) in [
+        ("\"*\"", "sheet 'Notes': row 1 has no header 'id'; it has: read me"),
+        ("\"2025-*\"", "there is no sheet '2025-*'; the file has: Notes, 2026-01"),
+        ("[\"2026-01\", \"x\"]", "there is no sheet 'x'"),
+        ("[\"2026-03\"]", "has nothing in this range"),
+        ("[\"a\", \"a\"]", "a"),
+        ("[]", "a list of names"),
+        ("3", "a list of names"),
+    ] {
+        let e = read_book(&uri, &format!("sheet = {sheet}"), columns).error().await;
+        assert!(e.contains(why), "{sheet}: {e}");
+    }
+    let e = read_book(&uri, "sheet = \"*\"", "_source_sheet = \"string\"").error().await;
+    assert!(e.contains("_source_sheet"), "{e}");
+}
+
+#[tokio::test]
+async fn a_table_on_its_side_is_read_by_columns() {
+    let (_t, uri) = plain_book(&[
+        ("Branches", &[&["Branches of the bank"], &["", "branch no", "001", "002", "", "003"], &["", "name", "Central", "Mong Kok"], &["", "staff", "12", "8", "", "many"], &["", "total", "20"]]),
+        ("Old", &[&["branch no", "7"], &["staff", "1"]]),
+    ]);
+    let columns = "no = \"string at branch no\"\nname = \"string?\"\nstaff = \"int\"";
+    let j = read_book(&uri, "sheet = \"Branches\"\nheader = \"left\"\nrange = \"B2:F4\"\non_parse_error = { route_to = \"reject\" }", columns).out("bad", "s.reject");
+    j.run().await.unwrap();
+    assert_eq!(j.read("w"), "no,name,staff,_source_file,_source_row\n1,Central,12,book.xlsx,3\n2,Mong Kok,8,book.xlsx,4\n");
+    let bad = j.read("bad");
+    assert!(bad.contains("(column F)") && bad.contains("2=3 | 4=many"), "{bad}");
+
+    let j = read_book(&uri, "sheet = [\"Old\", \"Branches\"]\nheader = \"left\"\nrange = \"A1:D9\"", "staff = \"int\"");
+    let e = j.error().await;
+    assert!(e.contains("sheet 'Branches': column A has no header 'staff'; it has: Branches of the bank"), "{e}");
+    let e = read_book(&uri, "sheet = \"Old\"\nheader = \"left\"\nhas_header = false", "staff = \"int\"").error().await;
+    assert!(e.contains("does not go with has_header"), "{e}");
+    let e = read_book(&uri, "sheet = \"Old\"\nheader = \"right\"", "staff = \"int\"").error().await;
+    assert!(e.contains("header"), "{e}");
 }

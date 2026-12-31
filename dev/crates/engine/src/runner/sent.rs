@@ -159,7 +159,8 @@ impl Ledger {
         // less, so nothing is lost without it.
         let whole = text.rfind('\n').map_or(0, |i| i + 1);
         if whole < text.len() {
-            log.set_len(whole as u64)?;
+            // Windows does not let a file that is open for appending be made shorter.
+            File::options().write(true).open(path)?.set_len(whole as u64)?;
             log.seek(std::io::SeekFrom::End(0))?;
             text.truncate(whole);
         }
@@ -232,6 +233,19 @@ fn last_lines(dir: &Path) -> Result<Vec<Line>> {
     Ok(all)
 }
 
+/// Whether a run holds the lock. One that has just ended can seem to hold it for a few milliseconds
+/// more: a program that this one was starting at that moment has a copy of all open files until it
+/// really begins.
+fn is_held(lock: impl Fn() -> Result<(), fs::TryLockError>) -> bool {
+    for _ in 0..20 {
+        match lock() {
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            other => return other.is_err(),
+        }
+    }
+    true
+}
+
 /// What was sent from this environment, for each service.
 pub fn list_sent(state_dir: &Path) -> Result<Vec<SentTo>> {
     let mut out = Vec::new();
@@ -245,7 +259,7 @@ pub fn list_sent(state_dir: &Path) -> Result<Vec<SentTo>> {
         };
         let unknown = of(State::Unknown);
         // Asked only when it matters. A run that starts at this moment tries again.
-        let busy = !unknown.is_empty() && File::open(dir.join(".lock")).is_ok_and(|f| matches!(f.try_lock_shared(), Err(fs::TryLockError::WouldBlock)));
+        let busy = !unknown.is_empty() && File::open(dir.join(".lock")).is_ok_and(|f| is_held(|| f.try_lock_shared()));
         out.push(SentTo {
             busy,
             name: dir.file_name().unwrap_or_default().to_string_lossy().to_string(),
@@ -267,8 +281,9 @@ pub fn settle_sent(state_dir: &Path, name: &str, row: SentAs, arrived: bool, by:
         let known: Vec<String> = list_sent(state_dir)?.into_iter().map(|s| s.name).collect();
         bail!("nothing was sent to '{name}' from this environment; there is: [{}]", known.join(", "));
     }
-    let lock = File::options().create(true).append(true).open(dir.join(".lock"))?;
-    if lock.try_lock().is_err() {
+    // Not append: Windows only locks a file that is open for writing anywhere in it.
+    let lock = File::options().create(true).truncate(false).write(true).open(dir.join(".lock"))?;
+    if is_held(|| lock.try_lock()) {
         bail!("SEND_BUSY: a run is sending to '{name}' now; wait until it has ended");
     }
     let mut rows: Vec<Line> = last_lines(&dir)?.into_iter().filter(|l| match row {
@@ -320,6 +335,23 @@ mod tests {
         settle_sent(dir.path(), &to.name(), SentAs::Number("n2"), true, "amy").unwrap();
         assert!(settle_sent(dir.path(), &to.name(), SentAs::Key("T9"), true, "").is_err());
         assert_eq!(list_sent(dir.path()).unwrap()[0].sent, 2);
+    }
+
+    #[test]
+    fn a_lock_that_is_let_go_in_a_moment_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let to = Service { connection: "core/x".into(), uri: "/pay".into(), soap: String::new() };
+        let mut l = Ledger::open(dir.path(), &to).unwrap();
+        l.note("n1", "T1", "v", State::Unknown, "r1", "").unwrap();
+        drop(l);
+        let lock = File::create(dir.path().join("sent").join(to.name()).join(".lock")).unwrap();
+        lock.lock().unwrap();
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            drop(lock);
+        });
+        settle_sent(dir.path(), &to.name(), SentAs::Key("T1"), true, "").unwrap();
+        held.join().unwrap();
     }
 
     #[test]

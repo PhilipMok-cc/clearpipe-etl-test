@@ -33,6 +33,12 @@ pub enum Command {
         #[arg(value_name = "SERVICE")]
         id: String,
     },
+    /// Have a service that is on use the design as it is now. Outside dev it keeps the one it has until this is given
+    Use {
+        /// Id of the service
+        #[arg(value_name = "SERVICE")]
+        id: String,
+    },
     /// Try it once on this machine; it need not be on, and no key is needed. A service with sink.db really writes
     Call {
         /// Id of the service
@@ -71,6 +77,7 @@ pub enum Command {
 
 fn state(r: &view::Row) -> &'static str {
     match r.state.as_str() {
+        "ready" if r.changed => "running an earlier design; to use the new one: clearpipe service use",
         "ready" if r.message.is_empty() => "running",
         "ready" => "running, but cannot update",
         "loading" => "loading",
@@ -159,6 +166,11 @@ pub async fn run(root: &Path, command: Command) -> Result<bool> {
             if let Some(k) = missing_keys(&def::load(root, &id)?).filter(|_| !alive) {
                 println!("Note: in this terminal, {k}. The environment that runs the Master needs it too");
             }
+            Ok(true)
+        }
+        Command::Use { id } => {
+            view::use_new(root, &id)?;
+            println!("{id} takes the design as it is now. Calls in hand are finished with the earlier one");
             Ok(true)
         }
         Command::Off { id } => {

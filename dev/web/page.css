@@ -154,3 +154,8 @@
 /* An expression is read as a whole, not letter by letter. */
 .dict td:has(> div[title]) { min-width: 260px; }
 .dict td:has(> div[title]) code { overflow-wrap: break-word; }
+.page .secret { margin: 0 0 14px; white-space: normal; }
+.page .secret p { margin: 0 0 8px; }
+.page .secret .row { margin-bottom: 8px; }
+.page .secret input { flex: 0 1 280px; }
+.page .secret .err:empty { display: none; }

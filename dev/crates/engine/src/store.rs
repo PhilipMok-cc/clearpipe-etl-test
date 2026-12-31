@@ -6,9 +6,9 @@
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
@@ -33,7 +33,8 @@ use crate::progress::Progress;
 /// Larger batches are cut up, because readers hold at least one batch per thread.
 pub const MAX_BATCH_ROWS: usize = 8192;
 
-const TEMP_PREFIXES: [&str; 4] = [
+const TEMP_PREFIXES: [&str; 5] = [
+    "clearpipe-look-",
     "clearpipe-spill-",
     "clearpipe-in-",
     "clearpipe-out-",
@@ -50,7 +51,11 @@ pub(crate) struct Temporary {
 
 impl Temporary {
     pub(crate) fn new(prefix: &str) -> std::io::Result<Self> {
-        let dir = tempfile::Builder::new().prefix(prefix).tempdir()?;
+        Self::new_in(&std::env::temp_dir(), prefix)
+    }
+
+    pub(crate) fn new_in(folder: &std::path::Path, prefix: &str) -> std::io::Result<Self> {
+        let dir = tempfile::Builder::new().prefix(prefix).tempdir_in(folder)?;
         let _owner = operators::owner::own(dir.path());
         Ok(Self { _owner, dir })
     }
@@ -92,6 +97,18 @@ struct StoreInner {
     spilled: AtomicUsize,
     next_file: AtomicUsize,
     progress: Arc<Progress>,
+    limit: Option<Limit>,
+}
+
+/// Rows after which a stage is not read any further.
+#[derive(Debug)]
+struct Limit {
+    most: u64,
+    /// The rows until then.
+    kept: Mutex<Option<StageData>>,
+    /// Rows that could not be read. They have a writer of their own, which is lost when the reading
+    /// is cut short.
+    bad: Mutex<Vec<RecordBatch>>,
 }
 
 impl StageStore {
@@ -113,8 +130,31 @@ impl StageStore {
                 spilled: AtomicUsize::new(0),
                 next_file: AtomicUsize::new(0),
                 progress,
+                limit: None,
             }),
         })
+    }
+
+    /// Stop every writer after this many rows. It fails then; what it had is in [`Self::cut_short`].
+    /// Only for a store that nobody uses yet.
+    pub fn at_most(mut self, most: u64) -> Self {
+        if let Some(s) = Arc::get_mut(&mut self.inner) {
+            s.limit = Some(Limit { most, kept: Mutex::default(), bad: Mutex::default() });
+        }
+        self
+    }
+
+    pub fn is_cut_short(&self) -> bool {
+        self.inner.limit.as_ref().is_some_and(|l| l.kept.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+    }
+
+    pub fn cut_short(&self) -> Option<StageData> {
+        self.inner.limit.as_ref()?.kept.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// The rows that could not be read before the reading was cut short.
+    pub fn bad_rows(&self) -> Vec<RecordBatch> {
+        self.inner.limit.as_ref().map(|l| l.bad.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap_or_default()
     }
 
     pub fn budget(&self) -> usize {
@@ -292,6 +332,30 @@ impl StageWriter {
             RecordBatch::try_new(schema.clone(), batch.columns().to_vec())
                 .context("stage produced batches with different schemas")?
         };
+        let store = self.store.clone();
+        let (batch, last) = match &store.limit {
+            Some(l) if batch.schema().index_of("_reject_reason").is_ok() => {
+                let mut bad = l.bad.lock().unwrap_or_else(|e| e.into_inner());
+                // Enough to say what is wrong.
+                if bad.iter().map(|b| b.num_rows()).sum::<usize>() < 100_000 {
+                    bad.push(batch.clone());
+                }
+                (batch, false)
+            }
+            Some(l) if self.rows + batch.num_rows() as u64 > l.most => (batch.slice(0, (l.most - self.rows) as usize), true),
+            _ => (batch, false),
+        };
+        self.write(batch)?;
+        if let (true, Some(l)) = (last, &store.limit) {
+            let whole = std::mem::replace(self, StageStore { inner: store.clone() }.writer());
+            *l.kept.lock().unwrap_or_else(|e| e.into_inner()) = Some(whole.finish()?);
+            bail!("enough rows were read");
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, batch: RecordBatch) -> Result<()> {
+        let schema = batch.schema();
         self.rows += batch.num_rows() as u64;
         // Rows sorted into hash partitions are written once more later; count them then.
         self.store.progress.add_rows(if self.memory.disabled { 0 } else { batch.num_rows() as u64 })?;
@@ -523,7 +587,7 @@ impl TableProvider for SpilledTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {

@@ -35,16 +35,18 @@
   const DELIMITERS = [["", tx`Comma ,`], ["\t", "Tab"], ["|", tx`Bar |`], [";", tx`Semicolon ;`]];
   const ASIAN = [["big5", "Big5"], ["big5-hkscs", tx`Big5 (with Hong Kong characters)`], ["shift_jis", "Shift-JIS"], ["euc-jp", "EUC-JP"], ["gb18030", tx`GB18030 / GBK`]];
   const HOST = [["cp037", tx`Mainframe EBCDIC (cp037, Chinese as cp937)`], ["cp937", tx`Mainframe Traditional Chinese cp937`], ["cp1371", tx`Mainframe Traditional Chinese cp1371 (with €)`], ["cp935", tx`Mainframe Simplified Chinese cp935`], ["cp1388", tx`Mainframe Simplified Chinese cp1388 (with € and GB18030)`], ["cp939", tx`Mainframe Japanese cp939`], ["cp1399", tx`Mainframe Japanese cp1399 (with €)`], ["cp930", tx`Mainframe Japanese cp930 (katakana)`], ["cp1390", tx`Mainframe Japanese cp1390 (katakana, with €)`], ["cp933", tx`Mainframe Korean cp933`], ["cp1364", tx`Mainframe Korean cp1364`], ["cp1140", tx`Mainframe EBCDIC with € (cp1140)`]];
-  const TYPES = tx`One column on each line, e.g. amt = decimal(18, 2). Types: string, int, decimal, date, timestamp, boolean. Add ! when it cannot be empty`;
+  const TYPES = tx`One column on each line, e.g. amt = decimal(18, 2). Types: string, int, decimal, double, date, timestamp, boolean. Add ! when it cannot be empty`;
   const FIXED = tx`One column on each line, from left to right, e.g. id = string(10), amt = decimal(9, 2), fee = packed(7, 2), name = graphic(10), d = date(yyyyMMdd). Add ? when it may be empty`;
   const EXCEL = tx`One column on each line, e.g. amt = decimal(18, 2) at Amount. After at is the heading (or a letter such as C when there are no headings); without it, the heading is the name`;
   const EXCEL_FILES = /\.(xlsx|xlsm|xlsb|xls|ods)$/i;
   const TREE = tx`One column on each line, e.g. amt = decimal(18, 2) at total/amount. Without at, the value of the same name is taken`;
+  let ruleFiles = [];
   const fileForm = (reading) => {
     const named = (v) => v["@place"] === "dataset";
     const format = (v) => (named(v) && "parquet") || v.format || (EXCEL_FILES.test((v.uri || "").trim()) && "excel") || FORMATS.map(([f]) => f).find((f) => f !== "fixed" && (v.uri || "").trim().toLowerCase().replace(/\.gz$/, "").endsWith(`.${f}`)) || "";
     // A format file says all about the content, so only the settings about the file remain.
-    const described = (v) => (v.format_file || "").trim() !== "";
+    // Rules only clean and check, so the content is still described here.
+    const described = (v) => (v.format_file || "").trim() !== "" && !ruleFiles.includes(v.format_file.trim());
     const remote = (v) => (v.connection || "").trim() !== "";
     // Each row goes into a request, so nothing about a file is asked.
     const sends = (v) => !reading && remote(v) && !named(v) && (v.body || "").trim() !== "";
@@ -71,24 +73,28 @@
         { key: "keys", needed: true, label: tx`Columns that tell a row from all others`, kind: "columns", from: "input", hint: tx`A row that was sent is never sent again, also when the pipeline is run again`, when: sends },
         { key: "soap", optional: true, label: tx`SOAPAction (SOAP services only)`, kind: "text", hint: tx`From the description of the service (WSDL). The envelope is then added by itself. When a whole envelope is pasted above, this can stay empty`, when: (v) => sends(v) && v.body.trim().startsWith("<") },
       ]),
-      { key: "format_file", optional: true, label: tx`Format file (optional)`, kind: "text", options: "formats", redraw: true, hint: reading ? tx`e.g. formats/cust.format.md. Columns, cleaning and checks are all in that file` : tx`Can be used for a fixed-width file, e.g. formats/cust.format.md. Columns and encoding are in that file`, when: (v) => !named(v) && !sends(v) && (reading || described(v) || ["", "fixed"].includes(format(v))) },
+      { key: "format_file", optional: true, label: tx`Format file (optional)`, kind: "text", options: "formats", redraw: true, hint: reading ? tx`e.g. formats/cust.format.md. Columns, cleaning and checks are all in that file. For Excel, JSON, XML and Parquet it has only cleaning and checks` : tx`Can be used for a fixed-width file, e.g. formats/cust.format.md. Columns and encoding are in that file`, when: (v) => !named(v) && !sends(v) && (reading || described(v) || ["", "fixed"].includes(format(v))) },
       { key: "format", label: tx`Format`, kind: "choice", default: "", when: (v) => !described(v) && !named(v) && !sends(v), options: [["", tx`By the name of the file (.csv, .json, .xml, .parquet, .xlsx)`], ...FORMATS] },
       ...layout,
       ...(reading ? [
         { key: "schema", label: tx`Columns (optional)`, kind: "pairs", hint: TYPES, when: (v) => on("csv", "parquet")(v) && (!named(v) || v.schema.trim()) },
         { key: "rows", optional: true, label: tx`Each item of which level is a row`, kind: "text", hint: (v) => (described(v) ? tx`A column with list(…) in the format file, e.g. items: each item becomes a row. When empty, each record is a row and items is JSON` : tx`e.g. data/orders. In XML start from the outermost level; in JSON leave it empty for the outermost`), when: (v) => described(v) || on("json", "xml")(v) },
       ] : []),
-      { key: "sheet", optional: true, label: tx`Sheet (optional)`, kind: "text", hint: reading ? tx`Not needed when the file has only one sheet` : tx`Sheet1 when empty`, when: on("excel") },
+      reading
+        ? { key: "sheet", optional: true, label: tx`Sheets (optional)`, kind: "sheets", hint: tx`One name on each line; not needed when the file has only one sheet. Several sheets become one table, with the name of the sheet in _source_sheet. * stands for any text: * is every sheet, 2026-* those of one year`, when: on("excel") }
+        : { key: "sheet", optional: true, label: tx`Sheet (optional)`, kind: "text", hint: tx`Sheet1 when empty`, when: on("excel") },
       ...(reading ? [] : [{ key: "more_sheets", label: tx`More sheets (optional)`, kind: "pairs", hint: tx`One on each line: the name of the sheet = the step that its rows come from, e.g. Details = orders. The sheet above has the rows of the line on the canvas`, when: on("excel") }]),
       ...(reading ? [{ key: "range", optional: true, label: tx`Range (optional)`, kind: "text", hint: tx`e.g. B4:F: headings on row 4, columns B to F, down to the last row`, when: on("excel") }] : []),
       { key: "delimiter", label: tx`Separator`, kind: "choice", default: "", options: DELIMITERS, when: (v) => on("csv")(v) },
-      { key: "has_header", label: tx`The first line has the column names`, kind: "bool", default: true, when: on("csv", "excel") },
+      ...(reading ? [{ key: "header", label: tx`Where the names of the columns are`, kind: "choice", default: "", options: [["", tx`At the top; each row is a record`], ["left", tx`At the left; each column is a record`]], redraw: true, when: on("excel") }] : []),
+      { key: "has_header", label: tx`The first line has the column names`, kind: "bool", default: true, when: (v) => on("csv", "excel")(v) && !(reading && on("excel")(v) && v.header === "left") },
       {
         key: "encoding", label: tx`Encoding`, kind: "choice", default: "", when: reading ? on("csv", "fixed", "json", "xml") : on("csv", "fixed"),
         options: (v) => on("fixed")(v)
           ? [["", reading ? tx`Automatic (mainframe or ASCII; mainframe Chinese as cp937)` : "ASCII"], ["ascii", "ASCII"], ["utf-8", "UTF-8"], ...ASIAN, ...HOST]
           : [["", reading && !on("csv")(v) ? tx`Automatic` : "UTF-8"], ...(reading ? [] : [["utf-8-bom", tx`UTF-8 (to open in Excel)`]]), ...ASIAN],
       },
+      ...(reading ? [{ key: "keep_text", label: tx`Keep text exactly as it is written`, kind: "bool", hint: tx`Spaces around a text stay, and the word NULL is a text. When off, both are taken away`, when: on("csv"), more: true }] : []),
       { key: "record_end", label: tx`Between records`, kind: "choice", default: "", when: on("fixed"), options: [["", reading ? tx`Automatic` : tx`Automatic (new lines for text, nothing for mainframe files)`], ["newline", tx`New line`], ...(reading ? [] : [["crlf", tx`Windows new line`]]), ["none", tx`Nothing`], ["length", tx`A length before each record (mainframe VB file)`]] },
       { key: "record_length", label: N.recordLength, kind: "number", hint: N.recordLengthHint, when: on("fixed"), more: true },
       ...(reading ? [] : [
@@ -122,6 +128,7 @@
   };
 
   const from = (...kinds) => (v) => kinds.includes(v.from);
+  const ruled = (key) => (v, node) => node.config?.[key] !== undefined;
   const kindOf = (kind) => (v) => (v.format || "csv") === kind;
   const DELIMITERS_EN = [["", N.comma], ["\t", "Tab"], ["|", "|"], [";", ";"]];
   const FORMS = {
@@ -130,9 +137,10 @@
     "source.db": [
       connection,
       { key: "table", label: tx`Table`, kind: "text", choose: true, hint: tx`e.g. public.customer. Leave empty to write your own SQL`, unless: "sql" },
-      { key: "sql", label: tx`Or an SQL query`, kind: "area", hint: tx`Parameters such as $biz_date can be used`, unless: "table" },
+      { key: "sql", label: tx`Or an SQL query`, kind: "area", hint: tx`Values as $biz_date. Names, such as a schema that differs between dev and prod, as \${env.schema}`, unless: "table" },
       { key: "pre_sql", label: tx`SQL to run before reading (optional)`, kind: "statements", hint: tx`For example to make a temporary table. Undone when the pipeline fails` },
       { key: "post_sql", label: tx`SQL to run after everything is written (optional)`, kind: "statements", hint: tx`For example to mark rows as handled. Not run when the pipeline fails` },
+      { key: "format_file", optional: true, label: N.rulesFile, kind: "text", options: "rules", hint: N.rulesFileHint, more: true },
       { key: "schema", label: tx`Columns (optional)`, kind: "pairs", hint: TYPES, more: true },
       ...before(false, false),
     ],
@@ -198,9 +206,10 @@
     ],
     "sink.db": [
       connection,
-      { key: "table", label: tx`Table`, kind: "text", choose: true, hint: tx`e.g. public.fact_txn. \${param.name} can be used` },
-      { key: "mode", label: tx`How to write`, kind: "choice", default: "insert", options: [["insert", tx`Add rows`], ["truncate", tx`Empty the table, then load`], ["replace", tx`Replace the same range (such as one day)`], ["merge", tx`Merge by key (change when found, add when not)`]], hint: tx`The way to load is chosen by the table, and shown after the run` },
-      { key: "keys", label: tx`Columns of the key or range`, kind: "columns", from: "input", hint: (v) => (v.mode === "replace" ? tx`The range that the input covers, e.g. biz_date. With one file for each region, also choose region` : tx`The key of the table when none is chosen`), when: (v) => ["merge", "replace"].includes(v.mode) },
+      { key: "table", label: tx`Table`, kind: "text", choose: true, hint: tx`e.g. public.fact_txn. \${param.name} and \${env.name} can be used` },
+      { key: "mode", label: tx`How to write`, kind: "choice", default: "insert", options: [["insert", tx`Add rows`], ["truncate", tx`Empty the table, then load`], ["replace", tx`Replace the same range (such as one day)`], ["merge", tx`Merge by key (change when found, add when not)`], ["update", tx`Only change rows that are there, add none`]], hint: tx`The way to load is chosen by the table, and shown after the run` },
+      { key: "keys", label: tx`Columns of the key or range`, kind: "columns", from: "input", hint: (v) => (v.mode === "replace" ? tx`The range that the input covers, e.g. biz_date. With one file for each region, also choose region` : tx`The key of the table when none is chosen`), when: (v) => ["merge", "update", "replace"].includes(v.mode) },
+      { key: "on_miss", label: tx`When the table does not have the row`, kind: "choice", default: "fail_job", options: [["fail_job", tx`Stop; nothing is changed`], ["ignore", tx`Leave it out, with a warning that says how many`]], when: (v) => v.mode === "update" },
       { key: "delete_when", optional: true, label: tx`Rows to delete in the table (optional)`, kind: "text", hint: tx`e.g. change_type = 'delete'. These rows are deleted by key, the rest are merged as usual`, when: (v) => v.mode === "merge" },
       { key: "pre_sql", label: tx`SQL to run before writing (optional)`, kind: "statements", hint: tx`An empty line between statements` },
       { key: "post_sql", label: tx`SQL to run after writing (optional)`, kind: "statements", hint: tx`An empty line between statements` },
@@ -313,17 +322,30 @@
       { key: "parts", label: N.fileParts, kind: "parts", hint: N.filePartsHint, more: true },
       { key: "quote", label: N.quote, kind: "choice", same: "double", default: "", options: [["", '"'], ["single", "'"], ["none", N.noQuote]], when: kindOf("csv"), more: true },
       { key: "skip_lines", label: N.skipLines, kind: "number", when: kindOf("csv"), more: true },
+      { key: "keep_text", label: tx`Keep text exactly as it is written`, kind: "bool", hint: tx`Spaces around a text stay, and the word NULL is a text. When off, both are taken away`, when: kindOf("csv"), more: true },
       { key: "record_end", label: N.recordEnd, kind: "choice", default: "", options: [["", N.auto], ["newline", N.newLine], ["none", N.nothing]], when: kindOf("fixed"), more: true },
       { key: "record_length", label: N.recordLength, kind: "number", when: kindOf("fixed"), more: true },
       { key: "record_type", optional: true, label: N.recordType, kind: "text", hint: N.recordTypeAt, more: true },
       { key: "records", label: N.records, kind: "tables", named: N.name, ordered: true, add: N.addRecord, hint: N.recordsHint, more: true, cols: [{ key: "when", label: N.typeIs, kind: "words", hint: N.typeIsHint }, { key: "check", label: N.recordChecks, kind: "words", hint: N.recordChecksHint }] },
     ],
+    // A file in formats/ that only cleans and checks.
+    rules: [
+      { key: "dataset", needed: true, label: window.TEXT.dataset, kind: "pick", options: "datasets", hint: N.rulesDataset, when: ruled("dataset") },
+      { key: "connection", needed: true, label: N.connection, kind: "text", options: "connections", when: ruled("table") },
+      { key: "table", needed: true, label: tx`Table`, kind: "text", hint: N.rulesTable, when: ruled("table") },
+      { key: "format", label: N.rulesKind, kind: "choice", default: "excel", options: [["excel", "Excel"], ["json", "JSON"], ["xml", "XML"], ["parquet", "Parquet"], ["database", N.rulesQuery]], hint: N.rulesKindHint, when: ruled("format") },
+      { key: "check", label: N.checks, kind: "lines", hint: N.rulesChecksHint },
+      { key: "warn", label: N.warnings, kind: "lines", hint: N.warningsHint },
+    ],
     // The block at the top of the file.
     pipeline: [
+      { key: "unfinished", label: N.unfinished, kind: "lines", hint: N.unfinishedHint, more: true },
       {
         key: "params", label: N.params, kind: "tables", named: N.name, ordered: true, add: N.addParam, hint: N.paramsHint, cols: [
-          { key: "type", label: N.type, kind: "text", list: ["date", "string", "int", "decimal(18, 2)", "boolean", "timestamp"] },
+          { key: "type", label: N.type, kind: "text", list: ["date", "string", "int", "decimal(18, 2)", "double", "boolean", "timestamp"] },
           { key: "default", label: N.defaultValue, kind: "text", hint: N.defaultHint },
+          { key: "from", label: N.fromEarlier, kind: "text", hint: N.fromEarlierHint },
+          { key: "part", label: N.fromPart, kind: "text", hint: N.fromPartHint },
           { key: "required", label: N.required, kind: "bool" },
           { key: "description", label: N.note, kind: "text" },
         ],
@@ -457,7 +479,8 @@
       else if (f.kind === "bool") v[f.key] = raw ?? f.default ?? false;
       else if (f.kind === "pairs") v[f.key] = Object.entries(raw || {}).map(([k, t]) => `${k} = ${t}`).join("\n");
       else if (f.kind === "choice") v[f.key] = raw || f.default;
-      else if (f.kind === "lines") v[f.key] = (raw || []).join("\n");
+      else if (f.kind === "lines") v[f.key] = [].concat(raw ?? []).join("\n");
+      else if (f.kind === "sheets") v[f.key] = [].concat(raw ?? []).join("\n");
       // A list of statements is shown one per paragraph.
       else v[f.key] = Array.isArray(raw) ? raw.join("\n\n") : raw ?? "";
     }
@@ -501,6 +524,9 @@
       else if (f.kind === "statements") {
         const list = x.split(/\n\s*\n/).map((s) => s.trim()).filter(Boolean);
         out[f.key] = list.length ? list : null;
+      } else if (f.kind === "sheets") {
+        const list = x.split("\n").map((s) => s.trim()).filter(Boolean);
+        out[f.key] = list.length > 1 ? list : list[0] ?? null;
       } else if (f.kind === "lines") {
         const list = x.split("\n").filter((s) => s.trim());
         out[f.key] = list.length ? list : null;
@@ -542,41 +568,6 @@
     const said = new Map(before.split("\n").filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")).trim(), l.trim()]));
     return columns.map(([name, type]) => said.get(name) || `${name} = ${type}`).join("\n");
   }
-  /** The tables of a connection, to choose one. `chosen` takes its name and may take time. */
-  function chooseTable(connection, chosen) {
-    const d = document.createElement("dialog");
-    d.className = "cp-ask";
-    d.innerHTML = `<form method="dialog"><h2>${tx`Choose a table`}</h2><p>${esc(connection)}</p><input type="search" placeholder="${tx`Find a table`}" aria-label="${tx`Find a table`}" autocomplete="off" spellcheck="false" />
-      <div class="set-found" role="group" aria-label="${tx`Tables`}"></div><div class="err" role="alert"></div><div class="acts"><button value="cancel">${tx`Cancel`}</button></div></form>`;
-    document.body.append(d);
-    const find = d.querySelector("input"), list = d.querySelector(".set-found"), err = d.querySelector(".err"), note = (text) => { list.innerHTML = `<p>${esc(text)}</p>`; };
-    let all = null, more = false;
-    const MOST = 200;
-    const show = () => {
-      if (!all) return;
-      const words = find.value.trim().toLowerCase(), fits = all.filter((t) => t.name.toLowerCase().includes(words));
-      list.innerHTML = fits.slice(0, MOST).map((t) => `<button type="button" data-table="${esc(t.name)}">${esc(t.name)}${t.view ? ` <small>${tx`view`}</small>` : ""}</button>`).join("")
-        + (fits.length ? "" : `<p>${tx`No table found that this user may see.`}</p>`)
-        + (fits.length > MOST ? `<p>${tx`${fits.length - MOST} more. Type a part of the name.`}</p>` : "")
-        + (more ? `<p>${tx`The database has more tables than can be listed. The name of another can be typed in the settings.`}</p>` : "");
-    };
-    find.addEventListener("input", show);
-    // Enter would close the dialog without a choice.
-    find.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); list.querySelector("[data-table]")?.focus(); } });
-    list.addEventListener("click", async (e) => {
-      const name = e.target.closest("[data-table]")?.dataset.table;
-      if (!name) return;
-      all = null;
-      note(tx`Reading the columns…`);
-      await chosen(name, () => d.open);
-      d.close();
-    });
-    d.addEventListener("close", () => d.remove());
-    note(tx`Asking the database…`);
-    d.showModal();
-    ask("/api/connection/tables", { id: connection }).then((v) => { all = v.tables; more = v.more; show(); }, (e) => { list.innerHTML = ""; err.textContent = e instanceof TypeError ? window.TEXT.offline : e.message; });
-  }
-
   // `columns` are those of the inputs by name; `nth` tells the forms of several inputs apart.
   function html(f, v, node, graph, columns, nth) {
     const cols = (from) => columns[from] || [];
@@ -597,6 +588,7 @@
       case "pairs":
       case "area":
       case "statements":
+      case "sheets":
       case "lines": {
         const sql = isSql(f), lines = x.split("\n").length + 1;
         return wrap(`<textarea data-set="${f.key}" class="set-area${sql ? " set-sql" : ""}" spellcheck="false" rows="${sql ? Math.min(28, Math.max(f.key === "sql" ? 12 : 4, lines)) : Math.min(14, Math.max(4, lines))}">${esc(x)}</textarea>
@@ -723,10 +715,12 @@
   // `readColumns` looks up the columns of the inputs when they are not known yet.
   function mount(box, node, graph, save, readColumns) {
     const config = node.config || {};
+    ruleFiles = graph.rules || [];
     // Columns described by more than a text are edited in the source.
     const form = box.dataset.form || node.stage_type;
     const plain = (f) => f.kind !== "pairs" || Object.values(config[f.key] || {}).every((t) => ["string", "number", "boolean"].includes(typeof t));
-    const fields = FORMS[form].filter(plain);
+    const unfinished = form.includes(".") || form === "subflow" ? [{ key: "unfinished", label: N.unfinished, kind: "lines", hint: N.unfinishedHint, more: true }] : [];
+    const fields = [...FORMS[form], ...unfinished].filter(plain);
     const joined = JOINED[form];
     let open = null;
     const parts = partsOf(fields, config, joined);
@@ -812,7 +806,7 @@
       el.querySelector("[data-choose]")?.addEventListener("click", () => {
         const connection = v.connection.trim();
         if (!connection) return save(null, tx`Choose the connection first`);
-        chooseTable(connection, async (name, waiting) => {
+        window.chooseTable(connection, async (name, waiting) => {
           const same = name === v[f.key].trim();
           let said = "", lines = null;
           if (fields.some((o) => o.key === "schema")) {

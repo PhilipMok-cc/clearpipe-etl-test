@@ -88,3 +88,14 @@ clearpipe verify-parity --legacy old.csv --candidate new.csv --keys txn_id
 ```
 
 `PARITY PASS` means they are the same. Allowed error for amount: `--tolerance 0.01`.
+
+Columns are matched by name; case and order do not matter. Leave out columns such as the time of loading with `--skip load_time`. `missing in candidate` lists the columns that match nothing, and with any of them the result is never `PASS`; ask the user which column belongs to which, do not guess.
+
+When they differ, look at `Kinds of difference` first: differences of the same kind (only leading zeros, plus and minus reversed, 0.01 apart, only the old side has the row, and so on) are together, most rows first.
+
+- `all have src = 'CORE2'` is what these rows share; look first at the step that handles this value. When nothing is written, nothing was found: do not guess.
+- `changes the total of …` is how much this kind changes a total. All kinds together make the whole difference of the total (without the small differences that `--tolerance` allowed).
+- A row with differences in two columns counts in both kinds.
+- Name columns with personal data with `--pii-cols`; otherwise the examples show the real values.
+
+Do not raise `--tolerance` to make the result pass; whether a difference is acceptable is for the user to decide.

@@ -21,12 +21,13 @@ use serde_json::json;
 use crate::alert;
 use crate::arrivals::{Answer, Arrivals};
 use crate::claim::{Claim, Taken};
+use crate::cluster::{self, Need};
 use crate::def::{self, base_id, parse_span, split_call, Job, Param, Schedule};
-use crate::fleet::{Errand, Fleet, Wish, LOST};
+use crate::fleet::{Duty, Errand, Fleet, Place, Wish, LOST};
 use crate::program::{Apart, Order};
 use crate::project::{secret_env, Issue, Project, Run};
 use crate::run_if;
-use crate::runner::{finished, Call, Class, LocalRunner, Outcome, Runner, Script, Task, Work};
+use crate::runner::{finished, Call, Class, LocalRunner, Outcome, Runner, Script, Task, Usage, Work};
 use crate::state::{self, Batch, JobRow, Step};
 use crate::when::Slot;
 use connectors::remote::Remote;
@@ -65,6 +66,12 @@ struct Room {
     /// The number of jobs on each machine.
     busy: HashMap<String, usize>,
     shares: HashSet<String>,
+    /// What jobs need that wait for a Worker, and the Workers whose files are still needed: only when
+    /// Kubernetes opens Workers.
+    wants: Vec<Need>,
+    homes: HashSet<String>,
+    /// The reason is the same for every job that waits; once is enough.
+    told: bool,
 }
 
 type Compared = ((u64, chrono::DateTime<chrono::FixedOffset>, bool), String);
@@ -88,6 +95,10 @@ pub struct Scheduler {
     stop: AtomicBool,
     /// Other machines, once this is the master and accepts them.
     fleet: OnceLock<Arc<Fleet>>,
+    /// Set when Kubernetes opens Workers for this master.
+    cluster: OnceLock<cluster::Settings>,
+    /// How large a Worker a job needs, by batch, job and attempt, and the size of its files in MB.
+    needs: Mutex<HashMap<(i64, String, i64), (Need, u64)>>,
     /// Work in progress, by batch, job and attempt.
     live: Mutex<HashMap<(i64, String, i64), Hand>>,
     progress_at: Mutex<Option<Instant>>,
@@ -98,6 +109,13 @@ pub struct Scheduler {
 
 pub(crate) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+impl Project {
+    /// The same as `Scheduler::check_alone`, without opening the state file.
+    pub fn check_alone(&self) -> Result<()> {
+        Claim::check(&self.root, &self.settings.state_file)
+    }
 }
 
 impl Scheduler {
@@ -129,6 +147,8 @@ impl Scheduler {
             lock: Mutex::new(None),
             stop: AtomicBool::new(false),
             fleet: OnceLock::new(),
+            cluster: OnceLock::new(),
+            needs: Mutex::default(),
             live: Mutex::default(),
             progress_at: Mutex::default(),
             sending: Mutex::default(),
@@ -251,10 +271,15 @@ impl Scheduler {
         Ok(true)
     }
 
+    /// Whether this is the master now, and not one that waits to take over.
+    pub fn in_charge(&self) -> bool {
+        self.lock.lock().expect("no panic while held").is_some()
+    }
+
     /// An error when a master with another state file works on this project: what is asked here would
     /// never reach it.
     pub fn check_alone(&self) -> Result<()> {
-        Claim::check(&self.project().root, &self.project().settings.state_file)
+        self.project().check_alone()
     }
 
     /// Settle jobs that were running when the previous master stopped.
@@ -348,12 +373,24 @@ impl Scheduler {
 
     /// Once there can be no other master.
     fn accept_workers(&self) -> Result<()> {
-        let address = &self.project().settings.workers;
-        if address.is_empty() || self.program.get().is_none() || self.fleet.get().is_some() {
+        let project = self.project();
+        let settings = &project.settings;
+        if settings.workers.is_empty() || self.program.get().is_none() || self.fleet.get().is_some() {
             return Ok(());
         }
-        let fleet = Arc::<Fleet>::default();
-        fleet.listen(&self.project().root, address)?;
+        let api = settings.kubernetes.as_ref().and_then(|k| Some((cluster::Api::of_this_pod()?, k)));
+        // On a machine outside Kubernetes the same project runs without Pods.
+        if settings.kubernetes.is_some() && api.is_none() {
+            engine::log!("Scheduler: this is not a Pod in Kubernetes, so no Workers are opened");
+        }
+        let fleet = Arc::new(Fleet::new(settings.master_runs_pipelines.unwrap_or(api.is_none())));
+        // Rows that a master before this one kept for the pages.
+        let _ = std::fs::remove_dir_all(project.root.join(engine::look::SHARED));
+        fleet.listen(&project.root, &settings.workers)?;
+        if let Some((api, k)) = api {
+            cluster::keep(api?, Arc::clone(&fleet), k.clone());
+            let _ = self.cluster.set(k.clone());
+        }
         let _ = self.fleet.set(fleet);
         Ok(())
     }
@@ -418,6 +455,9 @@ impl Scheduler {
             for b in some.into_iter().filter(|b| status != "queued" || b.late_at.is_some()) {
                 self.advance(&tx, &b, now, &mut room, &mut tasks)?;
             }
+        }
+        if let (Some(fleet), Some(_)) = (self.fleet.get(), self.cluster.get()) {
+            fleet.want(room.wants, room.homes);
         }
         tx.commit()?;
         drop(db);
@@ -621,12 +661,17 @@ impl Scheduler {
         let tx = self.tx.lock().expect("no panic while held").clone();
         std::thread::spawn(move || {
             let (batch_id, job_id, attempt) = (t.batch_id, t.job_id.clone(), t.attempt);
+            let live = Arc::clone(&t.live);
             let phase = |p: &str| {
                 let c = db.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = c.execute(
                     "UPDATE jobs SET phase = ?4 WHERE batch_id = ?1 AND job_id = ?2 AND attempt = ?3 AND status = 'run'",
                     params![batch_id, job_id, attempt, p],
                 );
+                // Someone was told that it stops, but `watch` has not passed that on yet.
+                if state::job_by_id(&c, batch_id, &job_id).is_ok_and(|j| j.is_some_and(|j| j.stop && j.attempt == attempt)) {
+                    live.stop();
+                }
             };
             let outcome = runner.run(t, &phase);
             let _ = tx.send(Finished { batch_id, job_id: job_id.clone(), attempt, outcome });
@@ -645,7 +690,7 @@ impl Scheduler {
             // With a problem in the holiday table, nothing is marked as looked at, so nothing is missed.
             let Ok(runs) = self.project().runs(s, from, self.project().today(s, now)) else { continue };
             let mut new = false;
-            for r in runs.iter().filter(|r| r.at <= now && checked.is_none_or(|t| r.at > t)) {
+            for r in runs.iter().filter(|r| !r.by_hand && r.at <= now && checked.is_none_or(|t| r.at > t)) {
                 if state::latest_batch(c, &s.id, r.date, &r.slot)?.is_none() {
                     let by = "Started by itself at its time";
                     match self.project().settle(s, &r.slot, &l.raw) {
@@ -718,6 +763,12 @@ impl Scheduler {
         if !s.needs_previous() {
             return Ok(None);
         }
+        if s.only_by_hand() {
+            // A date that nobody started is not missing; one that was started has to be done.
+            let open = state::latest_batches_in(c, &s.id, &["queued", "running", "failed", "paused"])?;
+            let before = open.into_iter().filter(|b| b.biz_date < d && b.slot == s.slot).next_back();
+            return Ok(before.map(|b| (b.biz_date, b.slot)));
+        }
         let (p, slot) = self.project().previous(s, d)?;
         if s.first().is_some_and(|f| p < f) {
             return Ok(None);
@@ -734,7 +785,7 @@ impl Scheduler {
         Ok(match last {
             Some(b) => !["done", "skipped"].contains(&b.status.as_str()),
             // Nothing before `d` at all: this is where the history begins.
-            None => state::latest_batches(c, &s.id)?.iter().any(|b| b.biz_date < d && b.slot.when == s.slot.when),
+            None => state::ran_before(c, &s.id, &s.slot.when, d)?,
         }
         .then_some((p, slot)))
     }
@@ -784,6 +835,9 @@ impl Scheduler {
         let paused = b.status == "paused";
         let mut rows = state::jobs(c, b.id)?;
         self.skip_branches(c, b, &s, &mut rows, now)?;
+        if self.cluster.get().is_some() {
+            room.homes.extend(self.homes(b, &s, &rows));
+        }
         for mut row in rows.clone() {
             let Some(j) = s.job(&row.job_id) else { continue };
             if b.status == "queued" && !j.backup {
@@ -847,11 +901,12 @@ impl Scheduler {
         }
         let to = match (self.fleet.get(), pipe) {
             (Some(fleet), Some(p)) => {
-                let mut wish = Wish { name: j.worker.clone(), home: None };
+                let mut wish = Wish { name: j.worker.clone(), home: None, need: None };
+                let mut group = vec![(j, &*row)];
                 if p.at_home {
                     let others = |r: &&JobRow| r.job_id != j.id && s.job(&r.job_id).and_then(info).is_some_and(|p| p.at_home);
                     let others: Vec<&JobRow> = rows.iter().filter(others).collect();
-                    let before = |r: &&&JobRow| s.downstream(&r.job_id).contains(&j.id);
+                    let before = |r: &&&JobRow| s.waits_for(&r.job_id).contains(&j.id);
                     if others.iter().filter(before).any(|r| !["done", "skipped"].contains(&r.status.as_str())) {
                         return Ok(false);
                     }
@@ -864,16 +919,43 @@ impl Scheduler {
                         }
                         return Ok(false);
                     }
+                    if self.cluster.get().is_some() && wish.home.is_none() {
+                        // They all go where the first one goes.
+                        group.extend(others.iter().filter_map(|r| Some((s.job(&r.job_id)?, *r))));
+                    }
                 }
-                fleet.choose(&wish, &room.busy, most)
+                if self.cluster.get().is_some() && j.worker.is_none() {
+                    let all = group.iter().map(|(j, r)| self.need(c, b, s, j, r)).collect::<Result<Vec<_>>>()?;
+                    let need = Need { mem_mb: all.iter().map(|n| n.mem_mb).max().unwrap_or(0), cores: all.iter().map(|n| n.cores).max().unwrap_or(0), queries: false };
+                    wish.need = Some(need);
+                    // It ran out of memory there before.
+                    if let Some(home) = wish.home.as_ref().filter(|_| row.mem_mb.is_some()) {
+                        let small = fleet.pod_memory(home).is_some_and(|m| m < need.mem_mb);
+                        if small && room.busy.get(home).copied().unwrap_or(0) == 0 {
+                            fleet.abandon(home);
+                            return Ok(false);
+                        }
+                    }
+                }
+                let to = fleet.choose(&wish, &room.busy, most);
+                if let (None, Some(need), None) = (&to, wish.need, &wish.home) {
+                    room.wants.push(need);
+                }
+                to
             }
             _ => (room.busy.get("").copied().unwrap_or(0) < most).then(String::new),
         };
         let Some(to) = to else {
-            if let Some(name) = j.worker.as_ref().filter(|n| !self.fleet.get().is_some_and(|f| f.knows(n))) {
-                let why = format!("Worker “{name}” to connect");
+            let fleet = self.fleet.get();
+            let why = match &j.worker {
+                Some(name) => (!fleet.is_some_and(|f| f.knows(name))).then(|| format!("Worker “{name}” to connect")),
+                None => fleet.and_then(|f| f.why_not()).map(|why| format!("a Worker: {why}")),
+            };
+            if let Some(why) = why {
                 if row.message.as_ref() != Some(&why) {
-                    state::log(c, b.id, now, &format!("{}: waits for {why}", j.name))?;
+                    if j.worker.is_some() || !std::mem::replace(&mut room.told, true) {
+                        state::log(c, b.id, now, &format!("{}: waits for {why}", j.name))?;
+                    }
                     row.message = Some(why);
                     state::save_job(c, row)?;
                 }
@@ -884,6 +966,55 @@ impl Scheduler {
         room.shares.extend(shares);
         row.worker = to;
         Ok(true)
+    }
+
+    /// How large a Worker the job needs that Kubernetes opens.
+    fn need(&self, c: &Connection, b: &Batch, s: &Schedule, j: &Job, row: &JobRow) -> Result<Need> {
+        let Some(k) = self.cluster.get() else { return Ok(Need::default()) };
+        let key = (b.id, j.id.clone(), row.attempt);
+        if let Some((n, _)) = self.needs().get(&key) {
+            return Ok(*n);
+        }
+        // What cannot be prepared fails when it starts, and says why.
+        let p = self.of(b).prepare(s, j, b.biz_date, &b.manual, row.attempt + 1).ok();
+        let w = p.and_then(|p| Some(engine::weight(p.ir.as_ref()?, &p.resolved))).unwrap_or_default();
+        let mut n = cluster::need(&state::past_usage(c, &s.id, &j.id)?, &w, k);
+        let fixed = self.project().settings.job_memory_mb as u64;
+        // `mem_mb` is that of the attempt before, or more when that was too small.
+        n.mem_mb = n.mem_mb.max(row.mem_mb.unwrap_or(0) as u64).min(k.max_memory_mb);
+        if let Some(m) = j.memory_mb.map(u64::from).or((fixed > 0).then_some(fixed)) {
+            n.mem_mb = m.max(row.mem_mb.unwrap_or(0) as u64);
+        }
+        n.cores = j.cores.map_or(n.cores, |x| x as usize);
+        // Its files may still be on their way when only another job asks.
+        if row.ready_at.is_some() {
+            self.needs().insert(key, (n, w.sources >> 20));
+        }
+        Ok(n)
+    }
+
+    /// The machines for queries of the pages. `None` when this one is the only one.
+    pub fn fleet(&self) -> Option<&Arc<Fleet>> {
+        self.fleet.get()
+    }
+
+    /// A machine for a query of the pages; see [`Fleet::place`].
+    pub fn place_query(&self, fleet: &Arc<Fleet>, id: &str) -> Result<Place, Option<String>> {
+        fleet.place(id, self.cluster.get())
+    }
+
+    fn needs(&self) -> MutexGuard<'_, HashMap<(i64, String, i64), (Need, u64)>> {
+        self.needs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The Workers with files on their own disk that a job of this run still has to read.
+    fn homes(&self, b: &Batch, s: &Schedule, rows: &[JobRow]) -> HashSet<String> {
+        let at_home = |r: &&JobRow| s.job(&r.job_id).and_then(|j| self.of(b).pipe(j.pipeline.as_ref()?).ok()).is_some_and(|p| p.at_home);
+        let all: Vec<&JobRow> = rows.iter().filter(at_home).collect();
+        if all.iter().all(|r| ["done", "skipped"].contains(&r.status.as_str())) {
+            return HashSet::new();
+        }
+        all.into_iter().filter(|r| r.status == "done" && !r.worker.is_empty()).map(|r| r.worker.clone()).collect()
     }
 
     /// Decide for every job whose upstream is settled whether it runs or is skipped. A skipped job
@@ -1137,10 +1268,16 @@ impl Scheduler {
                 if let Some(r) = runs.iter().find(|r| r.slot == s.slot).cloned() {
                     runs = vec![r];
                 }
-                let mut ok = true;
+                // One that only a person starts counts beside others once somebody has started it.
+                let several = runs.len() > 1;
+                let mut done = Vec::new();
                 for r in &runs {
-                    ok &= state::latest_batch(c, value, d, &r.slot)?.is_some_and(|x| x.status == "done");
+                    let last = state::latest_batch(c, value, d, &r.slot)?;
+                    if last.is_some() || !(several && r.by_hand) {
+                        done.push(last.is_some_and(|x| x.status == "done"));
+                    }
                 }
+                let ok = !done.is_empty() && done.iter().all(|x| *x);
                 let label = if runs.len() == 1 { format!(" {}", runs[0].label) } else { String::new() };
                 Ok((ok, format!("{} {d}{} is done", o.name, label.trim_end())))
             }
@@ -1182,6 +1319,8 @@ impl Scheduler {
         (row.ended_at, row.retry_at, row.class, row.message) = (None, None, None, None);
         (row.stop, row.progress) = (false, None);
         row.nodes.clear();
+        let sources = self.needs().remove(&(b.id, j.id.clone(), row.attempt - 1)).map_or(0, |n| n.1);
+        row.usage = Usage { source_mb: sources, ..Usage::default() };
         c.execute(
             "INSERT INTO attempts (batch_id, job_id, n, started_at) VALUES (?1, ?2, ?3, ?4)",
             params![b.id, j.id, row.attempt, now],
@@ -1190,7 +1329,10 @@ impl Scheduler {
         let mut made = self.make_work(b, s, j, &mut row, timeout);
         let job = match &mut made {
             Ok(Work::Apart(a)) => Some((&mut a.order, &a.unfinished)),
-            Ok(Work::Elsewhere { errand, .. }) => Some((&mut errand.order, &errand.unfinished)),
+            Ok(Work::Elsewhere { errand, .. }) => match &mut errand.what {
+                Duty::Job { order, unfinished } => Some((&mut **order, &*unfinished)),
+                Duty::Look { .. } => None,
+            },
             _ => None,
         };
         if let Some((order, unfinished)) = job {
@@ -1219,19 +1361,47 @@ impl Scheduler {
         let p = self.of(b).prepare(s, j, b.biz_date, &b.manual, row.attempt)?;
         row.params = p.used;
         if let Some(ir) = p.ir {
-            let mem_mb = row.mem_mb.unwrap_or(self.project().settings.job_memory_mb as i64) as usize;
+            let pod = self.fleet.get().and_then(|f| f.pod_memory(&row.worker));
+            let mem_mb = match pod {
+                Some(m) => cluster::limit_in(m) as usize,
+                None => row.mem_mb.or(j.memory_mb.map(i64::from)).unwrap_or(self.project().settings.job_memory_mb as i64) as usize,
+            };
+            if let Some(m) = pod {
+                row.mem_mb = Some(m as i64);
+            }
             if let (Some(program), Some(file)) = (self.program.get(), &j.pipeline) {
                 let timeout_ms = timeout.map(|t| t.as_millis() as u64);
                 let unfinished = unfinished_folders(&ir, &p.resolved);
-                let order = Order { file: file.clone(), env: self.project().settings.env.clone(), values: row.params.clone(), sys: p.resolved.sys, release: self.of(b).release.clone(), mem_mb, timeout_ms, earlier: vec![] };
+                let order = Order { file: file.clone(), compare: None, env: self.project().settings.env.clone(), values: row.params.clone(), sys: p.resolved.sys, release: self.of(b).release.clone(), mem_mb, timeout_ms, earlier: vec![] };
                 if let (Some(fleet), false) = (self.fleet.get(), row.worker.is_empty()) {
-                    let errand = Errand { id: format!("{}/{}/{}", b.id, j.id, row.attempt), order, unfinished };
+                    let errand = Errand { id: format!("{}/{}/{}", b.id, j.id, row.attempt), what: Duty::Job { order: Box::new(order), unfinished } };
                     return Ok(Work::Elsewhere { fleet: Arc::clone(fleet), worker: row.worker.clone(), errand: Box::new(errand) });
                 }
                 let (program, root) = (program.clone(), self.of(b).root.clone());
                 return Ok(Work::Apart(Box::new(Apart { program, root, order, machine: String::new(), unfinished })));
             }
             return Ok(Work::Pipeline { ir: Box::new(ir), resolved: Box::new(p.resolved), mem_mb });
+        }
+        if let Some(id) = &j.compare {
+            let day = row.params.iter().find(|v| v.name == "biz_date").map_or(Ok(b.biz_date), |v| v.value.parse()).context("biz_date is not a date")?;
+            let what = crate::program::Compare { id: id.clone(), day };
+            let mem_mb = row.mem_mb.unwrap_or(self.project().settings.job_memory_mb as i64) as usize;
+            let env = self.project().settings.env.clone();
+            let Some(program) = self.program.get() else {
+                return Ok(Work::Compare { design: self.of(b).design.clone(), env, what, mem_mb });
+            };
+            let order = Order {
+                file: String::new(),
+                compare: Some(what),
+                env,
+                values: Vec::new(),
+                sys: p.resolved.sys,
+                release: self.of(b).release.clone(),
+                mem_mb,
+                timeout_ms: timeout.map(|t| t.as_millis() as u64),
+                earlier: Vec::new(),
+            };
+            return Ok(Work::Apart(Box::new(Apart { program: program.clone(), root: self.of(b).root.clone(), order, machine: String::new(), unfinished: Vec::new() })));
         }
         if !j.command.is_empty() {
             let mut command = j.command.clone();
@@ -1316,9 +1486,12 @@ impl Scheduler {
                 row.poll_at = Some(now + self.project().settings.poll_every_ms);
                 row.poll_url = poll_url;
             }
-            Outcome::Done { rows, run_id, audit, message, nodes, unmet } => {
+            Outcome::Done { rows, run_id, audit, message, nodes, unmet, usage } => {
                 end("done", message.as_deref())?;
                 (row.rows, row.run_id, row.audit, row.message, row.nodes) = (rows, run_id, audit, message, nodes);
+                if let Some(u) = usage {
+                    row.usage = Usage { source_mb: row.usage.source_mb, ..u };
+                }
                 (row.status, row.phase, row.ended_at, row.class) = ("done".into(), String::new(), Some(now), None);
                 let took = clock_text(now - row.started_at.unwrap_or(now));
                 state::log(c, b.id, now, &format!("{}: done, took {took}", j.name))?;
@@ -1326,8 +1499,14 @@ impl Scheduler {
                     state::log(c, b.id, now, &format!("{}: {u}", j.name))?;
                 }
                 if !unmet.is_empty() {
-                    let text = format!("{}\n\nThese checks only warn, so the result was published.", unmet.join("\n"));
-                    self.write_alert(c, &b, &s, &format!("{} is done, but a check did not pass", j.name), &text, now)?;
+                    let (title, text) = match &j.compare {
+                        Some(id) => (format!("{}: old and new are not the same", j.name), format!("{}\n\nSee the comparison {id} on the page Old and new.", unmet.join("\n"))),
+                        None => (
+                            format!("{} is done, but a check did not pass", j.name),
+                            format!("{}\n\nThese checks only warn, so the result was published.", unmet.join("\n")),
+                        ),
+                    };
+                    self.write_alert(c, &b, &s, &title, &text, now)?;
                 }
             }
             Outcome::Failed { class, message } => {
@@ -1335,17 +1514,22 @@ impl Scheduler {
                 row.phase = String::new();
                 row.ended_at = Some(now);
                 row.class = Some(class.key().into());
+                if class == Class::Resource {
+                    let was = row.mem_mb.or(j.memory_mb.map(i64::from)).unwrap_or(self.project().settings.job_memory_mb as i64);
+                    row.mem_mb = Some(match self.cluster.get() {
+                        Some(k) => cluster::larger(was as u64, k) as i64,
+                        None => was * 2,
+                    });
+                }
                 let again = !stopping && row.tries < i64::from(class.retries(self.of(&b).retry(&s, Some(j)).value));
                 let text = format!("{}: {}. {message}", j.name, class.text());
                 if again {
+                    // A larger Worker need not wait until another job has given back its memory.
+                    let at_once = at_once || (class == Class::Resource && self.cluster.get().is_some());
                     let wait = if at_once { 0 } else { self.project().settings.retry_wait_ms << row.tries.min(6) };
                     row.tries += 1;
                     row.status = "retry".into();
                     row.retry_at = Some(now + wait);
-                    if class == Class::Resource {
-                        let was = row.mem_mb.unwrap_or(self.project().settings.job_memory_mb as i64);
-                        row.mem_mb = Some(was * 2);
-                    }
                     state::log(c, b.id, now, &format!("{text}. Tries again{} by itself", if wait > 0 { format!(" in {}", clock_text(wait)) } else { String::new() }))?;
                 } else {
                     row.status = "failed".into();
@@ -1559,12 +1743,12 @@ impl Scheduler {
                     if start.is_empty() {
                         bail!("the schedule has no job “{id}”");
                     }
-                    start.iter().flat_map(|j| s.downstream(&j.id)).collect::<HashSet<String>>()
+                    start.iter().flat_map(|j| s.waits_for(&j.id)).collect::<HashSet<String>>()
                 }
             };
             // A branch that ran, or was skipped, because this job failed is decided again.
             for r in rows.iter().filter(|r| r.status == "failed") {
-                again.extend(s.downstream(&r.job_id));
+                again.extend(s.waits_for(&r.job_id));
             }
             // A person asked to go on, so corrections made to the schedule since then count.
             if raw != b.def_md {
@@ -1780,6 +1964,9 @@ impl Scheduler {
     /// Turn the clock on or off. Turning it on starts with the next due time, never the past.
     pub fn enable(&self, id: &str, on: bool) -> Result<Option<NaiveDate>> {
         let s = if on { self.ready(id)?.0 } else { self.project().schedule(id)?.0 };
+        if on && s.only_by_hand() {
+            bail!("“{}” has start = \"manual\", so only a person or another system starts it; give it a time to start by itself", s.name);
+        }
         self.act(|c, now| {
             let next = match self.project().upcoming(&s, now, 1) {
                 Ok(r) => r.first().map(|r| r.date).context("there are no later start dates")?,
@@ -1868,6 +2055,13 @@ enum Before {
 
 /// `None` while the job has to wait, or for good when something it needs has failed.
 fn upstream(j: &Job, rows: &[JobRow]) -> Option<Before> {
+    if j.after_any {
+        let of: Vec<&JobRow> = j.after.iter().filter_map(|a| rows.iter().find(|r| r.job_id == *a)).collect();
+        if of.iter().any(|r| r.status == "done") {
+            return Some(Before::Ready);
+        }
+        return of.last().filter(|_| of.iter().all(|r| r.status == "skipped")).map(|r| Before::Skipped(r.job_id.clone()));
+    }
     let mut skipped = None;
     let mut ready = j.after.is_empty();
     for a in &j.after {
@@ -1895,7 +2089,8 @@ fn time_left<'a>(s: &'a Schedule, rows: &[JobRow], usual: &HashMap<String, i64>,
             if left.contains_key(j.id.as_str()) || !j.after.iter().all(|a| left.contains_key(a.as_str())) {
                 continue;
             }
-            let before = j.after.iter().filter_map(|a| left.get(a.as_str())).max().copied().unwrap_or(0);
+            let before = j.after.iter().filter_map(|a| left.get(a.as_str()));
+            let before = if j.after_any { before.min() } else { before.max() }.copied().unwrap_or(0);
             let takes = usual.get(&j.id).copied().unwrap_or(0);
             let row = rows.iter().find(|r| r.job_id == j.id);
             let t = match row.map_or("", |r| r.status.as_str()) {

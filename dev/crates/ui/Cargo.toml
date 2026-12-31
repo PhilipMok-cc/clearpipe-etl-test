@@ -5,15 +5,18 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+sha2.workspace = true
 accounts.workspace = true
 pipemd.workspace = true
 ir.workspace = true
 operators.workspace = true
 engine.workspace = true
+compare.workspace = true
 devx.workspace = true
 scheduler.workspace = true
 service.workspace = true
 versions.workspace = true
+housekeeping.workspace = true
 datafusion.workspace = true
 tokio.workspace = true
 anyhow.workspace = true

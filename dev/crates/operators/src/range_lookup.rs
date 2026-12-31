@@ -265,7 +265,8 @@ impl RangeIndex {
         let ref_rows = UInt32Array::from(ref_rows);
         let ref_schema = self.ref_batch.schema();
         let mut fields: Vec<Field> = main_schema.fields().iter().map(|f| (**f).clone()).collect();
-        let mut cols = take_all(main, &main_rows)?;
+        // Every row is there once and in its place, which is the usual case: no copy is needed.
+        let mut cols = if rejected.is_empty() && main_rows.len() == main.num_rows() { main.columns().to_vec() } else { take_all(main, &main_rows)? };
         for &ri in &self.select {
             let f = ref_schema.field(ri);
             fields.push(Field::new(f.name(), f.data_type().clone(), true));

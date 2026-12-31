@@ -5,7 +5,9 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{bail, Result};
+use ir::dictionary::Asset;
 use ir::format::FormatFiles;
+use ir::rules::{About, Rules};
 use ir::ProjectDefaults;
 use pipemd::{parse_format_md, parse_pipe_md, BlockKind};
 use scheduler::Project;
@@ -27,6 +29,9 @@ pub struct Item {
     pub title: String,
     /// Why it cannot be used. It is listed all the same, so that it can be repaired.
     pub error: Option<String>,
+    /// A file in `formats/` that holds rules for data whose columns are known.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rules: bool,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -72,6 +77,7 @@ pub fn list(project: &Project, defaults: &ProjectDefaults) -> Result<Objects> {
             name: p.id,
             title: p.title,
             error: p.error,
+            rules: false,
         });
     }
 
@@ -82,8 +88,21 @@ pub fn list(project: &Project, defaults: &ProjectDefaults) -> Result<Objects> {
     for id in formats {
         let raw = fs::read_to_string(root.join(&id)).unwrap_or_default();
         let name = id.rsplit('/').next().unwrap_or(&id).trim_end_matches(FORMAT).to_string();
-        let error = FormatFiles::load(&id, defaults, &id).err().map(|e| e.to_string());
-        out.items.push(Item { kind: "format", name, title: heading(&raw), error, id });
+        let error = wrong(&id, defaults);
+        let me = format!("format:{id}");
+        let rules = match Rules::load(&id, defaults) {
+            Ok(Some(r)) => {
+                if let About::Named(asset) = &r.about {
+                    out.links.extend(ir::dataset::readers_of(asset, defaults).iter().map(|f| (pipe(&format!("pipelines/{f}")), me.clone())));
+                    if let Asset::Table { connection, .. } = asset {
+                        out.links.insert((me.clone(), format!("connection:{connection}")));
+                    }
+                }
+                true
+            }
+            _ => false,
+        };
+        out.items.push(Item { kind: "format", name, title: heading(&raw), error, id, rules });
     }
 
     let used = ir::dataset::dataset_nodes(defaults);
@@ -102,7 +121,7 @@ pub fn list(project: &Project, defaults: &ProjectDefaults) -> Result<Objects> {
         for n in used.get(&name).into_iter().flat_map(|u| &u.readers) {
             out.links.insert((pipe(&format!("pipelines/{}", n.file)), me.clone()));
         }
-        out.items.push(Item { kind: "dataset", id: name.clone(), title: String::new(), error: error.clone(), name });
+        out.items.push(Item { kind: "dataset", id: name.clone(), title: String::new(), error: error.clone(), name, rules: false });
     }
 
     for l in project.load_all() {
@@ -119,7 +138,7 @@ pub fn list(project: &Project, defaults: &ProjectDefaults) -> Result<Objects> {
             }
             Err(e) => (String::new(), Some(e.to_string())),
         };
-        out.items.push(Item { kind: "schedule", id: l.id.clone(), name: l.id, title, error });
+        out.items.push(Item { kind: "schedule", id: l.id.clone(), name: l.id, title, error, rules: false });
     }
 
     for l in service::def::load_all(root) {
@@ -137,23 +156,23 @@ pub fn list(project: &Project, defaults: &ProjectDefaults) -> Result<Objects> {
             }
             Err(e) => (String::new(), Some(e.to_string())),
         };
-        out.items.push(Item { kind: "service", id: l.id.clone(), name: l.id, title, error });
+        out.items.push(Item { kind: "service", id: l.id.clone(), name: l.id, title, error, rules: false });
     }
 
     for name in crate::tables::names(root, "params") {
         let error = crate::tables::params_error(root, &name);
-        out.items.push(Item { kind: "params", id: name.clone(), name, title: String::new(), error });
+        out.items.push(Item { kind: "params", id: name.clone(), name, title: String::new(), error, rules: false });
     }
     for (id, c) in project.calendars() {
         let (title, error) = match c {
             Ok(c) => (if c.name == id { String::new() } else { c.name }, None),
             Err(e) => (String::new(), Some(e)),
         };
-        out.items.push(Item { kind: "calendar", name: id.clone(), id, title, error });
+        out.items.push(Item { kind: "calendar", name: id.clone(), id, title, error, rules: false });
     }
     let error = crate::config::connections_error(root);
     for name in crate::model::connection_names(root) {
-        out.items.push(Item { kind: "connection", id: name.clone(), name, title: String::new(), error: error.clone() });
+        out.items.push(Item { kind: "connection", id: name.clone(), name, title: String::new(), error: error.clone(), rules: false });
     }
     Ok(out)
 }
@@ -207,8 +226,30 @@ pub fn format(root: &Path, defaults: &ProjectDefaults, id: &str) -> Result<serde
             Ok(json!({ "file": format!("{folder}/{f}"), "from": from, "text": intro(&raw), "settings": settings, "tables": tables }))
         })
         .collect::<Result<Vec<_>>>()?;
-    let error = FormatFiles::load(id, defaults, id).err().map(|e| e.to_string());
-    Ok(json!({ "id": id, "error": error, "versions": versions }))
+    let about = match Rules::load(id, defaults) {
+        Ok(Some(r)) => match &r.about {
+            About::Named(Asset::Table { connection, .. }) => json!({ "table": { "connection": connection, "name": asset_name(&r.about) } }),
+            About::Named(_) => json!({ "dataset": asset_name(&r.about) }),
+            About::Kind(k) => json!({ "kind": k }),
+        },
+        _ => serde_json::Value::Null,
+    };
+    Ok(json!({ "id": id, "error": wrong(id, defaults), "versions": versions, "rules": about }))
+}
+
+fn asset_name(about: &About) -> String {
+    match about {
+        About::Named(a) => a.name().to_string(),
+        About::Kind(k) => k.clone(),
+    }
+}
+
+/// Why a file in `formats/` cannot be used.
+fn wrong(id: &str, defaults: &ProjectDefaults) -> Option<String> {
+    match engine::check_rules_file(id, defaults) {
+        Some(r) => r.err().map(|e| format!("{e:#}")),
+        None => FormatFiles::load(id, defaults, id).err().map(|e| e.to_string()),
+    }
 }
 
 fn flatten(before: &str, table: &dyn toml_edit::TableLike, out: &mut Vec<(String, String)>) {

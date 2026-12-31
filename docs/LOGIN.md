@@ -31,8 +31,8 @@ Open the page on this host, click "Project settings and users" under "Build" on 
 | View pipeline, format, data dictionary, and history | ✓ | | ✓ | ✓ |
 | View data: view data, output files, dataset queries | ✓ | | ✓ | ✓ |
 | Monitor: view execution status | ✓ | ✓ | ✓ | ✓ |
-| Monitor: reconciliation results and numbers on both sides | ✓ | | ✓ | ✓ |
-| Start, stop, rerun, backfill, skip | | ✓ | ✓ | ✓ |
+| Monitor: reconciliation results and numbers on both sides, old and new compared, its report | ✓ | | ✓ | ✓ |
+| Start, stop, rerun, backfill, skip; compare old and new, explain a difference | | ✓ | ✓ | ✓ |
 | Enable/disable schedule and service | | ✓ | ✓ | ✓ |
 | Settle rows that were sent to another system without knowing whether they arrived | | ✓ | ✓ | ✓ |
 | Modify design, execute pipeline and test on page | | | ✓ | ✓ |
@@ -56,6 +56,7 @@ If a column is marked `pii` in `[schema]`, the Viewer only sees the first charac
 | Dataset query | Data is masked before executing SQL, so renaming, calculating, or using `WHERE` to test values will not retrieve the original text. A `~` and a code follow the value; identical values have the same code, so join and count remain correct. To calculate length, use `split_part(column, '~', 1)`. `EXPLAIN` cannot be used |
 | Preview output file | Masked. Files must be written by an existing pipeline, otherwise they are not displayed |
 | Download output file | If pii columns exist, downloading is not allowed |
+| Download a result of "All data" or of a dataset query | Allowed; it is masked as on the page. It is noted in the records |
 | A database pipeline that runs SQL of its own | Its data cannot be looked at |
 | Error message | Parts containing data will not be displayed |
 

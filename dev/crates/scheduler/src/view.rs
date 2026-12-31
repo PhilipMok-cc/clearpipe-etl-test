@@ -1,7 +1,9 @@
 //! What the schedule page and the command line show.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
+use std::rc::Rc;
 
 use anyhow::{bail, Context, Result};
 use chrono::{Datelike, Months, NaiveDate};
@@ -9,7 +11,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::calendar::Calendar;
+use crate::calendar::{Calendar, DayWord, Workdays};
 use crate::def::{self, base_id, Document, Schedule, VARIABLES};
 use crate::master::Scheduler;
 use crate::project::{variables, Loaded, Run};
@@ -26,7 +28,12 @@ struct Dates<'a> {
     of: &'a Scheduler,
     s: &'a Schedule,
     cal: &'a Calendar,
-    batches: Vec<Batch>,
+    c: &'a Connection,
+    /// The runs of the months that were looked at, by the first day of the month. A schedule
+    /// that has run for years has thousands, and a page shows one month.
+    batches: RefCell<HashMap<NaiveDate, Rc<Vec<Batch>>>>,
+    /// The first thing that could not be read from the state file.
+    failed: RefCell<Option<anyhow::Error>>,
     today: NaiveDate,
     now: i64,
     /// By the first day of the month; `None` when the holiday table does not have it.
@@ -49,16 +56,47 @@ impl Dates<'_> {
         runs.as_deref()
     }
 
-    fn batch(&self, d: NaiveDate, slot: &Slot) -> Option<&Batch> {
-        self.batches.iter().find(|b| b.biz_date == d && b.slot == *slot)
+    /// What the state file gave, or nothing, with the reason kept for [`Dates::read`].
+    fn kept<T: Default>(&self, found: Result<T>) -> T {
+        found.unwrap_or_else(|e| {
+            self.failed.borrow_mut().get_or_insert(e);
+            T::default()
+        })
+    }
+
+    /// Whether everything could be read. A page built on half of the runs would show days as
+    /// not run that did run.
+    fn read(&self) -> Result<()> {
+        self.failed.borrow_mut().take().map_or(Ok(()), Err)
+    }
+
+    /// The newest run of every start of the dates in the month of `d`, oldest first.
+    fn runs_of(&self, d: NaiveDate) -> Rc<Vec<Batch>> {
+        let Some(first) = d.with_day(1) else { return Rc::default() };
+        if let Some(found) = self.batches.borrow().get(&first) {
+            return found.clone();
+        }
+        let next = first.checked_add_months(Months::new(1)).unwrap_or(NaiveDate::MAX);
+        let found = Rc::new(self.kept(state::latest_batches_between(self.c, &self.s.id, first, next)));
+        self.batches.borrow_mut().insert(first, found.clone());
+        found
+    }
+
+    fn batch(&self, d: NaiveDate, slot: &Slot) -> Option<Batch> {
+        self.runs_of(d).iter().find(|b| b.biz_date == d && b.slot == *slot).cloned()
+    }
+
+    /// The runs in one of these states, whatever their date, oldest first.
+    fn in_state(&self, states: &[&str]) -> Vec<Batch> {
+        self.kept(state::latest_batches_in(self.c, &self.s.id, states))
     }
 
     /// The runs of a date: those the schedule plans, and others that were made before it changed.
     fn on(&mut self, d: NaiveDate) -> Vec<Run> {
         let mut out: Vec<Run> = self.month(d).unwrap_or_default().iter().filter(|r| r.date == d).cloned().collect();
-        for b in self.batches.iter().filter(|b| b.biz_date == d) {
+        for b in self.runs_of(d).iter().filter(|b| b.biz_date == d) {
             if !out.iter().any(|r| r.slot == b.slot) {
-                out.push(Run { date: d, at: b.created_at, slot: b.slot.clone(), label: b.slot.key(), moved_from: None });
+                out.push(Run { date: d, at: b.created_at, slot: b.slot.clone(), label: b.slot.key(), moved_from: None, by_hand: false });
             }
         }
         out
@@ -110,38 +148,44 @@ impl Dates<'_> {
         if runs.is_empty() {
             return if self.month(d).is_some() { "off" } else { "unknown" }.into();
         }
-        let all: Vec<String> = runs.iter().map(|r| self.status(c, d, &r.slot)).collect();
+        // A start by hand that nobody asked for says nothing about a day with other runs.
+        let asked = |r: &&Run| !r.by_hand || runs.iter().all(|r| r.by_hand) || self.batch(d, &r.slot).is_some();
+        let asked: Vec<Slot> = runs.iter().filter(asked).map(|r| r.slot.clone()).collect();
+        let all: Vec<String> = asked.iter().map(|slot| self.status(c, d, slot)).collect();
         DAY_ORDER.iter().find(|x| all.iter().any(|a| a == *x)).unwrap_or(&"next").to_string()
     }
 
     /// The run a person most likely wants to look at.
     fn focus(&mut self) -> (NaiveDate, Slot) {
         for want in [&["running"][..], &["failed", "paused"], &["queued"]] {
-            if let Some(b) = self.batches.iter().find(|b| want.contains(&b.status.as_str())) {
+            if let Some(b) = self.in_state(want).first() {
                 return (b.biz_date, b.slot.clone());
             }
         }
         let last = self.before(self.today, true).unwrap_or(self.today);
         let runs = self.on(last);
-        let seen = |r: &&Run| r.at <= self.now || self.batch(last, &r.slot).is_some();
+        let seen = |r: &&Run| (!r.by_hand && r.at <= self.now) || self.batch(last, &r.slot).is_some();
         if let Some(r) = runs.iter().rev().find(seen) {
             return (last, r.slot.clone());
         }
         // Before today's start time, yesterday's result says more than an empty today.
-        match self.batches.last() {
-            Some(b) => (b.biz_date, b.slot.clone()),
+        match self.kept(state::last_latest_batch(self.c, &self.s.id, false)) {
+            Some(b) => (b.biz_date, b.slot),
             None => (last, runs.first().map(|r| r.slot.clone()).unwrap_or_default()),
         }
     }
 
     fn facts(&mut self) -> Value {
-        let current = self.batches.iter().rev().find(|b| b.status == "done").map(|b| b.biz_date);
+        let current = self.kept(state::last_latest_batch(self.c, &self.s.id, true)).map(|b| b.biz_date);
+        if self.s.only_by_hand() {
+            return json!({ "current": current });
+        }
         // Walk forward from the first date ever run until something is missing.
-        let (mut through, mut next) = (None, self.batches.first().map(|b| b.biz_date));
+        let (mut through, mut next) = (None, self.kept(state::first_date(self.c, &self.s.id)));
         while let Some(d) = next.filter(|d| *d <= self.today) {
             let runs = self.on(d);
             let over = |r: &Run| self.batch(d, &r.slot).is_some_and(|b| ["done", "skipped"].contains(&b.status.as_str()));
-            if !runs.iter().all(over) {
+            if !runs.iter().filter(|r| !r.by_hand).all(over) {
                 break;
             }
             through = Some(d);
@@ -160,10 +204,10 @@ pub fn content_hash(raw: &str) -> String {
 }
 
 impl Scheduler {
-    fn dates<'a>(&'a self, c: &Connection, s: &'a Schedule, cal: &'a Calendar) -> Result<Dates<'a>> {
+    fn dates<'a>(&'a self, c: &'a Connection, s: &'a Schedule, cal: &'a Calendar) -> Result<Dates<'a>> {
         let now = self.now();
-        let batches = state::latest_batches(c, &s.id)?;
-        Ok(Dates { of: self, s, cal, batches, today: self.project().today(s, now), now, months: HashMap::new() })
+        let (batches, failed) = Default::default();
+        Ok(Dates { of: self, s, cal, c, batches, failed, today: self.project().today(s, now), now, months: HashMap::new() })
     }
 
     pub fn overview(&self) -> Result<Value> {
@@ -213,14 +257,14 @@ impl Scheduler {
             let mut dates = self.dates(&c, s, &cal)?;
             today = today.max(Some(dates.today));
             // Whatever the month: a run that has stopped waits for a person until it is dealt with.
-            open.extend(dates.batches.iter().filter(|b| ["failed", "paused"].contains(&b.status.as_str())).map(|b| json!({ "schedule": s.id, "date": b.biz_date, "slot": b.slot.key(), "status": b.status })));
+            open.extend(dates.in_state(&["failed", "paused"]).iter().map(|b| json!({ "schedule": s.id, "date": b.biz_date, "slot": b.slot.key(), "status": b.status })));
             let mut usual: HashMap<String, Option<i64>> = HashMap::new();
             for d in first.iter_days().take_while(|d| *d < next) {
                 for r in dates.on(d) {
-                    let b = dates.batch(d, &r.slot).cloned();
+                    let b = dates.batch(d, &r.slot);
                     // Nobody expects a run of a schedule that does not start by itself.
                     let status = match &b {
-                        None if from.is_none_or(|f| d < f) => "off".to_string(),
+                        None if r.by_hand || from.is_none_or(|f| d < f) => "off".to_string(),
                         None if r.at > now => "next".to_string(),
                         _ => match dates.status(&c, d, &r.slot) {
                             st if st == "next" => "missed".to_string(),
@@ -246,6 +290,7 @@ impl Scheduler {
                     }));
                 }
             }
+            dates.read()?;
         }
         Ok(json!({
             "month": first, "today": today.unwrap_or_else(|| self.project().today_here(now)), "open": open, "now": now, "env": self.project().settings.env, "schedules": schedules, "runs": runs,
@@ -272,7 +317,7 @@ impl Scheduler {
         };
         let mut dates = self.dates(c, s, &cal)?;
         let (d, slot) = dates.focus();
-        let b = dates.batch(d, &slot).cloned();
+        let b = dates.batch(d, &slot);
         let rows = b.as_ref().map(|b| state::jobs(c, b.id)).transpose()?.unwrap_or_default();
         let status = |id: &str| group_status(&of_job(&rows, id));
         let jobs: Vec<Value> = s
@@ -302,6 +347,7 @@ impl Scheduler {
         v["ended_at"] = json!(b.and_then(|b| b.ended_at));
         v["jobs"] = json!(jobs);
         v["days"] = json!(days);
+        dates.read()?;
         Ok(v)
     }
 
@@ -337,7 +383,7 @@ impl Scheduler {
         let mut v = json!({
             "id": id, "schedule": s, "starts": starts_text(s), "sections": def::sections(s, doc), "raw": l.raw,
             "hash": content_hash(&l.raw), "issues": self.project().issues(s), "warnings": self.project().warnings(s), "positions": self.layout(id).positions,
-            "timezone": self.project().zone(s).name(), "env": self.project().settings.env, "pipes": self.project().pipes(), "file_servers": self.project().file_servers(), "now": self.now(),
+            "timezone": self.project().zone(s).name(), "env": self.project().settings.env, "pipes": self.project().pipes(), "file_servers": self.project().file_servers(), "compares": self.project().comparisons(), "now": self.now(),
             "calendars": cals.iter().map(|(id, c)| json!({
                 "id": id, "name": c.as_ref().map_or(id.as_str(), |c| &c.name), "error": c.as_ref().err() })).collect::<Vec<_>>(),
             "above": self.above(s),
@@ -382,7 +428,8 @@ impl Scheduler {
         })).collect();
         v["upcoming"] = json!(self.project().upcoming(s, self.now(), 8).unwrap_or_default());
         v["deadline_at"] = json!(self.project().deadline_at(&one, d));
-        v["start_at"] = json!(self.project().start_at(&one, d));
+        v["start_at"] = json!((!one.only_by_hand()).then(|| self.project().start_at(&one, d)));
+        v["by_hand"] = json!(s.only_by_hand());
         let first = month.unwrap_or(d).with_day(1).context("the date is out of range")?;
         let next = first.checked_add_months(Months::new(1)).context("the date is out of range")?;
         let days: Vec<Value> = first
@@ -404,12 +451,18 @@ impl Scheduler {
         v["blocked_by"] = json!(self.blocked_by(&c, &one, d).ok().flatten().map(|x| x.0));
         v["enabled"] = json!(state::enabled_from(&c, id)?);
         v["facts"] = dates.facts();
+        dates.read()?;
         let usual = state::usual(&c, id, &slot.when)?;
         v["usual"] = json!({ "batch": usual.0, "jobs": usual.1.into_iter().collect::<HashMap<_, _>>() });
         v["variables"] = json!(VARIABLES
             .iter()
             .map(|n| (n.to_string(), variables(&format!("${{schedule.{n}}}"), d, &one.start_time().format("%H%M").to_string(), &cal).unwrap_or_default()))
             .collect::<HashMap<_, _>>());
+        // What a pipeline or a parameter says about a date, such as `last_month_end_business`.
+        let workdays = Workdays::with(cal.clone(), d);
+        let given = one.params.iter().chain(one.jobs.iter().flat_map(|j| &j.params)).map(|p| p.value.clone());
+        let usual = one.jobs.iter().filter_map(|j| self.project().pipe(j.pipeline.as_ref()?).ok()).flat_map(|p| p.params).filter(|p| p.date).filter_map(|p| p.default);
+        v["day_words"] = json!(given.chain(usual).filter_map(|t| Some((workdays.day(DayWord::parse(&t)?).ok()?.to_string(), t))).map(|(d, t)| (t, d)).collect::<HashMap<_, _>>());
         // Counted from 1 for each start, although the file counts all runs of a date together.
         let runs: Vec<Batch> = state::batches_on(&c, id, d)?.into_iter().filter(|b| b.slot == slot).collect();
         let runs: Vec<(i64, i64)> = runs.iter().zip(1..).map(|(b, n)| (b.id, n)).collect();
@@ -513,6 +566,18 @@ impl Scheduler {
     }
 
     pub fn create(&self, id: &str, name: &str) -> Result<()> {
+        let pipe = self.project().pipes().into_iter().next().map_or("example.pipe.md".into(), |p| p.file);
+        let job = def::Job { id: "job_1".into(), name: "First job".into(), pipeline: Some(pipe), ..Default::default() };
+        self.create_with(id, name, "22:00", job)
+    }
+
+    /// A schedule that compares old and new every day. Nobody has turned it on yet.
+    pub fn create_comparison(&self, id: &str, name: &str, start: &str, comparison: &str, waits: Vec<def::Condition>) -> Result<()> {
+        let job = def::Job { id: "compare".into(), name: "Compare old and new".into(), compare: Some(comparison.into()), conditions: waits, ..Default::default() };
+        self.create_with(id, name, start, job)
+    }
+
+    fn create_with(&self, id: &str, name: &str, start: &str, job: def::Job) -> Result<()> {
         let p = self.project().schedule_path(id)?;
         if p.exists() {
             bail!("there is already a schedule “{id}”");
@@ -533,22 +598,15 @@ impl Scheduler {
                 None => bail!("the calendar calendars/{}.toml was not found ({})", c.value, c.from),
             },
         };
-        let pipe = self.project().pipes().into_iter().next().map_or("example.pipe.md".into(), |p| p.file);
         let s = Schedule {
             id: id.into(),
             name: if name.trim().is_empty() { id.into() } else { name.trim().into() },
             calendar,
-            start: vec!["22:00".into()],
+            start: vec![start.into()],
             previous: "independent".into(),
             run_on: "local".into(),
             when_off: "ask".into(),
-            jobs: vec![def::Job {
-                id: "job_1".into(),
-                name: "First job".into(),
-                pipeline: Some(pipe),
-                wait: "no".into(),
-                ..Default::default()
-            }],
+            jobs: vec![def::Job { wait: "no".into(), ..job }],
             ..Default::default()
         };
         def::check(&s)?;

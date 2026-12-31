@@ -57,3 +57,18 @@ cargo test --workspace
 Run only the relevant one during development; run all four before completion. `docs/ai/check.sh` uses the newly compiled executable; run `cargo build -p cli` in `dev/` first.
 
 Database tests are skipped by default and require a test database to run; the method is described at the beginning of `dev/crates/devx/tests/databases.rs`. If not run, an explanation must be provided.
+
+## The build cache (`dev/target`)
+
+Only the cache of `main` is kept; that of a branch is deleted when the branch is finished. Run these in a worktree of the repo:
+
+| When | Command |
+| --- | --- |
+| After making a branch, before its first build | `dev/scripts/cache.sh start`: copies the compiled libraries from `main` |
+| After the branch is merged into `main` | `dev/scripts/cache.sh done`: deletes the cache of this worktree. It refuses when the branch is not merged, or is being compiled |
+| Then | `dev/scripts/cache.sh main`: refreshes the cache of `main`. Above 40 GB it is deleted and made again, because cargo never deletes old versions |
+| To see what takes the space | `dev/scripts/cache.sh list` |
+
+Do not leave a `CARGO_TARGET_DIR` in a temporary folder.
+
+Measured on an M6 Mac on 2026-12-29, for compiling all tests: 112 seconds from nothing, 35 seconds after copying. A cache is about 15 GB, of which our own crates take about 12 GB. Cargo always compiles those again in another folder, so only the libraries are copied.

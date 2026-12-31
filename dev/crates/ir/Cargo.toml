@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 pipemd.workspace = true
+anyhow.workspace = true
 toml_edit.workspace = true
 thiserror.workspace = true
 regex.workspace = true

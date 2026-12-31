@@ -35,6 +35,11 @@ pub async fn handle_mcp_request(msg: &Value, defaults: &ProjectDefaults) -> Opti
             "result": {
                 "tools": [
                     {
+                        "name": "clearpipe_guide",
+                        "description": "Read the guide of this version: how to write pipelines, schedules and services. Without a page: the rules and which page to read for which task.",
+                        "inputSchema": { "type": "object", "properties": { "page": { "type": "string" }, "section": { "type": "string", "description": "Words of a heading, for only that section" } } }
+                    },
+                    {
                         "name": "clearpipe_validate",
                         "description": "Parse and compile a .pipe.md pipeline, reporting stages, fns, and tests.",
                         "inputSchema": { "type": "object", "properties": { "file": { "type": "string" } }, "required": ["file"] }
@@ -68,8 +73,13 @@ pub async fn handle_mcp_request(msg: &Value, defaults: &ProjectDefaults) -> Opti
                 .pointer("/params/arguments/file")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let content = dispatch_tool(tool, Path::new(file), defaults).await;
+            let word = |k: &str| msg.pointer(&format!("/params/arguments/{k}")).and_then(Value::as_str).filter(|s| !s.is_empty());
+            let content = match tool {
+                "clearpipe_guide" => crate::guide::read(word("page"), word("section")).map(Value::String),
+                _ => dispatch_tool(tool, Path::new(file), defaults).await,
+            };
             let (is_error, text) = match content {
+                Ok(Value::String(s)) => (false, s),
                 Ok(v) => (false, serde_json::to_string_pretty(&v).unwrap_or_default()),
                 Err(e) => (true, e.to_string()),
             };
@@ -98,15 +108,18 @@ async fn dispatch_tool(tool: &str, file: &Path, defaults: &ProjectDefaults) -> R
     let ir = compile_pipeline(&doc, defaults)?;
 
     match tool {
-        "clearpipe_validate" => Ok(json!({
-            "valid": true,
-            "id": ir.id,
-            "version": ir.version,
-            "stages": ir.stages.len(),
-            "functions": ir.functions.len(),
-            "tests": ir.tests.len(),
-            "deterministic": ir.deterministic
-        })),
+        "clearpipe_validate" => {
+            Box::pin(engine::check_expressions(&defaults.root, &ir, "dev")).await.map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            Ok(json!({
+                "valid": true,
+                "id": ir.id,
+                "version": ir.version,
+                "stages": ir.stages.len(),
+                "functions": ir.functions.len(),
+                "tests": ir.tests.len(),
+                "deterministic": ir.deterministic
+            }))
+        }
         "clearpipe_lint" => {
             let diags: Vec<Value> = lint_pipeline(&ir)
                 .into_iter()

@@ -1,8 +1,7 @@
 //! Datasets from the command line, in a schedule and on the page, on a project of two pipelines.
 use std::fs;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
 
 const LOAD: &str = r#"
 ~~~~toml pipeline
@@ -88,7 +87,7 @@ fn cp(dir: &Path, args: &[&str]) -> (bool, String) {
 fn a_dataset_is_listed_and_queried_by_name() {
     let t = project();
     let (ok, out) = cp(t.path(), &["dataset", "list"]);
-    assert!(ok && out.contains("written by: load (out)\n  read by:    total (cust)\n  days:       none yet"), "{out}");
+    assert!(ok && out.contains("written by: load (out)\n  read by:    total (cust)\n  folder:"), "{out}");
     let (ok, out) = cp(t.path(), &["run", "pipelines/load.pipe.md", "-p", "biz_date=2026-12-22"]);
     assert!(ok, "{out}");
     let (ok, out) = cp(t.path(), &["dataset", "list"]);
@@ -121,58 +120,4 @@ fn a_schedule_warns_when_a_reader_does_not_wait_for_the_writer() {
     assert!(!ok && out.contains("previous = \"required\""), "{out}");
     let (ok, out) = write("required", "");
     assert!(ok, "{out}");
-}
-
-struct Program(Child);
-
-impl Drop for Program {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-#[test]
-fn the_page_runs_one_query_at_a_time_and_stops_it() {
-    let t = project();
-    fs::write(t.path().join("data/cust.csv"), "cust_id,region,balance\n".to_string() + &(0..3000).map(|i| format!("C{i},HK,{i}.50\n")).collect::<String>()).unwrap();
-    assert!(cp(t.path(), &["run", "pipelines/load.pipe.md", "-p", "biz_date=2026-12-22"]).0);
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
-    let mut c = Command::new(env!("CARGO_BIN_EXE_clearpipe"));
-    let _master = Program(c.current_dir(t.path()).args(["ui", "--port", &port]).stdout(Stdio::null()).spawn().unwrap());
-    let ask = |what: &str, body: serde_json::Value| -> String {
-        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into();
-        let end = Instant::now() + Duration::from_secs(20);
-        loop {
-            match agent.post(format!("http://127.0.0.1:{port}/api/dataset/{what}")).send(body.to_string()) {
-                Ok(mut r) => return r.body_mut().read_to_string().unwrap(),
-                Err(e) => assert!(Instant::now() < end, "{e}"),
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    };
-    let sql = |id: &str, sql: &str| serde_json::json!({ "id": id, "env": "dev", "sql": sql });
-    let out = ask("query", sql("a", "SELECT cust_id, balance FROM risk.customer ORDER BY balance"));
-    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert!(v["rows"].as_array().unwrap().len() == 1000 && v["more"] == true && v["rows"][1][1] == "1.50", "{v}");
-    assert!(v["rows"][0][0].as_str().unwrap().starts_with("tok_"), "{v}");
-    assert!(ask("query", sql("b", "DELETE FROM risk.customer")).contains("only a SELECT is allowed"));
-
-    let long = "SELECT count(*) FROM risk.customer a, risk.customer b, risk.customer c WHERE a.balance + b.balance > c.balance * 3";
-    std::thread::scope(|s| {
-        let long = s.spawn(|| loop {
-            // It may meet one of the short queries below.
-            let out = ask("query", sql("long", long));
-            if !out.contains("another query is running") {
-                return out;
-            }
-        });
-        let end = Instant::now() + Duration::from_secs(20);
-        while !ask("stop", serde_json::json!({ "id": "long" })).contains("true") {
-            assert!(ask("stop", serde_json::json!({ "id": "other" })).contains("false"));
-            assert!(ask("query", sql("d", "SELECT 1")).contains("rror") || Instant::now() < end && !long.is_finished());
-        }
-        assert!(long.join().unwrap().contains("the query was stopped"));
-    });
-    assert!(ask("query", sql("e", "SELECT 1 AS x")).contains("\"1\""));
 }

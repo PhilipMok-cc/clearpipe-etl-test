@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use crate::IrError;
 
 /// Strong column/parameter types supported by ClearPipe Phase 0.
-/// Note: `float` / `double` are intentionally forbidden for banking safety.
+/// `double` is for rates and results of models; there is no `float`, whose 7 digits are too few.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldType {
     String,
@@ -13,12 +13,13 @@ pub enum FieldType {
     Date,
     Timestamp,
     Decimal { precision: u8, scale: i8 },
+    Double,
 }
 
 impl FieldType {
     pub fn parse(raw: &str) -> Result<Self, IrError> {
         let s = raw.trim().to_ascii_lowercase();
-        if s == "float" || s == "double" || s == "f32" || s == "f64" || s == "real" {
+        if s == "float" || s == "f32" || s == "f64" || s == "real" {
             return Err(IrError::ForbiddenFloatType {
                 raw: raw.to_string(),
             });
@@ -28,6 +29,7 @@ impl FieldType {
             "int" | "int64" | "bigint" | "integer" => Ok(Self::Int64),
             "bool" | "boolean" => Ok(Self::Boolean),
             "date" => Ok(Self::Date),
+            "double" => Ok(Self::Double),
             "timestamp" | "datetime" => Ok(Self::Timestamp),
             _ => {
                 static DEC_RE: OnceLock<Regex> = OnceLock::new();
@@ -65,8 +67,16 @@ impl FieldType {
             Self::Date => "DATE".to_string(),
             Self::Timestamp => "TIMESTAMP".to_string(),
             Self::Decimal { precision, scale } => format!("DECIMAL({precision}, {scale})"),
+            Self::Double => "DOUBLE".to_string(),
         }
     }
+}
+
+/// The number nearest to a text such as `0.05`, `-3` or `1.5E-7`. `NaN` and infinity are no values, and
+/// `-0` is 0, so that equal numbers are equal keys.
+pub fn parse_double(text: &str) -> Option<f64> {
+    let plain = text.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+' | b'e' | b'E'));
+    text.parse::<f64>().ok().filter(|v| plain && v.is_finite()).map(|v| v + 0.0)
 }
 
 /// As in `[schema]`.
@@ -79,6 +89,7 @@ impl std::fmt::Display for FieldType {
             Self::Date => write!(f, "date"),
             Self::Timestamp => write!(f, "timestamp"),
             Self::Decimal { precision, scale } => write!(f, "decimal({precision}, {scale})"),
+            Self::Double => write!(f, "double"),
         }
     }
 }

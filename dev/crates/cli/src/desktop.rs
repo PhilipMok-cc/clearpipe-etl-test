@@ -96,7 +96,11 @@ fn start_apart(home: &Path) -> Result<()> {
         let text = std::fs::read_to_string(said.path()).unwrap_or_default();
         match child.try_wait()? {
             Some(s) if s.success() => return Ok(()),
-            Some(_) => bail!("{}", text.trim()),
+            Some(_) => {
+                // Before the error is what it said in the meantime, such as the folder of the project.
+                let text = text.trim();
+                bail!("{}", text.split_once("Error: ").map_or(text, |(_, why)| why))
+            }
             None if text.contains("ClearPipe master running at ") => return Ok(()),
             None => std::thread::sleep(Duration::from_millis(100)),
         }

@@ -37,6 +37,15 @@ pub(crate) fn shown(name: &str) -> String {
     }
 }
 
+/// The reverse of [`shown`], in quotes. A column that is `abc` in small letters in the database has
+/// the same name in a pipeline as `ABC`, which is much more common.
+pub(crate) fn quote_shown(name: &str) -> String {
+    match name.chars().any(char::is_lowercase) && name.chars().any(char::is_uppercase) {
+        true => quote_exact(name),
+        false => quote_exact(&name.to_uppercase()),
+    }
+}
+
 pub(crate) fn same(a: &str, b: &str) -> bool {
     a == b || a.to_uppercase() == b.to_uppercase()
 }
@@ -97,21 +106,27 @@ pub(crate) fn is_block(start: &str) -> bool {
     first == "BEGIN" || (first == "DECLARE" && !h.starts_with("DECLARE GLOBAL")) || creates_procedure(&h)
 }
 
-#[test]
-fn statements_are_split_outside_quotes_and_blocks() {
-    let parts = |sql| split(sql).into_iter().map(|(s, _)| s.trim()).collect::<Vec<_>>();
-    assert_eq!(parts("INSERT INTO a VALUES ('x;''y'); -- it's; \n DELETE FROM \"b;\" ;"), ["INSERT INTO a VALUES ('x;''y')", "-- it's; \n DELETE FROM \"b;\""]);
-    assert_eq!(parts("/* go; */ begin a; b; end;"), ["/* go; */ begin a; b; end;"]);
-    assert_eq!(parts("create or replace procedure p as begin a; end;").len(), 1);
-    assert_eq!(parts("declare global temporary table t (a int); insert into t values 1").len(), 2);
-    assert_eq!(parts("DROP PROCEDURE p; DELETE FROM a").len(), 2);
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[test]
-fn names() {
-    assert_eq!(quote("Customer"), "\"CUSTOMER\"");
-    assert_eq!(quote("\"Mixed\""), "\"Mixed\"");
-    assert_eq!((shown("ORDER_ID"), shown("orderId")), ("order_id".to_string(), "orderId".to_string()));
-    assert_eq!(split_table("dw.\"Fact\""), (Some("DW".to_string()), "Fact".to_string()));
-    assert_eq!(select_all("dw.fact"), "SELECT * FROM \"DW\".\"FACT\"");
+    #[test]
+    fn statements_are_split_outside_quotes_and_blocks() {
+        let parts = |sql| split(sql).into_iter().map(|(s, _)| s.trim()).collect::<Vec<_>>();
+        assert_eq!(parts("INSERT INTO a VALUES ('x;''y'); -- it's; \n DELETE FROM \"b;\" ;"), ["INSERT INTO a VALUES ('x;''y')", "-- it's; \n DELETE FROM \"b;\""]);
+        assert_eq!(parts("/* go; */ begin a; b; end;"), ["/* go; */ begin a; b; end;"]);
+        assert_eq!(parts("create or replace procedure p as begin a; end;").len(), 1);
+        assert_eq!(parts("declare global temporary table t (a int); insert into t values 1").len(), 2);
+        assert_eq!(parts("DROP PROCEDURE p; DELETE FROM a").len(), 2);
+    }
+
+    #[test]
+    fn names() {
+        assert_eq!(quote("Customer"), "\"CUSTOMER\"");
+        assert_eq!(quote("\"Mixed\""), "\"Mixed\"");
+        assert_eq!((shown("ORDER_ID"), shown("orderId")), ("order_id".to_string(), "orderId".to_string()));
+        assert_eq!(["order_id", "Order Id", "日期"].map(quote_shown), ["\"ORDER_ID\"", "\"Order Id\"", "\"日期\""]);
+        assert_eq!(split_table("dw.\"Fact\""), (Some("DW".to_string()), "Fact".to_string()));
+        assert_eq!(select_all("dw.fact"), "SELECT * FROM \"DW\".\"FACT\"");
+    }
 }

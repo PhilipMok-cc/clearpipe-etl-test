@@ -5,9 +5,9 @@ use std::path::Path;
 
 use anyhow::Result;
 use ir::dictionary::{Dictionary, Project};
-use ir::{resolve_params, ProjectDefaults};
+use ir::ProjectDefaults;
 
-use crate::runner::{observed, output_types, run_records, stand_ins, RunRecord, Used};
+use crate::runner::{observed, output_types, run_records, resolve_stand_ins, RunRecord, Used};
 
 /// Runs of each pipeline that are looked at.
 const RUNS: usize = 5;
@@ -24,7 +24,7 @@ pub async fn find(root: &Path, env: &str, defaults: &ProjectDefaults) -> Result<
     let (mut types, mut untyped) = (Vec::new(), Vec::new());
     for ir in project.pipelines() {
         // Types are a help; a pipeline that cannot be prepared here is still described.
-        let found = match resolve_params(root, &ir.param_sets, &ir.params, env, &stand_ins(ir), None) {
+        let found = match resolve_stand_ins(root, ir, env) {
             Ok(r) => output_types(ir, &r).await,
             Err(e) => Err(e.into()),
         };

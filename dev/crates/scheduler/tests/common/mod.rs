@@ -142,6 +142,7 @@ impl Runner for Fake {
             }
             Work::Apart(_) | Work::Elsewhere { .. } => unreachable!("only with run_apart"),
             Work::Command { .. } => phase("command"),
+            Work::Compare { .. } => phase("computing"),
             Work::Call(c) => {
                 phase("calling");
                 s.request_id = c.request_id.clone();

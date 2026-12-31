@@ -26,9 +26,9 @@ type Setting = (&'static str, Kind);
 const PREFLIGHT: Kind = Table(&[("require_done_file", Bool), ("min_rows", Int), ("header_trailer", Bool)]);
 const BREAKER: Kind = Table(&[("max_reject_rate", Num), ("max_row_drop_pct", Num)]);
 const ON_PARSE_ERROR: Kind = Table(&[("route_to", Str)]);
-const PARAM: &[Setting] = &[("type", Str), ("required", Bool), ("default", Any), ("description", Str)];
+const PARAM: &[Setting] = &[("type", Str), ("required", Bool), ("default", Any), ("from", Str), ("part", Str), ("description", Str)];
 const PIPELINE: &[Setting] = &[
-    ("version", Str), ("owner", Str), ("deterministic", Bool), ("param_sets", Strs), ("params", Tables(PARAM)),
+    ("unfinished", Any), ("version", Str), ("owner", Str), ("deterministic", Bool), ("param_sets", Strs), ("params", Tables(PARAM)),
     // Of a file that a subflow node uses.
     ("inputs", Strs), ("input", Any), ("outputs", Any),
     // Notes for people; nothing reads them.
@@ -56,7 +56,7 @@ const FILE_SINK: &[Setting] =
 fn settings_of(stage_type: &str) -> Option<&'static [Setting]> {
     Some(match stage_type {
         "source.csv" => &[
-            ("uri", Str), ("has_header", Bool), ("delimiter", Str), ("encoding", Str), ("schema", Any),
+            ("uri", Str), ("has_header", Bool), ("delimiter", Str), ("encoding", Str), ("keep_text", Bool), ("schema", Any),
             ("pii", Any), ("on_parse_error", ON_PARSE_ERROR), ("preflight", PREFLIGHT),
         ],
         "source.parquet" => &[("uri", Str), ("schema", Any), ("preflight", PREFLIGHT)],
@@ -187,7 +187,7 @@ fn expand(table: &mut toml_edit::Table, key: &str) {
 fn check(table: &dyn TableLike, settings: &[Setting], path: &str, stage: &str) -> Result<(), IrError> {
     let fail = |message: String| Err(IrError::InvalidConfig { stage: stage.to_string(), message });
     for (key, item) in table.iter() {
-        if path.is_empty() && ["id", "type"].contains(&key) {
+        if path.is_empty() && ["id", "type", "unfinished"].contains(&key) {
             continue;
         }
         let name = format!("{path}{key}");

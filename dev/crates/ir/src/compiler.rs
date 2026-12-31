@@ -7,10 +7,12 @@ use pipemd::{parse_markdown_table, parse_pipe_md, BlockKind, PipeDocument, Markd
 use regex::Regex;
 use toml_edit::{Item, Table};
 
+use crate::unfinished::{self, Todo};
 use crate::tree::{is_xml_name, parse_tree_column, parse_tree_names, TreeColumn, TreeOutput};
-use crate::dataset::{connect, day_param, fill_in_path, take_over, take_dataset, DatasetUse};
+use crate::calendar::DayWord;
+use crate::dataset::{connect, day_param, fill_in_path, take_over, take_dataset, DatasetUse, Keep};
 use crate::dates::DatePattern;
-use crate::excel::{excel_column, parse_excel_column, parse_excel_range, ExcelColumn, ExcelRange};
+use crate::excel::{excel_column, parse_excel_column, parse_excel_range, ExcelColumn, ExcelRange, ExcelSheets, SHEET_COLUMN};
 use crate::frame::{check_frame, take_frame, FileFrame};
 use crate::per_row::{row_columns, wrong_place};
 use crate::remote::{remote_settings, take_command, take_remote, FileCommand, RemoteFile};
@@ -18,6 +20,8 @@ use crate::fixed::{
     parse_fixed_columns, parse_record_check, parse_record_type, FixedColumn, FixedKind, FixedLayout, FixedRecord, NullRule,
 };
 use crate::format::{self, FormatBody, FormatFiles};
+use crate::dictionary::Asset;
+use crate::rules::{check_rules, rules_for, rules_of, take_rules, with_params, Rules};
 use crate::schema_file::RecordEnd;
 use crate::fn_inline::{inline_functions, FnDef};
 use crate::defaults::ProjectDefaults;
@@ -198,6 +202,8 @@ pub enum StageKind {
     SourceCsv {
         uri: String,
         has_header: bool,
+        /// Text columns keep their spaces, and the word NULL.
+        keep_text: bool,
         schema: Vec<ColumnSpec>,
         /// The byte between two fields, unless it is a comma.
         delimiter: Option<u8>,
@@ -259,12 +265,13 @@ pub enum StageKind {
     },
     SourceExcel {
         uri: String,
-        /// `None`: the only visible sheet.
-        sheet: Option<String>,
+        sheets: ExcelSheets,
         range: ExcelRange,
         has_header: bool,
+        /// The names are in the first column and each further column is a row.
+        header_left: bool,
         schema: Vec<ColumnSpec>,
-        /// One per entry of `schema`.
+        /// One per entry of `schema`, but for the name of the sheet, which comes last.
         columns: Vec<ExcelColumn>,
         on_parse_error_route: Option<String>,
         preflight: Option<PreflightConfig>,
@@ -471,6 +478,8 @@ pub enum StageKind {
         keys: Vec<String>,
         /// With `merge`: the rows whose keys are deleted from the table instead.
         delete_when: Option<String>,
+        /// With `update`: rows whose key the table does not have are left out, with a warning.
+        ignore_missing: bool,
         pre_sql: Vec<String>,
         post_sql: Vec<String>,
         circuit_breaker: Option<CircuitBreakerConfig>,
@@ -478,6 +487,14 @@ pub enum StageKind {
 }
 
 impl StageKind {
+    /// The connection of a node that works with a database.
+    pub fn database(&self) -> Option<&str> {
+        match self {
+            Self::SourceDb { connection, .. } | Self::ExecDb { connection, .. } | Self::SinkDb { connection, .. } => Some(connection),
+            _ => None,
+        }
+    }
+
     pub fn type_name(&self) -> &'static str {
         match self {
             Self::FlowInput { .. } => "input",
@@ -737,6 +754,8 @@ pub struct StageNode {
     /// For a source that does not say which columns it has: those that another pipeline writes. The
     /// table or file may have more, so nothing is refused because of this.
     pub upstream_columns: Vec<(String, Option<FieldType>)>,
+    /// For a source: how its rows are cleaned and checked once they are read.
+    pub rules: Option<Arc<Rules>>,
     pub dependencies: Vec<String>,
 }
 
@@ -752,6 +771,14 @@ impl StageKind {
 }
 
 impl StageNode {
+    /// [`StageKind::source_schema`], with the rows that the rules of the source turn away.
+    pub fn source_schema(&self, port: Option<&str>) -> Option<Vec<ColumnSpec>> {
+        match port {
+            Some("reject") if self.rules.is_some() => Some(reject_schema()),
+            _ => self.kind.source_schema(port),
+        }
+    }
+
     /// Every path of the node, as written: with its `${env.…}` and other placeholders.
     pub fn path_templates(&self) -> Vec<&str> {
         let mut all: Vec<&str> = match &self.kind {
@@ -849,8 +876,38 @@ pub fn compile_pipeline(
     doc: &PipeDocument,
     defaults: &ProjectDefaults,
 ) -> Result<PipelineIR, IrError> {
+    let mut list = unfinished::lines(&unfinished::unfinished(doc)?);
+    let done = compile_any(doc, defaults, true).map(|(ir, _)| ir);
+    if list.is_empty() {
+        return done;
+    }
+    // Other mistakes are said at the same time: a step that is marked is often not complete either.
+    match done {
+        Err(IrError::Unfinished { list: more }) => list.extend(more),
+        Err(e) => list.push(format!("- {e}")),
+        Ok(_) => {}
+    }
+    Err(IrError::Unfinished { list })
+}
+
+/// Also a pipeline that is marked `unfinished`, with what is still to be done, for following its
+/// columns. It must not be run: everything that runs or checks one takes [`compile_pipeline`].
+pub(crate) fn compile_to_follow(doc: &PipeDocument, defaults: &ProjectDefaults) -> Result<(PipelineIR, Vec<Todo>), IrError> {
+    let mut open = unfinished::unfinished(doc)?;
+    let (ir, inside) = compile_any(doc, defaults, false)?;
+    open.extend(inside);
+    Ok((ir, open))
+}
+
+/// `stop` at what is still to be done in the files of the subflows; otherwise it is returned.
+fn compile_any(doc: &PipeDocument, defaults: &ProjectDefaults, stop: bool) -> Result<(PipelineIR, Vec<Todo>), IrError> {
+    let _keep = Keep::new();
     let fm = parse_frontmatter(doc, defaults)?;
     let flow = Expanded::new(doc, &fm, defaults, false)?;
+    let open = flow.unfinished()?;
+    if stop && !open.is_empty() {
+        return Err(IrError::Unfinished { list: unfinished::lines(&open) });
+    }
     flow.check_outputs(0)?;
     let mut stages = input_stages(&fm);
     let mut tests = Vec::new();
@@ -899,12 +956,14 @@ pub fn compile_pipeline(
     connect(&mut ir, &own).map_err(|(id, m)| invalid(&id, &m))?;
     take_over(&mut ir, &own);
     crate::patterns::check_patterns(&ir)?;
+    crate::sql_names::check_params(&ir)?;
     let usual: HashMap<_, _> = ir.params.iter().filter_map(|p| Some((p.name.clone(), p.default.clone()?))).collect();
     let chosen = ir.with_formats(&usual)?.into_owned();
     check_fsm_columns(&chosen)?;
     check_contracts(&chosen)?;
     check_stage_tests(&chosen)?;
-    Ok(chosen)
+    check_rules(&chosen)?;
+    Ok((chosen, open))
 }
 
 /// The pipeline as it is drawn: each subflow is one node, [`StageKind::Subflow`]. It cannot be run.
@@ -927,6 +986,7 @@ pub fn compile_outline(doc: &PipeDocument, defaults: &ProjectDefaults) -> Result
 /// Compile only the nodes that are complete, leaving out unfinished ones and whatever reads them.
 /// The designer uses it to offer column names while a pipeline is still being drawn.
 pub fn compile_ready_nodes(doc: &PipeDocument, defaults: &ProjectDefaults) -> Option<PipelineIR> {
+    let _keep = Keep::new();
     let fm = parse_frontmatter(doc, defaults).ok()?;
     let flow = Expanded::new(doc, &fm, defaults, true).ok()?;
     let mut stages = input_stages(&fm);
@@ -975,6 +1035,7 @@ fn input_stages(fm: &Frontmatter) -> HashMap<String, StageNode> {
         notes: HashMap::new(),
         inherited_pii: Vec::new(),
         upstream_columns: Vec::new(),
+        rules: None,
         dependencies: vec![],
     };
     fm.inputs.iter().map(|i| (i.name.clone(), stage(i))).collect()
@@ -1088,12 +1149,20 @@ pub(crate) fn parse_frontmatter(doc: &PipeDocument, defaults: &ProjectDefaults) 
             let param_type = FieldType::parse(ty_str)?;
             let required = sub.get("required").and_then(|v| v.as_bool()).unwrap_or(false);
             let default = sub.get("default").map(item_to_plain_string);
-            params.push(ParamDef {
-                name: name.to_string(),
-                param_type,
-                required,
-                default,
-            });
+            if let (FieldType::Date, Some(d)) = (&param_type, default.as_deref().map(str::trim).filter(|d| !d.is_empty() && !d.contains('$'))) {
+                if crate::dates::parse_day(d).is_none() && DayWord::parse(d).is_none() {
+                    let words = DayWord::EXAMPLES;
+                    return Err(invalid("pipeline", &format!("params.{name}: default = \"{d}\" must be a date such as \"2026-12-22\", {words}")));
+                }
+            }
+            let from = crate::dataset::param_from(&sub).map_err(|m| invalid("pipeline", &format!("params.{name}: {m}")))?;
+            params.push(ParamDef { name: name.to_string(), param_type, required, default, from });
+        }
+    }
+    if let Some(p) = params.iter().find(|p| p.from.is_some()) {
+        if !params.iter().any(|d| d.name == "biz_date" && d.param_type == FieldType::Date && d.from.is_none()) {
+            let why = "'from' takes the value of the newest day before the business date, so the pipeline needs the parameter biz_date with type = \"date\"";
+            return Err(invalid("pipeline", &format!("params.{}: {why}", p.name)));
         }
     }
 
@@ -1197,6 +1266,7 @@ fn parse_node(
 ) -> Result<StageNode, IrError> {
     let mut doc = doc.clone();
     let notes = column_notes(&doc);
+    let named = take_rules(stage_type, &mut doc, id, defaults)?;
     let dataset = take_dataset(&mut doc);
     let remote = take_remote(stage_type, &mut doc).map_err(|m| invalid(id, &m))?;
     let command = take_command(stage_type, &mut doc).map_err(|m| invalid(id, &m))?;
@@ -1230,7 +1300,8 @@ fn parse_node(
         return Err(invalid(id, "'command', 'dataset', 'header', 'trailer' and 'done' are for files; with 'body' no file is written"));
     }
     check_frame(&frame, format, direct, dataset.is_some()).map_err(|m| invalid(id, &m))?;
-    let node = StageNode { id: id.to_string(), kind, remote, command, dataset, frame, notes, inherited_pii: Vec::new(), upstream_columns: Vec::new(), dependencies };
+    let mut node = StageNode { id: id.to_string(), kind, remote, command, dataset, frame, notes, inherited_pii: Vec::new(), upstream_columns: Vec::new(), rules: None, dependencies };
+    node.rules = rules_of(&node, named, defaults).map_err(|m| invalid(id, &m))?.map(Arc::new);
     check_row_places(&node)?;
     Ok(node)
 }
@@ -1350,6 +1421,7 @@ fn parse_stage(
                 StageKind::SourceCsv {
                     uri,
                     has_header,
+                    keep_text: opt_bool(doc.get("keep_text"), "keep_text", stage_id)?,
                     schema,
                     delimiter,
                     encoding: parse_csv_encoding(doc, stage_id)?.0,
@@ -1374,7 +1446,7 @@ fn parse_stage(
         }
         "source.fixed" => parse_fixed_source(doc, stage_id, defaults),
         "source.db" => {
-            known_keys(doc, &["connection", "table", "sql", "pre_sql", "post_sql", "after", "schema", "preflight"], stage_id)?;
+            known_keys(doc, &["connection", "table", "sql", "pre_sql", "post_sql", "after", "schema", "preflight", "format_file"], stage_id)?;
             let connection = filled(doc, "connection", stage_id)?;
             let (table, sql) = (opt_str(doc.get("table")), opt_str(doc.get("sql")));
             if table.is_some() == sql.is_some() {
@@ -2133,19 +2205,23 @@ fn parse_stage(
         "sink.db" => {
             known_keys(
                 doc,
-                &["input", "connection", "table", "mode", "keys", "delete_when", "pre_sql", "post_sql", "circuit_breaker"],
+                &["input", "connection", "table", "mode", "keys", "on_miss", "delete_when", "pre_sql", "post_sql", "circuit_breaker"],
                 stage_id,
             )?;
             let input = filled(doc, "input", stage_id)?;
-            let mode = one_of(doc.get("mode"), "mode", &["insert", "truncate", "replace", "merge"], stage_id)?
+            let mode = one_of(doc.get("mode"), "mode", &["insert", "truncate", "replace", "merge", "update"], stage_id)?
                 .unwrap_or_else(|| "insert".to_string());
             let keys = str_list(doc.get("keys"), "keys", stage_id)?;
             if mode == "replace" && keys.is_empty() {
                 let m = "mode = \"replace\" needs 'keys': the columns that say which part of the table the input is, such as [\"biz_date\"]";
                 return Err(invalid(stage_id, m));
             }
-            if !matches!(mode.as_str(), "replace" | "merge") && !keys.is_empty() {
-                return Err(invalid(stage_id, "'keys' goes with mode = \"merge\" or \"replace\""));
+            if !matches!(mode.as_str(), "replace" | "merge" | "update") && !keys.is_empty() {
+                return Err(invalid(stage_id, "'keys' goes with mode = \"merge\", \"update\" or \"replace\""));
+            }
+            let on_miss = one_of(doc.get("on_miss"), "on_miss", &["fail_job", "ignore"], stage_id)?;
+            if mode != "update" && on_miss.is_some() {
+                return Err(invalid(stage_id, "'on_miss' goes with mode = \"update\""));
             }
             let delete_when = opt_expr(doc.get("delete_when"), functions)?;
             if doc.contains_key("delete_when") && delete_when.is_none() {
@@ -2163,6 +2239,7 @@ fn parse_stage(
                     mode,
                     keys,
                     delete_when,
+                    ignore_missing: on_miss.as_deref() == Some("ignore"),
                     pre_sql: str_list(doc.get("pre_sql"), "pre_sql", stage_id)?,
                     post_sql: str_list(doc.get("post_sql"), "post_sql", stage_id)?,
                     circuit_breaker: parse_circuit_breaker(doc.get("circuit_breaker")),
@@ -2426,13 +2503,31 @@ fn parse_excel_source(
     id: &str,
     defaults: &ProjectDefaults,
 ) -> Result<(StageKind, Vec<String>), IrError> {
-    known_keys(doc, &["uri", "sheet", "range", "has_header", "columns", "on_parse_error", "preflight"], id)?;
+    known_keys(doc, &["uri", "sheet", "range", "header", "has_header", "columns", "on_parse_error", "preflight"], id)?;
     let table = doc
         .get("columns")
         .and_then(|v| v.as_table_like())
         .filter(|t| !t.is_empty())
         .ok_or_else(|| invalid(id, "list the columns in [columns], such as amt = \"decimal(18, 2) at Amount\""))?;
     let has_header = doc.get("has_header").is_none() || opt_bool(doc.get("has_header"), "has_header", id)?;
+    let header_left = one_of(doc.get("header"), "header", &["top", "left"], id)?.is_some_and(|h| h == "left");
+    if header_left && !has_header {
+        return Err(invalid(id, "header = \"left\" means that the names are in the first column, so it does not go with has_header = false"));
+    }
+    let sheets = match doc.get("sheet") {
+        None => ExcelSheets::Only,
+        Some(v) => match (v.as_str(), v.as_array()) {
+            (Some(s), _) if s.contains('*') => ExcelSheets::Like(s.to_string()),
+            (Some(s), _) => ExcelSheets::Named(s.to_string()),
+            (_, Some(a)) if !a.is_empty() && a.iter().all(|n| n.as_str().is_some_and(|n| !n.contains('*'))) => {
+                ExcelSheets::List(a.iter().filter_map(|n| n.as_str().map(String::from)).collect())
+            }
+            _ => return Err(invalid(id, "'sheet' must be the name of a sheet, a list of names such as [\"Jan\", \"Feb\"], or \"*\" for all")),
+        },
+    };
+    if let ExcelSheets::List(all) = &sheets {
+        no_repeats(all.iter().map(String::as_str), id)?;
+    }
     let (mut schema, mut columns) = (Vec::new(), Vec::new());
     for (name, v) in table.iter() {
         let text = v.as_str().ok_or_else(|| invalid(id, &format!("column '{name}' must be a text such as \"string\"")))?;
@@ -2448,6 +2543,9 @@ fn parse_excel_source(
     if !has_header && columns.iter().any(|c| c.at.is_some()) && columns.iter().any(|c| c.at.is_none()) {
         return Err(invalid(id, "without a header row, give 'at' for every column or for none"));
     }
+    if sheets.several() {
+        schema.push(ColumnSpec { nullable: false, ..parse_excel_column(SHEET_COLUMN, "string", false).map_err(|m| invalid(id, &m))?.0 });
+    }
     no_repeats(schema.iter().map(|c| c.name.as_str()), id)?;
     let text = |key: &str| match doc.get(key) {
         None => Ok(None),
@@ -2456,9 +2554,10 @@ fn parse_excel_source(
     };
     let kind = StageKind::SourceExcel {
         uri: filled(doc, "uri", id)?,
-        sheet: text("sheet")?,
+        sheets,
         range: text("range")?.map_or(Ok(ExcelRange::default()), |r| parse_excel_range(&r)).map_err(|m| invalid(id, &m))?,
         has_header,
+        header_left,
         schema,
         columns,
         on_parse_error_route: doc
@@ -2816,16 +2915,16 @@ pub fn runs_after_writing(stages: &HashMap<String, StageNode>, id: &str) -> bool
     })
 }
 
+/// The nodes by name. A check that stops at the first mistake must find the same one every time,
+/// and a map gives its entries in another order in every run.
+fn by_name(stages: &HashMap<String, StageNode>) -> impl Iterator<Item = (&String, &StageNode)> {
+    let mut all: Vec<_> = stages.iter().collect();
+    all.sort_by(|a, b| a.0.cmp(b.0));
+    all.into_iter()
+}
+
 fn check_sql_steps(stages: &HashMap<String, StageNode>) -> Result<(), IrError> {
-    fn at(s: &StageNode) -> Option<&str> {
-        match &s.kind {
-            StageKind::SourceDb { connection, .. }
-            | StageKind::ExecDb { connection, .. }
-            | StageKind::SinkDb { connection, .. } => Some(connection),
-            _ => None,
-        }
-    }
-    for s in stages.values() {
+    for (_, s) in by_name(stages) {
         let reads = matches!(s.kind, StageKind::SourceDb { .. });
         for a in s.kind.waits_for() {
             let Some(first) = stages.get(a) else { continue };
@@ -2838,7 +2937,7 @@ fn check_sql_steps(stages: &HashMap<String, StageNode>) -> Result<(), IrError> {
                 let kinds = if reads { "exec.db" } else { "sink.db and exec.db" };
                 return Err(invalid(&s.id, &format!("'after' takes {kinds} nodes only; '{a}' is a {}", first.kind.type_name())));
             }
-            if at(first) != at(s) {
+            if first.kind.database() != s.kind.database() {
                 return Err(invalid(
                     &s.id,
                     &format!(
@@ -2861,7 +2960,7 @@ fn check_sql_steps(stages: &HashMap<String, StageNode>) -> Result<(), IrError> {
 /// A file with several kinds of records has no single output; whoever reads it must say which.
 /// A node that writes has none, except for the rows a table does not take.
 fn check_ports(stages: &HashMap<String, StageNode>) -> Result<(), IrError> {
-    for s in stages.values() {
+    for (_, s) in by_name(stages) {
         for (_, input) in s.kind.inputs() {
             let (from, port) = input.split_once('.').map_or((input, None), |(a, b)| (a, Some(b)));
             match stages.get(from).map(|s| &s.kind) {
@@ -2896,7 +2995,7 @@ fn check_ports(stages: &HashMap<String, StageNode>) -> Result<(), IrError> {
 
 /// `route_to` names the node that receives the bad rows, or is just "reject".
 fn check_reject_routes(stages: &HashMap<String, StageNode>) -> Result<(), IrError> {
-    for s in stages.values() {
+    for (_, s) in by_name(stages) {
         let Some(to) = s.kind.reject_route().filter(|r| *r != "reject") else { continue };
         let port = format!("{}.reject", s.id);
         if !stages.get(to).is_some_and(|t| t.kind.inputs().iter().any(|(_, i)| *i == port)) {
@@ -3035,7 +3134,7 @@ fn parse_lookup_step(
 
 /// Refuse settings the node does not have, so a misspelt one is not silently ignored.
 fn known_keys(doc: &toml_edit::DocumentMut, allowed: &[&str], stage: &str) -> Result<(), IrError> {
-    match doc.iter().find(|(k, _)| !["id", "type"].contains(k) && !allowed.contains(k)) {
+    match doc.iter().find(|(k, _)| !["id", "type", "unfinished"].contains(k) && !allowed.contains(k)) {
         Some((k, _)) => {
             Err(invalid(stage, &format!("unknown setting '{k}'; this node has: {}", allowed.join(", "))))
         }
@@ -3274,6 +3373,11 @@ fn parse_stm_mapping(
     let mut rows = Vec::with_capacity(md.rows.len());
     for row in &md.rows {
         let target = row[target_idx].clone().unwrap_or_default();
+        // The name is kept as it is written, so quotes as in SQL add nothing.
+        let target = match target.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+            Some(t) if !t.is_empty() => t.replace("\"\"", "\""),
+            _ => target,
+        };
         let type_raw = row[type_idx].clone().unwrap_or_default();
         let spec = parse_column_spec(&target, &type_raw, default_nullable)?;
         let expr_raw = row[expr_idx].clone().unwrap_or_else(|| "NULL".to_string());
@@ -3300,7 +3404,7 @@ fn compile_map_output_sql(classify_sql: &str, port_idx: usize, out: &MapOutput) 
     let mut items: Vec<String> = out
         .mapping
         .iter()
-        .map(|m| format!("CAST(({}) AS {}) AS {}", m.expr, m.field_type.to_sql_type(), m.target))
+        .map(|m| format!("CAST(({}) AS {}) AS \"{}\"", m.expr, m.field_type.to_sql_type(), m.target.replace('"', "\"\"")))
         .collect();
     if matches!(out.unmapped, UnmappedPolicy::Passthrough) {
         items.push("* EXCEPT (_port_id)".to_string());
@@ -3562,7 +3666,7 @@ impl PipelineIR {
     /// leaves the format as it is.
     pub fn with_formats(&self, params: &HashMap<String, String>) -> Result<Cow<'_, Self>, IrError> {
         let mut out = Cow::Borrowed(self);
-        for (id, s) in &self.stages {
+        for (id, s) in by_name(&self.stages) {
             let Some((path, _)) = s.kind.format_files() else { continue };
             let filled = params.iter().fold(path.to_string(), |p, (name, v)| p.replace(&format!("${{param.{name}}}"), v));
             if filled == path || filled.contains("${") {
@@ -3580,8 +3684,22 @@ impl PipelineIR {
                 _ => {}
             }
         }
+        for (id, s) in by_name(&self.stages).filter(|(_, s)| s.rules.is_none()) {
+            // Rules for a table whose name has a parameter in it, by the name that comes out.
+            let StageKind::SourceDb { connection, table: Some(t), .. } = &s.kind else { continue };
+            let filled = with_params(t, params);
+            if filled == *t || filled.contains("${") {
+                continue;
+            }
+            if let Some(r) = rules_for(&Asset::table(connection, &filled), &self.defaults).map_err(|m| invalid(id, &m))? {
+                if let Some(s) = out.to_mut().stages.get_mut(id) {
+                    s.rules = Some(Arc::new(r));
+                }
+            }
+        }
         if let Cow::Owned(ir) = &out {
             check_ports(&ir.stages)?;
+            check_rules(ir)?;
         }
         Ok(out)
     }
@@ -3730,6 +3848,25 @@ fn item_to_plain_string(item: &Item) -> String {
     }
 }
 
+/// The layer of each variable: behind those of the variables before it that it names. A name counts
+/// wherever it stands, also in a text; one layer more does no harm.
+fn layers(stage_vars: &[(String, String)]) -> Vec<usize> {
+    let name = |n: &str| n.trim_matches('"').to_lowercase();
+    let mut known: HashMap<String, usize> = HashMap::new();
+    let mut out = Vec::with_capacity(stage_vars.len());
+    for (var, expr) in stage_vars {
+        let expr = expr.to_lowercase();
+        let words = expr.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$');
+        let layer = words.filter_map(|w| known.get(w)).map(|l| l + 1).max().unwrap_or(0);
+        // A name that is not one word is not found above, so everything behind it waits for it.
+        let plain = name(var).chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+        let layer = if plain { layer } else { out.iter().max().map_or(0, |l| l + 1) };
+        known.insert(name(var), layer);
+        out.push(layer);
+    }
+    out
+}
+
 fn build_classify_sql(
     input_ref: &str,
     stage_vars: &[(String, String)],
@@ -3741,15 +3878,24 @@ fn build_classify_sql(
     } else {
         sql.push_str("WITH ");
         let mut prev = input_ref.to_string();
-        for (i, (sv_name, sv_expr)) in stage_vars.iter().enumerate() {
+        let layers = layers(stage_vars);
+        // Variables that do not use each other share a layer: planning many layers takes long.
+        for i in 0..=layers.iter().copied().max().unwrap_or(0) {
             let cte_name = format!("_sv_{i}");
             if i > 0 {
                 sql.push_str(", ");
             }
-            sql.push_str(&format!(
-                "{cte_name} AS (SELECT *, ({sv_expr}) AS {sv_name} FROM {prev})"
-            ));
+            let own = stage_vars.iter().zip(&layers).filter(|(_, l)| **l == i);
+            let own: Vec<String> = own.map(|((name, expr), _)| format!("({expr}) AS {name}")).collect();
+            sql.push_str(&format!("{cte_name} AS (SELECT *, {} FROM {prev})", own.join(", ")));
             prev = cte_name;
+        }
+        if !layers.is_sorted() {
+            // The columns keep the order in which the variables are written.
+            let names: Vec<&str> = stage_vars.iter().map(|(n, _)| n.as_str()).collect();
+            let names = names.join(", ");
+            sql.push_str(&format!(", _sv AS (SELECT * EXCEPT ({names}), {names} FROM {prev})"));
+            prev = "_sv".to_string();
         }
         sql.push(' ');
         prev
@@ -4103,16 +4249,34 @@ fn check_fsm_columns(ir: &PipelineIR) -> Result<(), IrError> {
 /// the columns in trailers.
 fn check_contracts(ir: &PipelineIR) -> Result<(), IrError> {
     let mut known = None;
-    if ir.stages.values().any(|s| matches!(s.kind, StageKind::TransformSql { .. })) {
+    if ir.stages.values().any(|s| matches!(s.kind, StageKind::TransformSql { .. } | StageKind::TransformMap { .. })) {
         let lineage = crate::lineage::lineage(ir);
-        for (id, node) in &ir.stages {
-            let StageKind::TransformSql { inputs, compiled_sql, .. } = &node.kind else { continue };
-            if let Some((column, has)) = lineage.unknown_in_sql(inputs, compiled_sql).into_iter().next() {
-                return Err(invalid(id, &format!("the SQL uses the column '{column}', which its tables do not have; they have: {}", has.join(", "))));
+        for (id, node) in by_name(&ir.stages) {
+            match &node.kind {
+                StageKind::TransformSql { inputs, compiled_sql, .. } => {
+                    if let Some((column, has)) = lineage.unknown_in_sql(inputs, compiled_sql).into_iter().next() {
+                        return Err(invalid(id, &format!("the SQL uses the column '{column}', which its tables do not have; they have: {}", has.join(", "))));
+                    }
+                }
+                // A mapping, a condition, a variable or a function of the pipeline that names a column
+                // the input does not have would only fail when rows arrive.
+                StageKind::TransformMap { input, outputs, .. } => {
+                    let inputs = HashMap::from([(normalize_table_ref(input), input.clone())]);
+                    for o in outputs {
+                        // The variables are columns that the node makes itself.
+                        let found = lineage.unknown_in_sql(&inputs, &o.compiled_sql).into_iter().find(|(c, _)| c != "_port_id");
+                        if let Some((column, has)) = found {
+                            let has: Vec<&str> = has.iter().map(String::as_str).filter(|c| *c != "_port_id").collect();
+                            let m = format!("output '{}' uses the column '{column}', which '{input}' does not have; it has: {}", o.port, has.join(", "));
+                            return Err(invalid(id, &m));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
-    for (id, node) in &ir.stages {
+    for (id, node) in by_name(&ir.stages) {
         let Some(input) = node.kind.sink_input() else { continue };
         for col in node.frame.sums() {
             let Some(cols) = known.get_or_insert_with(|| known_stage_columns(ir)).get(input) else { break };
@@ -4123,7 +4287,7 @@ fn check_contracts(ir: &PipelineIR) -> Result<(), IrError> {
             }
         }
     }
-    for (id, node) in &ir.stages {
+    for (id, node) in by_name(&ir.stages) {
         let (input, keys) = match &node.kind {
             StageKind::SinkCall { input, keys, .. } => (input, keys.as_slice()),
             StageKind::SourceTree { input: Some(input), .. } => (input, &[][..]),

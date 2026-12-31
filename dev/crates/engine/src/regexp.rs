@@ -63,6 +63,10 @@ impl ScalarUDFImpl for Regexp {
         self.inner.return_field_from_args(args)
     }
 
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        self.inner.inner().coerce_types(arg_types)
+    }
+
     fn documentation(&self) -> Option<&Documentation> {
         self.inner.documentation()
     }

@@ -9,16 +9,17 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use ir::{FileServer, FileServerKind, HttpAuth, Pages, Sent};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, LINK, RETRY_AFTER};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, LINK, RETRY_AFTER};
 use reqwest::{redirect, Client, Response, StatusCode, Url};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
+use super::token::Tokens;
 use super::{Fetch, Fetched, Sending, AT_ONCE};
 use crate::soap::{self, Version};
 
-const TRIES: u32 = 5;
+pub(super) const TRIES: u32 = 5;
 
 /// A request with a body, ready to be sent.
 struct Post {
@@ -28,13 +29,15 @@ struct Post {
 }
 
 /// A server that asks for a longer pause is better called again later.
-const LONGEST_PAUSE: u64 = 120;
+pub(super) const LONGEST_PAUSE: u64 = 120;
 
 pub struct Api {
     client: Client,
     base: String,
     /// Sent only to the server in `base`.
     headers: HeaderMap,
+    /// For OAuth2: the secret goes there, and only the token to `base`.
+    tokens: Option<Tokens>,
     calm: Calm,
 }
 
@@ -123,6 +126,7 @@ impl Api {
             let name: HeaderName = k.parse().with_context(|| format!("'{k}' cannot be the name of a header"))?;
             all.insert(name, v.parse().with_context(|| format!("header '{k}' has a value that cannot be sent"))?);
         }
+        let mut tokens = None;
         if *auth == HttpAuth::None {
             if !["http", "https"].contains(&base.scheme()) {
                 bail!("'{url}' must start with https:// or http://");
@@ -130,21 +134,25 @@ impl Api {
         } else {
             super::check_encrypted(server, url)?;
             let secret = super::secret(server)?;
-            let (name, value) = match auth {
-                HttpAuth::Header(h) => {
-                    (h.parse().with_context(|| format!("'{h}' cannot be the name of a header"))?, secret)
-                }
-                HttpAuth::Basic => {
-                    use base64::{prelude::BASE64_STANDARD, Engine};
-                    let pair = format!("{}:{secret}", server.user.as_deref().unwrap_or_default());
-                    (reqwest::header::AUTHORIZATION, format!("Basic {}", BASE64_STANDARD.encode(pair)))
-                }
-                _ => (reqwest::header::AUTHORIZATION, format!("Bearer {secret}")),
-            };
-            let mut value: HeaderValue =
-                value.parse().with_context(|| format!("{} has characters that cannot be sent", server.secret_env))?;
-            value.set_sensitive(true);
-            all.insert(name, value);
+            if let HttpAuth::OAuth2 { token_url, scope } = auth {
+                tokens = Some(Tokens::new(server, token_url, scope.as_deref(), secret)?);
+            } else {
+                let (name, value) = match auth {
+                    HttpAuth::Header(h) => {
+                        (h.parse().with_context(|| format!("'{h}' cannot be the name of a header"))?, secret)
+                    }
+                    HttpAuth::Basic => {
+                        use base64::{prelude::BASE64_STANDARD, Engine};
+                        let pair = format!("{}:{secret}", server.user.as_deref().unwrap_or_default());
+                        (AUTHORIZATION, format!("Basic {}", BASE64_STANDARD.encode(pair)))
+                    }
+                    _ => (AUTHORIZATION, format!("Bearer {secret}")),
+                };
+                let mut value: HeaderValue =
+                    value.parse().with_context(|| format!("{} has characters that cannot be sent", server.secret_env))?;
+                value.set_sensitive(true);
+                all.insert(name, value);
+            }
         }
         let mut client = Client::builder()
             .user_agent(concat!("ClearPipe/", env!("CARGO_PKG_VERSION")))
@@ -166,16 +174,38 @@ impl Api {
                 client = client.add_root_certificate(c);
             }
         }
-        Ok(Self { client: client.build()?, base: url.clone(), headers: all, calm: Calm::new() })
+        Ok(Self { client: client.build()?, base: url.clone(), headers: all, tokens, calm: Calm::new() })
     }
 
     /// Any answer will do, except that the secret is not accepted.
     pub async fn reach(&self) -> Result<()> {
-        let status = self.client.get(&self.base).headers(self.headers.clone()).send().await?.status();
+        let mut headers = self.headers.clone();
+        if let Some(t) = &self.tokens {
+            headers.insert(AUTHORIZATION, t.fresh(&self.client).await?);
+        }
+        let status = self.client.get(&self.base).headers(headers).send().await?.status();
         if [401, 403].contains(&status.as_u16()) || status.is_server_error() {
             bail!("the server answers {status}");
         }
         Ok(())
+    }
+
+    /// The headers of every request, with a token if one is needed. `refused` are the ones that the
+    /// server did not take.
+    async fn signed(&self, refused: Option<&HeaderMap>) -> Result<HeaderMap> {
+        let mut headers = self.headers.clone();
+        if let Some(t) = &self.tokens {
+            headers.insert(AUTHORIZATION, t.get(&self.client, refused.and_then(|h| h.get(AUTHORIZATION))).await?);
+        }
+        Ok(headers)
+    }
+
+    /// What to say when the server does not let us in.
+    fn check(&self) -> &'static str {
+        match self.tokens {
+            Some(_) => "the token is not accepted; check 'scope' and what this client may do",
+            None => "check 'auth' and the secret of the connection",
+        }
     }
 
     fn address(&self, path: &str) -> Result<Url> {
@@ -196,8 +226,15 @@ impl Api {
         let at = |m: String| format!("{}: {m}", shown(&url));
         let mut pause = 1;
         for left in (0..TRIES).rev() {
-            let request = self.client.post(url.clone()).headers(post.headers.clone()).body(post.body.clone());
-            let (problem, wait) = match request.headers(self.headers.clone()).send().await {
+            let request = |signed: &HeaderMap| self.client.post(url.clone()).headers(post.headers.clone()).body(post.body.clone()).headers(signed.clone());
+            let mut signed = self.signed(None).await?;
+            let mut answer = request(&signed).send().await;
+            // The token may have been taken back. Who is not let in has given nothing, so the row can go again.
+            if self.tokens.is_some() && answer.as_ref().is_ok_and(|a| a.status() == StatusCode::UNAUTHORIZED && a.url() == &url) {
+                signed = self.signed(Some(&signed)).await?;
+                answer = request(&signed).send().await;
+            }
+            let (problem, wait) = match answer {
                 Err(e) if super::is_bad_certificate(&e) => return Ok(Sending::NotAccepted(at(super::BAD_CERTIFICATE.to_string()))),
                 Err(e) if e.is_builder() => return Err(e.without_url().into()),
                 Err(e) if e.is_connect() => (format!("{:#}", anyhow::Error::from(e.without_url())), None),
@@ -216,7 +253,7 @@ impl Api {
                         return Ok(Sending::Arrived);
                     }
                     let body = match body {
-                        Ok(b) => b,
+                        Ok(b) => without_secrets(&b, &signed),
                         Err(e) if status.is_success() => return Ok(Sending::Unknown(at(format!("{:#}", anyhow::Error::from(e.without_url()))))),
                         Err(_) => Default::default(),
                     };
@@ -238,7 +275,7 @@ impl Api {
                         // passed the row on already.
                         503 if wait.is_some() => (problem, wait),
                         400 | 413 | 422 => return Ok(Sending::Refused(problem)),
-                        401 | 403 => return Ok(Sending::NotAccepted(format!("{problem} (check 'auth' and the secret of the connection)"))),
+                        401 | 403 => return Ok(Sending::NotAccepted(format!("{problem} ({})", self.check()))),
                         404 | 405 | 406 | 410 | 415 => return Ok(Sending::NotAccepted(problem)),
                         _ => return Ok(Sending::Unknown(problem)),
                     }
@@ -373,7 +410,13 @@ impl Api {
         let mut pause = 1;
         for left in (0..TRIES).rev() {
             let place = if each { Some(self.calm.place().await?) } else { None };
-            let (problem, wait) = match self.try_ask(url, post, again).await {
+            let mut signed = self.signed(None).await?;
+            let mut answer = self.try_ask(url, post, again, &signed).await;
+            if self.tokens.is_some() && matches!(&answer, Ok(Err(r)) if r.status == Some(StatusCode::UNAUTHORIZED)) {
+                signed = self.signed(Some(&signed)).await?;
+                answer = self.try_ask(url, post, again, &signed).await;
+            }
+            let (problem, wait) = match answer {
                 Ok(Ok(page)) => return Ok(page),
                 Ok(Err(r)) if r.status == Some(StatusCode::NOT_FOUND) && post.is_none() => {
                     return Err(NotThere(format!("{}: {}", shown(url), r.problem)).into());
@@ -401,12 +444,12 @@ impl Api {
         unreachable!("the last try returns")
     }
 
-    async fn try_ask(&self, url: &Url, post: Option<&Post>, again: bool) -> reqwest::Result<Result<Page, Refused>> {
+    async fn try_ask(&self, url: &Url, post: Option<&Post>, again: bool, signed: &HeaderMap) -> reqwest::Result<Result<Page, Refused>> {
         let request = match post {
             None => self.client.get(url.clone()),
             Some(p) => self.client.post(url.clone()).headers(p.headers.clone()).body(p.body.clone()),
         };
-        let answer = request.headers(self.headers.clone()).send().await?;
+        let answer = request.headers(signed.clone()).send().await?;
         let status = answer.status();
         if post.is_some() && answer.url() != url {
             // The body may have been left behind on the way.
@@ -420,7 +463,7 @@ impl Api {
             let body = answer.bytes().await?.to_vec();
             return Ok(match of_soap {
                 false => Ok(Page { body, next }),
-                true => take_out(&body, kind.as_deref()).map(|body| Page { body, next }).map_err(|m| Refused::last(None, m)),
+                true => take_out(&body, kind.as_deref()).map_err(|_| take_out(&without_secrets(&body, signed), kind.as_deref()).err().unwrap_or_default()).map(|body| Page { body, next }).map_err(|m| Refused::last(None, m)),
             });
         }
         let wait = answer.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok());
@@ -428,15 +471,15 @@ impl Api {
             true => matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504),
             false => matches!(status.as_u16(), 429 | 503),
         };
-        let body = answer.bytes().await.unwrap_or_default();
+        let body = without_secrets(&answer.bytes().await.unwrap_or_default(), signed);
         if of_soap {
             if let Some(m) = take_out(&body, kind.as_deref()).err().filter(|m| m.starts_with("SOAP_FAULT")) {
                 return Ok(Err(Refused::last(Some(status), m)));
             }
         }
         let hint = match status {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => " (check 'auth' and the secret of the connection)",
-            _ => "",
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => format!(" ({})", self.check()),
+            _ => String::new(),
         };
         let problem = format!("the server answers {status}{hint}: {}", start_of(&body));
         Ok(Err(if passing { Refused { status: Some(status), problem, wait } } else { Refused::last(Some(status), problem) }))
@@ -499,8 +542,28 @@ fn same_server(a: &Url, b: &Url) -> bool {
     a.origin() == b.origin()
 }
 
+/// An answer without what the request was signed with; some servers repeat the request in their
+/// error messages.
+fn without_secrets(body: &[u8], signed: &HeaderMap) -> Vec<u8> {
+    let secrets = signed.values().filter(|v| v.is_sensitive()).filter_map(|v| v.to_str().ok());
+    hide(body, secrets.map(|s| s.split_once(' ').map_or(s, |(_, s)| s)))
+}
+
+pub(super) fn hide<'s>(text: &[u8], secrets: impl IntoIterator<Item = &'s str>) -> Vec<u8> {
+    let mut out = text.to_vec();
+    // A shorter one could be part of any word.
+    for s in secrets.into_iter().filter(|s| s.len() >= 6) {
+        let mut from = 0;
+        while let Some(at) = out[from..].windows(s.len()).position(|w| w == s.as_bytes()) {
+            out.splice(from + at..from + at + s.len(), *b"***");
+            from += at + 3;
+        }
+    }
+    out
+}
+
 /// Without the query, which may hold personal data.
-fn shown(url: &Url) -> String {
+pub(super) fn shown(url: &Url) -> String {
     let mut u = url.clone();
     if u.query().is_some() {
         u.set_query(Some("…"));

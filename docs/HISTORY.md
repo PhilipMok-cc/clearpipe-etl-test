@@ -38,7 +38,7 @@ Each project has its own git repo: `.clearpipe/history.git`. Git does not need t
 
 - Completely separate from your own git. ClearPipe does not read or write to your `.git`, nor does it add commits, branches, or tags. The same applies if the project is placed within another large repo.
 - Versions are not automatically deleted. The history of the demo project is about 0.2 MB; only changed files are added during each save.
-- When backing up a project, you must also back up `.clearpipe/history.git` to retain the history.
+- The history is in `.clearpipe/history.git`. `clearpipe backup` takes it along, see [BACKUP.md](BACKUP.md).
 - If git is installed, you can view it directly:
 
 ```bash

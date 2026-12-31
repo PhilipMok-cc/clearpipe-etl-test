@@ -415,3 +415,33 @@ fn mistakes_in_the_columns_of_an_input_are_named() {
     assert!(wrong("version = \"1\"", "inputs = [\"raw\"]").contains("keep [input.raw] only"));
     assert!(wrong("id = \"string! pii\"\namt = \"int64\"\n", "").contains("[input.raw] has no columns"));
 }
+
+/// What is marked as unfinished stops the pipeline, says all of it, and is shown on its node.
+#[test]
+fn an_unfinished_pipeline_does_not_compile_and_says_what_is_to_be_done() {
+    let p = Project::new();
+    let whole = p.text("", &subflow("s", "split", "[inputs]\nraw = \"src\""), &[("o", "s.big")]);
+    let said = |text: &str| p.compile(text).unwrap_err().to_string();
+    p.compile(&whole).unwrap();
+    // On the pipeline, on a node, and more than one.
+    let marked = whole.replacen("id = \"src\"", "id = \"src\"\nunfinished = [\"which file?\", \"ask risk\"]", 1);
+    let marked = marked.replacen("~~~~toml pipeline\n", "~~~~toml pipeline\nunfinished = \"from job J1\"\n", 1);
+    let e = said(&marked);
+    assert!(e.contains("\n- from job J1\n- src: which file?\n- src: ask risk\n"), "{e}");
+    // Another mistake is said together with it.
+    let e = said(&marked.replacen("s.big", "s.none", 1));
+    assert!(e.contains("- src: ask risk\n- ") && e.contains("none"), "{e}");
+    // A mark that says nothing is a mistake.
+    for bad in ["true", "\"\"", "[]", "[1]"] {
+        let e = said(&whole.replacen("id = \"src\"", &format!("id = \"src\"\nunfinished = {bad}"), 1));
+        assert!(e.contains("'unfinished' says what is still to be done"), "{bad}: {e}");
+    }
+    // The rest of the pipeline can still be looked at.
+    assert!(compile_ready_nodes(&parse_pipe_md(&marked).unwrap(), &p.defaults()).unwrap().stages.contains_key("src"));
+    // In the file of a subflow.
+    let file = p.path().join("pipelines/split.pipe.md");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replacen("~~~~toml pipeline\n", "~~~~toml pipeline\nunfinished = \"the limit\"\n", 1)).unwrap();
+    let e = said(&whole);
+    assert!(e.contains("- s (pipelines/split.pipe.md): the limit"), "{e}");
+}

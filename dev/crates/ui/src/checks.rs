@@ -37,6 +37,10 @@ pub fn day(root: &Path, env: &str, defaults: &ProjectDefaults, date: Option<&str
 /// The pipelines that have a contract, with their files. Not those that get their rows from another
 /// pipeline or a service, because they are not run by themselves.
 fn pipelines(root: &Path, defaults: &ProjectDefaults) -> Vec<(String, String)> {
+    ir::dataset::remember(|| with_contracts(root, defaults))
+}
+
+fn with_contracts(root: &Path, defaults: &ProjectDefaults) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = std::fs::read_dir(root.join("pipelines"))
         .into_iter()
         .flatten()

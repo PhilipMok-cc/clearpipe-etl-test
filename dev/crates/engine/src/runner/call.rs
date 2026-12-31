@@ -257,6 +257,9 @@ pub fn without_writes(ir: &PipelineIR) -> Dry {
 /// Files that [`prepare`] reads, to see when they change. A folder or a pattern gives the files that
 /// are there now.
 pub fn shared_files(ir: &PipelineIR, resolved: &ResolvedParams, cfg: &EngineConfig) -> Result<Vec<PathBuf>> {
+    // With a progress of its own: a service asks this every second with the same `cfg`, and every
+    // Executor adds its folders to the progress it is given, which nothing takes out again.
+    let cfg = &EngineConfig { progress: Arc::default(), ..cfg.clone() };
     let exec = Executor::with_lineage(ir, resolved, cfg, true, PiiLineageReport::default())?;
     let mut out = Vec::new();
     for id in shared_stages(ir) {
@@ -288,4 +291,25 @@ pub fn reads_elsewhere(ir: &PipelineIR) -> bool {
     shared_stages(ir).iter().filter_map(|id| ir.stages.get(id)).any(|s| {
         s.remote.is_some() || matches!(s.kind, StageKind::SourceDb { .. })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A service asks for these files every second, for as long as it is loaded.
+    #[test]
+    fn listing_the_shared_files_leaves_nothing_behind() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a.csv"), "k\nx\n").unwrap();
+        let md = format!("~~~~toml pipeline\nid = \"p\"\n~~~~\n\n~~~~toml node\nid = \"src\"\ntype = \"source.file\"\nuri = \"{}/a.csv\"\n[schema]", d.path().display().to_string().replace('\\', "/"))
+            + "\nk = \"string\"\n~~~~\n\n~~~~toml node\nid = \"out\"\ntype = \"sink.file\"\ninput = \"src\"\nuri = \"o.csv\"\n~~~~\n";
+        let ir = ir::compile_pipeline(&pipemd::parse_pipe_md(&md).unwrap(), &ir::ProjectDefaults::default()).unwrap();
+        let resolved = ir::resolve_params(std::path::Path::new("."), &[], &[], "dev", &HashMap::new(), None).unwrap();
+        let cfg = EngineConfig::default();
+        for _ in 0..3 {
+            shared_files(&ir, &resolved, &cfg).unwrap();
+        }
+        assert!(cfg.progress.folders().is_empty(), "{:?}", cfg.progress.folders());
+    }
 }

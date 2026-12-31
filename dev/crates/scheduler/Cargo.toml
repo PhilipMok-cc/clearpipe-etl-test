@@ -8,6 +8,7 @@ license.workspace = true
 pipemd.workspace = true
 ir.workspace = true
 engine.workspace = true
+compare.workspace = true
 versions.workspace = true
 connectors.workspace = true
 libc.workspace = true

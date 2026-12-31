@@ -199,7 +199,7 @@ impl TableProvider for LiveTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -311,12 +311,17 @@ impl Executor<'_> {
     pub(super) async fn settle_live(&mut self, table: &str) -> Result<()> {
         let Some((live, _)) = self.live.get(table) else { return Ok(()) };
         let mut out = self.store.writer();
-        live.read_into(&mut out).await?;
+        let read = live.read_into(&mut out).await;
+        if read.is_err() && self.store.is_cut_short() {
+            // The rest of the file is not wanted.
+            self.live.remove(table);
+        }
+        read?;
         self.register(table, out.finish()?)
     }
 
     /// Count what the source has given, and judge it.
-    async fn finish_live(&mut self, id: &str) -> Result<()> {
+    pub(super) async fn finish_live(&mut self, id: &str) -> Result<()> {
         let Some((live, closing)) = self.live.remove(id) else { return Ok(()) };
         if !self.tables.contains_key(id) {
             self.ctx.deregister_table(id)?;

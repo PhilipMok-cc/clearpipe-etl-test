@@ -722,7 +722,7 @@ fn a_state_file_of_the_first_version_is_brought_up_to_date() {
         .execute_batch(
             "DROP TABLE alerts; ALTER TABLE jobs DROP COLUMN stop; ALTER TABLE jobs DROP COLUMN progress;
              ALTER TABLE jobs DROP COLUMN told; ALTER TABLE jobs DROP COLUMN worker;
-             ALTER TABLE jobs DROP COLUMN nodes;
+             ALTER TABLE jobs DROP COLUMN nodes; ALTER TABLE jobs DROP COLUMN usage;
              ALTER TABLE attempts DROP COLUMN unfinished;
              ALTER TABLE batches DROP COLUMN slot_when; ALTER TABLE batches DROP COLUMN slot_time;
              ALTER TABLE batches DROP COLUMN deadline_at; ALTER TABLE batches DROP COLUMN warned_at;
@@ -772,7 +772,7 @@ fn a_check_that_only_warns_is_told() {
     let b = bench(t.path(), "2026-12-22 23:00", |s| match (s.job.as_str(), Outcome::done()) {
         ("load", Outcome::Done { rows, run_id, audit, nodes, .. }) => {
             let why = "RECONCILIATION_CONTRACT_FAILED [rows]: 6 != 1 (only a warning)".to_string();
-            Outcome::Done { rows, run_id, audit, nodes, message: Some(why.clone()), unmet: vec![why] }
+            Outcome::Done { rows, run_id, audit, nodes, message: Some(why.clone()), unmet: vec![why], usage: None }
         }
         (_, o) => o,
     });

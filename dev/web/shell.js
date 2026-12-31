@@ -7,7 +7,7 @@
   const T = window.TEXT.shell, { icon } = window.ICONS;
   const BUILD = ["pipeline", "subflow", "format", "dataset", "schedule", "service", "params", "calendar", "connection"];
   const MONITOR = ["schedule", "service"];
-  const PAGE = { "/monitor": "overview", "/checks": "checks", "/dictionary": "dictionary", "/format": "format", "/dataset": "dataset", "/schedule": "schedule", "/service": "service", "/params": "params", "/calendar": "calendar", "/connection": "connection", "/project": "project", "/history": "history", "/release": "history", "/users": "project" };
+  const PAGE = { "/monitor": "overview", "/checks": "checks", "/compare": "compare", "/dictionary": "dictionary", "/format": "format", "/dataset": "dataset", "/schedule": "schedule", "/service": "service", "/params": "params", "/calendar": "calendar", "/connection": "connection", "/project": "project", "/history": "history", "/release": "history", "/users": "project" };
 
   // ---- kept by the browser ----
   const read = (store, key, none) => {
@@ -35,7 +35,7 @@
   function href(mode, key) {
     const at = key.indexOf(":"), kind = key.slice(0, at), id = key.slice(at + 1);
     if (kind === "overview") return "/monitor";
-    if (kind === "checks") return "/checks";
+    if (["checks", "compare"].includes(kind)) return `/${kind}`;
     // Somebody who may not look has only their own password there.
     if (key === "project:" && !may("look")) return "/users";
     if (["dictionary", "project", "history"].includes(kind)) return `/${kind}`;
@@ -47,7 +47,7 @@
   function here() {
     const q = new URLSearchParams(location.search), kind = PAGE[location.pathname];
     if (!kind) return { mode: "build", key: q.get("file") ? `pipeline:${q.get("file")}` : "" };
-    if (["overview", "checks"].includes(kind)) return { mode: "monitor", key: `${kind}:` };
+    if (["overview", "checks", "compare"].includes(kind)) return { mode: "monitor", key: `${kind}:` };
     // Somebody with only Monitor stays there for their own password.
     if (kind === "project" && !may("look")) return { mode: "monitor", key: "project:" };
     if (["dictionary", "project", "history"].includes(kind)) return { mode: "build", key: `${kind}:` };
@@ -57,7 +57,7 @@
     if (!id) return { mode, key: kind === "schedule" ? "schedules:" : "" };
     return { mode, key: `${kind}:${id}` };
   }
-  const nameOf = (key) => (key === "overview:" ? T.overview : key === "checks:" ? T.checks : key === "schedules:" ? T.schedules : key === "dictionary:" ? T.dictionary : key === "project:" ? (manages() ? T.projectAll : may("look") ? T.project : window.TEXT.users.ownPassword) : key === "history:" ? T.historyAll : itemOf(key)?.name || key.slice(key.indexOf(":") + 1).split("/").pop().replace(/\.(pipe|format)\.md$/, ""));
+  const nameOf = (key) => (key === "overview:" ? T.overview : key === "checks:" ? T.checks : key === "compare:" ? T.compare : key === "schedules:" ? T.schedules : key === "dictionary:" ? T.dictionary : key === "project:" ? (manages() ? T.projectAll : may("look") ? T.project : window.TEXT.users.ownPassword) : key === "history:" ? T.historyAll : itemOf(key)?.name || key.slice(key.indexOf(":") + 1).split("/").pop().replace(/\.(pipe|format)\.md$/, ""));
   const iconOf = (key) => (key === "overview:" ? "home" : key === "checks:" ? "checks" : key === "schedules:" ? "schedule" : key === "dictionary:" ? "dictionary" : key === "project:" ? "project" : key === "history:" ? "history" : itemOf(key)?.kind || key.slice(0, key.indexOf(":")));
 
   // ---- the frame ----
@@ -86,10 +86,10 @@
     document.body.classList.toggle("no-admin", !may("admin"));
     lookOnly();
     // An operator has only Monitor: the design can hold rows of real data in its tests.
-    if (!may("look") && (here().mode === "build" || ["checks:", "project:"].includes(here().key)) && location.pathname !== "/users") location.replace("/monitor");
+    if (!may("look") && (here().mode === "build" || ["checks:", "compare:", "project:"].includes(here().key)) && location.pathname !== "/users") location.replace("/monitor");
   }
   // On the pages of the design, somebody who may only look gets no fields and no buttons that change.
-  const EDITED = "#inspectorContent, #side, #body", LOOKS = "#inspBackOverview, #inspPeekBtn, #inspJumpMdBtn, #inspOpenSub, #inspOpenMapper, #inspOpenFsm, [data-pick-stage], [data-tab], [data-sel], [data-year], [data-node], .badge-clickable, .cp-new";
+  const EDITED = "#inspectorContent, #side, #body", LOOKS = "#inspBackOverview, #inspPeekBtn, #inspAllBtn, #inspJumpMdBtn, #inspOpenSub, #inspOpenMapper, #inspOpenFsm, [data-pick-stage], [data-tab], [data-sel], [data-year], [data-node], .badge-clickable, .cp-new";
   function lookOnly() {
     const { mode, key } = here(), kind = key.slice(0, key.indexOf(":"));
     if (may("build") && !P.locked || mode !== "build" || !BUILD.includes(kind) || kind === "dataset") return;
@@ -112,6 +112,10 @@
     rights();
     follow();
     if (me.quit) offerToQuit();
+    const which = document.createElement("div");
+    which.className = "cp-version";
+    which.textContent = `ClearPipe ${me.version}`;
+    side.querySelector(".cp-foot").append(which);
     const at = document.createElement("div");
     at.className = "cp-me";
     if (!me.name) {
@@ -178,7 +182,7 @@
     const fits = (x) => !find || `${x.name} ${x.title}`.toLowerCase().includes(find);
     const row = (k, item) => `<a class="cp-it${item?.error ? " bad" : ""}" href="${esc(href(mode, k))}" title="${esc([nameOf(k), item?.title, item?.error].filter(Boolean).join("\n"))}"${k === key ? ' aria-current="page"' : ""}><span>${esc(nameOf(k))}</span>${item?.error ? `<i>${T.broken}</i>` : ""}</a>`;
     let html = problem ? `<p class="cp-err" role="alert">${esc(problem)}</p>` : "";
-    if (mode === "monitor") html += `<a class="cp-gh" href="/monitor" title="${T.overview}"${key === "overview:" ? ' aria-current="page"' : ""}>${icon("home")}<span>${T.overview}</span></a>${may("look") ? `<a class="cp-gh" href="/checks" title="${T.checks}"${key === "checks:" ? ' aria-current="page"' : ""}>${icon("checks")}<span>${T.checks}</span></a>` : ""}`;
+    if (mode === "monitor") html += `<a class="cp-gh" href="/monitor" title="${T.overview}"${key === "overview:" ? ' aria-current="page"' : ""}>${icon("home")}<span>${T.overview}</span></a>${may("look") ? `<a class="cp-gh" href="/checks" title="${T.checks}"${key === "checks:" ? ' aria-current="page"' : ""}>${icon("checks")}<span>${T.checks}</span></a><a class="cp-gh" href="/compare" title="${T.compare}"${key === "compare:" ? ' aria-current="page"' : ""}>${icon("compare")}<span>${T.compare}</span></a>` : ""}`;
     for (const kind of kinds) {
       const of = P.items.filter((x) => x.kind === kind), shown = of.filter(fits);
       if (find && !shown.length) continue;
@@ -317,14 +321,273 @@
     if (!r.ok) throw new Error(v.error);
     return v;
   }
+  /** The tables of a connection, to choose one. `chosen` takes its name and may take time. */
+  function chooseTable(connection, chosen) {
+    const d = document.createElement("dialog");
+    d.className = "cp-ask";
+    d.innerHTML = `<form method="dialog"><h2>${tx`Choose a table`}</h2><p>${esc(connection)}</p><input type="search" placeholder="${tx`Find a table`}" aria-label="${tx`Find a table`}" autocomplete="off" spellcheck="false" />
+      <div class="set-found" role="group" aria-label="${tx`Tables`}"></div><div class="err" role="alert"></div><div class="acts"><button value="cancel">${tx`Cancel`}</button></div></form>`;
+    document.body.append(d);
+    const find = d.querySelector("input"), list = d.querySelector(".set-found"), err = d.querySelector(".err"), note = (text) => { list.innerHTML = `<p>${esc(text)}</p>`; };
+    let all = null, more = false;
+    const MOST = 200;
+    const show = () => {
+      if (!all) return;
+      const words = find.value.trim().toLowerCase(), fits = all.filter((t) => t.name.toLowerCase().includes(words));
+      list.innerHTML = fits.slice(0, MOST).map((t) => `<button type="button" data-table="${esc(t.name)}">${esc(t.name)}${t.view ? ` <small>${tx`view`}</small>` : ""}</button>`).join("")
+        + (fits.length ? "" : `<p>${tx`No table found that this user may see.`}</p>`)
+        + (fits.length > MOST ? `<p>${tx`${fits.length - MOST} more. Type a part of the name.`}</p>` : "")
+        + (more ? `<p>${tx`The database has more tables than can be listed. The name of another can be typed.`}</p>` : "");
+    };
+    find.addEventListener("input", show);
+    // Enter would close the dialog without a choice.
+    find.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); list.querySelector("[data-table]")?.focus(); } });
+    list.addEventListener("click", async (e) => {
+      const name = e.target.closest("[data-table]")?.dataset.table;
+      if (!name) return;
+      all = null;
+      note(tx`Reading the columns…`);
+      await chosen(name, () => d.open);
+      d.close();
+    });
+    d.addEventListener("close", () => d.remove());
+    note(tx`Asking the database…`);
+    d.showModal();
+    api("/api/connection/tables", { id: connection }).then((v) => { all = v.tables; more = v.more; show(); }, (e) => { list.innerHTML = ""; err.textContent = e.message; });
+  }
+
+  window.chooseTable = chooseTable;
+
+  // The file that a new pipeline starts from: sent when it is chosen, so that its rows can be shown.
+  // Gives what to ask the program for, or null while something is missing.
+  function ownFile(d, tell) {
+    const box = d.querySelector(".own"), pick = d.querySelector("[data-own]"), name = d.querySelector("[name=name]"), create = d.querySelector("[type=submit]");
+    let uri = "", sheets = null, filled = "", at = 0, turns = 0;
+    // Overviews that were made, by what was asked for, with the checks that were taken from each.
+    let seen = new Map(), wanted = "";
+    const table = (v) => `<div class="rows"><table><thead><tr>${v.headings.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${v.sample.slice(0, 5).map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+    const way = (s) => (s.turned ? s.left : s.top);
+    const chosen = () => sheets.filter((s) => s.on);
+    // One table is possible when the columns are the same, in any order.
+    const alike = () => chosen().length > 1 && new Set(chosen().map((s) => JSON.stringify([s.turned, s.settings().range, [...way(s).headings].sort()]))).size === 1;
+    const one = (s) => ({ sample: uri, sheets: [{ name: s.name, left: s.turned }], together: false });
+    const asTable = () => !!box.querySelector("[data-together]")?.checked;
+    const all = () => ({ sample: uri, sheets: chosen().map((s) => ({ name: s.name, left: s.turned })), together: true });
+    /** The overview of what is chosen now, below the first rows. */
+    const overview = async () => {
+      const ask = !sheets ? { sample: uri } : asTable() ? all() : way(sheets[at]) ? one(sheets[at]) : null, O = window.TEXT.overview;
+      const place = box.querySelector(".ov"), sum = box.querySelector(".ov-sum");
+      if (!ask || !place) return;
+      const key = (wanted = JSON.stringify(ask));
+      if (!seen.has(key)) seen.set(key, { picked: new Map(), found: api("/api/file/overview", ask) });
+      const { picked, found } = seen.get(key);
+      sum.textContent = O.reading;
+      try {
+        const [o] = await found;
+        // Something else was chosen in the meantime.
+        if (key !== wanted || !place.isConnected) return;
+        sum.textContent = window.dataOverview.sum(o);
+        window.dataOverview.show(place, o, { picked });
+      } catch (e) {
+        if (key === wanted && place.isConnected) sum.textContent = O.failed(e.message);
+      }
+    };
+    const below = (v) => `<details class="ov-first"><summary>${esc(window.TEXT.overview.firstRows)}</summary>${table(v)}</details>`;
+    const place = `<p class="ov-sum"></p><div class="ov"></div>`;
+    const taken = (ask, sheet) => [...(seen.get(JSON.stringify(ask))?.picked.values() || [])].map((c) => ({ ...c, sheet }));
+    const show = () => {
+      if (!sheets) return;
+      const s = sheets[at], together = box.querySelector("[data-together]")?.checked;
+      box.innerHTML = `<fieldset><legend>${esc(M.sheets)}</legend><small>${esc(M.sheetsHint)}</small><ul>${sheets.map((x, i) => `<li><label><input type="checkbox" data-sheet="${i}"${x.on ? " checked" : ""}${way(x) ? "" : " disabled"}> ${esc(x.name)}</label>${way(x) ? `<button type="button" data-see="${i}" aria-pressed="${i === at}" aria-label="${esc(M.preview(x.name))}">${esc(M.look)}</button>` : `<small>${esc(M.noTable)}</small>`}</li>`).join("")}</ul></fieldset>
+        ${alike() ? `<label class="tick"><input type="checkbox" data-together${together ? " checked" : ""}> ${esc(M.together)}<small>${esc(M.togetherHint)}</small></label>` : ""}
+        ${way(s) ? `<div class="which"><b>${esc(M.preview(s.name))}</b> <span>${esc(s.turned ? M.turned : M.upright)}</span>${s.top && s.left ? `<button type="button" data-turn>${esc(M.turn)}</button>` : ""}</div>${place}${below(way(s))}` : ""}`;
+      overview();
+    };
+    box.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-see], [data-turn]");
+      if (!b) return;
+      if (b.dataset.see) at = +b.dataset.see;
+      else sheets[at].turned = !sheets[at].turned;
+      const again = b.dataset.see ? `[data-see="${at}"]` : "[data-turn]";
+      show();
+      box.querySelector(again)?.focus();
+    });
+    box.addEventListener("change", (e) => {
+      const i = e.target.dataset.sheet;
+      if (e.target.matches("[data-together]")) return void overview();
+      if (i === undefined) return;
+      sheets[i].on = e.target.checked;
+      if (e.target.checked) at = +i;
+      tell("");
+      show();
+      box.querySelector(`[data-sheet="${i}"]`)?.focus();
+    });
+    pick.addEventListener("change", async () => {
+      const file = pick.files[0], turn = ++turns;
+      (uri = ""), (sheets = null), (at = 0), (seen = new Map());
+      box.innerHTML = "";
+      tell("");
+      if (!file) return void (create.disabled = false);
+      create.disabled = true;
+      box.innerHTML = `<p>${esc(M.readingFile(file.name))}</p>`;
+      try {
+        const to = await sendFile(file);
+        if (turn !== turns) return;
+        if (!to) return void ((pick.value = ""), (box.innerHTML = ""));
+        const v = await api("/api/file/look", { uri: to });
+        if (turn !== turns) return;
+        uri = to;
+        if (v.sheets) {
+          sheets = v.sheets.map((s) => ({ ...s, on: false, settings() { return way(this).settings; } }));
+          at = Math.max(0, sheets.findIndex(way));
+          if (way(sheets[at])) sheets[at].on = true;
+          show();
+        } else {
+          box.innerHTML = `${place}${v.headings ? below(v) : ""}`;
+          overview();
+        }
+        // The day in the name of a file is not part of what the pipeline is called.
+        const plain = file.name.replace(/\.gz$/i, "").replace(/\.[^.]*$/, "").replace(/\d{8}|\d{4}-\d{2}-\d{2}/, "").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+        if (!name.value.trim() || name.value === filled) name.value = filled = /^[a-z]/.test(plain) ? plain : `load_${plain}`.replace(/_$/, "");
+      } catch (e) {
+        if (turn !== turns) return;
+        (pick.value = ""), (box.innerHTML = "");
+        tell(e.message);
+      } finally {
+        if (turn === turns) create.disabled = false;
+      }
+    });
+    return () => {
+      if (!uri) return {};
+      if (!sheets) return { sample: uri, checks: taken({ sample: uri }, "") };
+      if (!chosen().length) return void tell(M.noSheet);
+      const together = asTable();
+      return { ...all(), together, checks: together ? taken(all(), "") : chosen().flatMap((s) => taken(one(s), s.name)) };
+    };
+  }
+
+  // The table or the query that a new pipeline starts from. Like ownFile, it gives what to ask for.
+  function ownDatabase(d, tell) {
+    const el = d.querySelector(".db"), O = window.TEXT.overview, name = d.querySelector("[name=name]");
+    const place = el.querySelector(".ov"), sum = el.querySelector(".ov-sum"), box = el.querySelector(".own"), more = el.querySelector("[data-all]"), hint = el.querySelector("[data-few]");
+    const on = el.querySelector("[data-on]"), table = el.querySelector("[data-table-name]"), sql = el.querySelector("[data-sql]"), where = el.querySelector("[data-condition]");
+    let columns = [], of = "", filled = "", turn = 0, picked = new Map(), all = false, started = false;
+    const byQuery = () => el.querySelector("[data-way]").value === "sql";
+    const what = () => (byQuery() ? { sql: sql.value.trim() } : { table: table.value.trim(), condition: where.value.trim() });
+    const ready = () => on.value && Object.values(what())[0];
+    /** Checks belong to the columns that were looked at. */
+    const forget = () => { turn++; picked = new Map(); all = false; more.hidden = hint.hidden = true; box.hidden = true; place.innerHTML = sum.textContent = ""; tell(""); };
+    const ways = () => el.querySelectorAll("[data-for-way]").forEach((x) => { x.hidden = x.dataset.forWay !== (byQuery() ? "sql" : "table"); });
+    async function look() {
+      if (!ready()) return tell(byQuery() ? M.noSql : M.noTableYet);
+      const mine = ++turn;
+      tell("");
+      box.hidden = false;
+      sum.textContent = O.reading;
+      try {
+        const o = await api("/api/connection/overview", { id: on.value, ...what(), all });
+        if (mine !== turn) return;
+        sum.textContent = window.dataOverview.sum(o);
+        more.hidden = o.whole || all;
+        // The first rows show what a column holds, not what is always true of it.
+        const few = !more.hidden;
+        if (few) o.columns.forEach((c) => { c.checks = []; });
+        hint.hidden = !few;
+        window.dataOverview.show(place, o, { picked });
+      } catch (e) {
+        if (mine === turn) sum.textContent = e.message;
+      }
+    }
+    async function read() {
+      const t = table.value.trim(), c = on.value;
+      forget();
+      (columns = []), (of = "");
+      if (!t || !c) return;
+      const mine = turn;
+      look();
+      const plain = t.split(".").pop().replace(/["`[\]]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+      if (!name.value.trim() || name.value === filled) name.value = filled = /^[a-z]/.test(plain) ? plain : `load_${plain}`.replace(/_$/, "");
+      try {
+        const v = await api("/api/connection/columns", { id: c, table: t });
+        // Without the columns the pipeline takes them as they come.
+        if (table.value.trim() === t && on.value === c) (columns = v.columns), (of = t);
+      } catch { if (mine === turn) of = ""; }
+    }
+    el.querySelector("[data-pick-table]").addEventListener("click", () => {
+      if (!on.value) return tell(M.noDatabase);
+      window.chooseTable(on.value, async (t, open) => { if (open()) { table.value = t; where.value = ""; read(); } });
+    });
+    table.addEventListener("change", () => { where.value = ""; read(); });
+    // What is shown is of the condition before; the database is asked again with the new one.
+    [sql, where].forEach((x) => x.addEventListener("input", () => { if (!box.hidden) forget(); }));
+    const again = () => { forget(); look(); };
+    el.querySelectorAll("[data-look]").forEach((x) => x.addEventListener("click", again));
+    where.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); again(); } });
+    more.addEventListener("click", () => { all = true; more.hidden = hint.hidden = true; look(); });
+    on.addEventListener("change", () => { table.value = where.value = ""; columns = []; forget(); });
+    el.querySelector("[data-way]").addEventListener("change", () => { forget(); ways(); });
+    el.querySelector("[data-new-connection]").addEventListener("click", () => { d.close(); make("connection"); });
+    ways();
+    return {
+      async start() {
+        if (started) return;
+        started = true;
+        try {
+          const { databases } = await api("/api/databases");
+          on.innerHTML = databases.map((x) => `<option>${esc(x)}</option>`).join("");
+          el.querySelector("[data-none]").hidden = !!databases.length;
+          el.querySelector("[data-some]").hidden = !databases.length;
+        } catch (e) { started = false; tell(e.message); }
+      },
+      given() {
+        if (!on.value) return void tell(M.noDatabase);
+        if (!ready()) return void tell(byQuery() ? M.noSql : M.noTableYet);
+        return { connection: on.value, ...what(), columns: !byQuery() && of === table.value.trim() ? columns : [], checks: [...picked.values()] };
+      },
+    };
+  }
+
+  /** Send a file of this person to data/in; the place in the project, or null when it was not agreed. */
+  async function sendFile(file) {
+    const A = window.TEXT.addStep;
+    if (file.size > 60 * 1024 * 1024) throw new Error(A.tooBig);
+    const send = async (more) => {
+      let r;
+      try {
+        r = await fetch(`/api/file?name=${encodeURIComponent(file.name)}${more}`, { method: "POST", body: file });
+      } catch {
+        throw new Error(window.TEXT.offline);
+      }
+      const v = reply(await r.json().catch(() => ({ error: `HTTP ${r.status}` })));
+      if (!r.ok) throw new Error(v.error);
+      return v;
+    };
+    let r = await send("");
+    if (r.taken) {
+      if (!confirm(A.replace(r.uri))) return null;
+      r = await send("&replace=1");
+    }
+    return r.uri;
+  }
+  window.sendFile = sendFile;
+
   function make(kind) {
     const t = M[kind], of = (...kinds) => P.items.filter((x) => kinds.includes(x.kind));
     const field = (name, label, hint, input) => `<label data-for="${name}">${esc(label)}${input || `<input name="${name}" autocomplete="off" spellcheck="false">`}${hint ? `<small>${esc(hint)}</small>` : ""}</label>`;
     const choose = (name, all) => `<select name="${name}">${all.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("")}</select>`;
     const files = (list) => list.map((x) => [x.id, x.name]);
     const parts = [field("name", M.name, t.nameHint)];
+    if (kind === "pipeline") parts.unshift(`<fieldset class="from"><legend>${esc(M.startFrom)}</legend>${[["file", M.fromFile], ["db", M.fromDatabase], ["", M.fromNothing]].map(([v, l], i) => `<label><input type="radio" name="start" value="${v}"${i ? "" : " checked"}>${esc(l)}</label>`).join("")}</fieldset>
+      <div data-start="file"><label>${esc(M.ownFile)}<input type="file" data-own accept=".csv,.tsv,.txt,.dat,.gz,.xlsx,.xlsm,.xlsb,.xls,.ods,.parquet"><small>${esc(M.ownFileHint)}</small></label><div class="own" aria-live="polite"></div></div>
+      <div data-start="db" class="db" hidden><div data-none hidden><p>${esc(M.noDatabases)} <button type="button" data-new-connection>${esc(M.connection.title)}</button></p></div>
+        <div data-some><label>${esc(M.database)}<select data-on></select></label>
+        <label>${esc(M.readWhat)}<select data-way><option value="table">${esc(M.aTable)}</option><option value="sql">${esc(M.aQuery)}</option></select><small>${esc(M.databaseHint)}</small></label>
+        <div class="line" data-for-way="table"><label>${esc(M.table)}<input data-table-name autocomplete="off" spellcheck="false"></label><button type="button" data-pick-table>${esc(M.chooseTable)}</button></div>
+        <div class="line" data-for-way="table"><label>${esc(M.condition)}<input data-condition autocomplete="off" spellcheck="false" placeholder="${esc(M.conditionLike)}"></label><button type="button" data-look>${esc(M.lookAgain)}</button></div>
+        <div data-for-way="sql"><label>SQL<textarea data-sql spellcheck="false" placeholder="SELECT …"></textarea></label><p><button type="button" data-look>${esc(window.TEXT.overview.open)}</button></p></div>
+        <div class="own" aria-live="polite" hidden><p class="ov-sum"></p><p data-few hidden>${esc(M.fewRows)}</p><p><button type="button" data-all hidden>${esc(M.lookAtMore)}</button></p><div class="ov"></div></div></div></div>`);
     if (!["dataset", "params", "calendar", "connection"].includes(kind)) parts.push(field("title", M.about, M.aboutHint));
-    if (kind === "format") parts.push(field("format", M.fileKind, "", choose("format", [["csv", "CSV"], ["fixed", M.fixed]])), field("sample", M.sample, M.sampleHint));
+    if (kind === "format") parts.push(field("format", M.fileKind, "", choose("format", [["csv", "CSV"], ["fixed", M.fixed], ["rules", M.rules]])), field("sample", M.sample, M.sampleHint), field("rules", M.rulesFor, M.rulesHint, choose("rules", [...of("dataset").map((x) => [x.id, x.name]), ["format:excel", "Excel"], ["format:json", "JSON"], ["format:xml", "XML"], ["format:parquet", "Parquet"], ["format:database", M.rulesQuery]])));
     if (kind === "service") parts.push(field("from", M.startedBy, "", choose("from", [["api", M.byCall], ["file", M.byFile], ["kafka", M.byMessage]])), field("pipe", M.runs, "", choose("pipe", [])));
     if (kind === "calendar") parts.push(field("from", M.startWith, "", choose("from", [["days", M.withHolidays], ["daily", M.everyDay], ...of("calendar").map((x) => [`copy:${x.id}`, M.copyOf(x.name)])])));
     if (kind === "connection") parts.push(field("from", M.connectsTo, "", choose("from", Object.entries(window.TEXT.connection.types))));
@@ -345,6 +608,15 @@
       el("from").addEventListener("change", flows);
       flows();
     }
+    if (kind === "format") {
+      const both = () => {
+        const rules = el("format").value === "rules";
+        form.querySelector("[data-for=sample]").hidden = rules;
+        form.querySelector("[data-for=rules]").hidden = !rules;
+      };
+      el("format").addEventListener("change", both);
+      both();
+    }
     if (kind === "dataset") {
       const rows = async () => {
         const file = el("pipe").value;
@@ -362,10 +634,22 @@
       if (of("pipeline").some((x) => x.id === open)) el("pipe").value = open;
       rows();
     }
+    let own = null;
+    if (kind === "pipeline") {
+      const file = ownFile(d, tell), db = ownDatabase(d, tell), start = () => form.querySelector("[name=start]:checked").value;
+      own = () => (start() === "file" ? file() : start() === "db" ? db.given() : {});
+      form.querySelector(".from").addEventListener("change", () => {
+        d.querySelectorAll("[data-start]").forEach((x) => { x.hidden = x.dataset.start !== start(); });
+        tell("");
+        if (start() === "db") db.start();
+      });
+    }
     d.addEventListener("close", () => d.remove());
     d.querySelector("[data-no]").addEventListener("click", () => d.close());
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
+      const given = own ? own() : {};
+      if (!given) return;
       if (window.unsaved?.() && !confirm(T.leave)) return;
       tell("");
       if (kind === "connection") {
@@ -378,7 +662,7 @@
         return d.close();
       }
       try {
-        const v = await api("/api/new", { kind, ...Object.fromEntries(new FormData(form)) });
+        const v = await api("/api/new", { kind, ...Object.fromEntries(new FormData(form)), ...given });
         window.unsaved = null;
         if (v.remarks.length) keep(sessionStorage, "remarks", { id: v.id, list: v.remarks });
         location.href = href("build", keyOf(v.kind, v.id)) + (v.node ? `&node=${encodeURIComponent(v.node)}` : "");

@@ -4,7 +4,7 @@
 
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt()};`);
-  const STATE = { ready: tx`Running`, stale: tx`Running, but cannot update`, loading: tx`Loading`, failed: tx`Cannot start`, stuck: tx`Paused, trying again`, part: tx`Running on some machines`, lost: tx`No Worker is connected`, waiting: tx`On, waits for the service program`, off: tx`Off` };
+  const STATE = { ready: tx`Running`, stale: tx`Running, but cannot update`, earlier: tx`Running an earlier version`, loading: tx`Loading`, failed: tx`Cannot start`, stuck: tx`Paused, trying again`, part: tx`Running on some machines`, lost: tx`No Worker is connected`, waiting: tx`On, waits for the service program`, off: tx`Off` };
   const CODE = {
     no_key: tx`No key`, wrong_key: tx`Wrong key`, invalid_json: tx`Not JSON`, invalid_xml: tx`Not valid XML or SOAP`, not_understood: tx`A SOAP header that is not supported`, invalid_avro: tx`Not valid Avro`, does_not_fit: tx`The result does not fit the Avro of the topic`, invalid_body: tx`Wrong form`, unknown_input: tx`An unknown input`,
     missing_input: tx`An input is missing`, unknown_column: tx`An unknown column`, missing_column: tx`A column is missing`, missing_value: tx`A required column is empty`, invalid_value: tx`A column has a wrong value`,
@@ -25,7 +25,7 @@
     clearTimeout(say.t);
     say.t = setTimeout(() => $("toast").classList.remove("on"), 4500);
   }
-  const stateOf = (s) => (s.state === "ready" && s.message ? "stale" : s.state);
+  const stateOf = (s) => (s.state === "ready" && s.message ? "stale" : s.state === "ready" && s.changed ? "earlier" : s.state);
   const zone = () => (all?.timezone ? { timeZone: all.timezone } : {});
   const time = (ms) => (ms ? new Date(ms).toLocaleString(LANGUAGE.locale, { ...zone(), month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }) : "");
   const ms = (v) => (v == null ? "–" : `${v} ms`);
@@ -99,6 +99,7 @@
     const wrong = !s.on && issues.length ? issues.join("\n") : s.message || (s.on && s.state !== "ready" ? issues.join("\n") : "");
     return `<div class="top"><h2>${esc(s.name)}</h2><span class="st ${st}">${STATE[st] || esc(st)}</span>
         <button data-switch="${s.on ? "off" : "on"}" class="${s.on ? "" : "main"}" ${busy || (!s.on && issues.length) ? "disabled" : ""}>${s.on ? tx`Turn off` : tx`Turn on`}</button></div>
+      ${s.changed ? `<div class="held">${tx`The design has changed since this version was loaded. The service keeps the earlier version and the data it has until you choose the new one.`} <button data-use class="main" ${busy || issues.length ? "disabled" : ""}>${tx`Use the new version`}</button></div>` : ""}
       ${wrong ? `<div class="err">${esc(wrong)}</div>` : ""}
       ${s.places.length ? `<h3>${tx`Machines`}</h3><div class="wide"><table>${s.places.map((p) => `<tr><th scope="row">${esc(p.worker)}</th><td><span class="st ${stateOf(p)}">${STATE[stateOf(p)] || esc(p.state)}</span></td></tr>`).join("")}</table></div>` : ""}
       ${d.files ? arrivals(d, facts) : d.topics ? messages(d, facts) : calls(d, facts)}`;
@@ -184,7 +185,7 @@
     const sample = (v) => {
       if (Array.isArray(v)) return v.map(sample);
       if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, sample(x)]));
-      return { string: tx`Text`, int64: 1, decimal: "12.50", boolean: true, date: "2026-12-31", timestamp: "2026-12-31T23:59:59" }[v.split(/[(!? ]/)[0]] ?? tx`Text`;
+      return { string: tx`Text`, int64: 1, decimal: "12.50", double: 0.05, boolean: true, date: "2026-12-31", timestamp: "2026-12-31T23:59:59" }[v.split(/[(!? ]/)[0]] ?? tx`Text`;
     };
     const body = sample(d.interface.body);
     const address = all.process?.address || all.address || "";
@@ -211,6 +212,18 @@ ${esc(JSON.stringify(body, null, 2))}`}</pre>
     const change = e.target.closest("[data-edit]");
     if (change) return edit(change.dataset.edit);
     const flip = e.target.closest("[data-switch]"), more = e.target.closest("[data-load]");
+    if (e.target.closest("[data-use]") && !busy) {
+      busy = true;
+      try {
+        await api("/api/service/use", { id: cur });
+        say(tx`The service loads the new version. Calls in hand are finished with the earlier one.`);
+      } catch (err) {
+        say(err.message);
+      }
+      busy = false;
+      await load();
+      return draw();
+    }
     if (more && !busy) {
       busy = true;
       try {

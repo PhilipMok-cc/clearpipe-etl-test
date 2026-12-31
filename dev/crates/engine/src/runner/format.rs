@@ -161,7 +161,7 @@ impl Executor<'_> {
         let id = stage.id.as_str();
         let extension = if stage.kind.file_format() == Some("fixed") { "dat" } else { "csv" };
         let paths = self.source_files(id, uri, extension, preflight)?;
-        let routed = self.ir.rejects_are_read(id);
+        let routed = self.collect_bad || self.ir.rejects_are_read(id);
         let table = |name: &str| if name.is_empty() { id.to_string() } else { format!("{id}_{name}") };
         let through = self.through(stage)?;
         // Each starts with an empty batch, so that its columns are known without any rows.
@@ -220,11 +220,11 @@ impl Executor<'_> {
         // Several files are judged one by one, so their rows are kept apart until then. Lists become
         // rows after that, because totals are about the records.
         let several = files.len() > 1;
-        for Prepared { set, cleaners, whole, places } in files {
+        for Prepared { set, cleaners, mut whole, places } in files {
             let version = set.version;
             let apart = (several && !whole.is_empty()) || format.rows.is_some();
             let mut own = if apart { writers(self, &format.read)? } else { Vec::new() };
-            let mut rows = 0;
+            let (mut rows, mut left_out) = (0, 0);
             for ((path, _), cleaner) in set.files.iter().zip(&cleaners) {
                 let to = if apart { &mut own } else { &mut outputs };
                 let reading = self.reading(path, version, cleaner, &places, &through);
@@ -244,9 +244,13 @@ impl Executor<'_> {
                 };
                 add_counts(&mut counts, read);
                 rows += read.raw_rows;
+                left_out += read.reject_rows;
             }
             check_not_empty(&set.name, rows, version)?;
-            // With rows missing, totals say nothing.
+            if left_out > 0 {
+                whole.do_not_keep();
+            }
+            // Bad rows that nobody collects stop the load further down.
             let judge = !whole.is_empty() && (routed || counts.reject_rows == 0);
             if apart {
                 for (p, w) in own.into_iter().enumerate() {
@@ -254,7 +258,7 @@ impl Executor<'_> {
                     if judge {
                         let table = format!("{id}__one_file");
                         self.ctx.register_table(&table, data.table(self.threads_for(data.bytes()))?)?;
-                        let done = self.judge_file(id, &set.name, version, &whole, p, &places, &table).await;
+                        let done = self.judge(id, &set.name, &version.path, &whole, &records_in(&places, p), &table).await;
                         self.ctx.deregister_table(&table)?;
                         done?;
                     }
@@ -279,7 +283,7 @@ impl Executor<'_> {
         self.register(&format!("{id}_reject"), bad.finish()?)?;
         if let Some((name, version, whole, places)) = waiting {
             for (p, o) in format.outputs.iter().enumerate() {
-                self.judge_file(id, &name, version, &whole, p, &places, &table(&o.name)).await?;
+                self.judge(id, &name, &version.path, &whole, &records_in(&places, p), &table(&o.name)).await?;
             }
         }
         self.check_source_rows(id, preflight).await
@@ -385,41 +389,17 @@ impl Executor<'_> {
         let mut skipped = Vec::new();
         for (c, warn) in version.check.iter().map(|c| (c, false)).chain(version.warn.iter().map(|c| (c, true))) {
             let r = &version.records[c.record];
-            let mut expr = parse_check(ctx, r, &c.sql, file)?;
-            let mut whole = has_aggregate(&expr);
-            if !whole && !warn {
+            let expr = parse_check(ctx, r, &c.sql, file)?;
+            if !has_aggregate(&expr) && !warn {
                 continue;
             }
-            let mut sql = bind(&c.sql, &r.name, file);
-            let mut last = Vec::new();
-            replace_last(&sql, |t| {
-                last.push(t.to_string());
-                String::new()
-            })
-            .map_err(anyhow::Error::msg)?;
-            let mut shown = Vec::new();
-            if !last.is_empty() {
-                if out.load.is_none() {
-                    out.load = Load::find(self.resolved, &format.path, version, &file_name(&set.files[0].0))?;
-                }
-                let key = |t: &str| if r.name.is_empty() { t.to_string() } else { format!("{}: {t}", r.name) };
-                let before = out.load.as_ref().map(|l| l.before.clone()).unwrap_or_default();
-                let known = last.iter().all(|t| before.contains_key(&key(t)));
-                for t in &last {
-                    shown.extend(before.get(&key(t)).map(|v| format!("last.{} is {}", if t == "count(*)" { "count" } else { t }, totals::shown(v))));
-                    if !out.wanted.iter().any(|(_, k, _)| *k == key(t)) {
-                        out.wanted.push((c.record, key(t), t.clone()));
-                    }
-                }
-                if !known {
-                    skipped.push(c.text.clone());
-                    continue;
-                }
-                sql = replace_last(&sql, |t| before[&key(t)].clone()).map_err(anyhow::Error::msg)?;
-                expr = parse_check(ctx, r, &sql, file)?;
-                whole = has_aggregate(&expr);
+            let sql = bind(&c.sql, &r.name, file);
+            if out.load.is_none() && replace_last(&sql, |_| String::new()).as_ref() != Ok(&sql) {
+                out.load = Load::find(self.resolved, &format.path, version, &file_name(&set.files[0].0))?;
             }
-            out.checks.push(WholeCheck { text: c.text.clone(), record: c.record, sql, expr, whole, warn, shown });
+            if !out.add(c.record, &r.name, (&c.text, &sql, warn), &|sql| parse_check(ctx, r, sql, file))? {
+                skipped.push(c.text.clone());
+            }
         }
         if !skipped.is_empty() {
             self.warn(format!("source '{id}': '{}' has no earlier load to compare with, so this is not checked: {}", set.name, skipped.join("; ")));
@@ -427,25 +407,16 @@ impl Executor<'_> {
         Ok(out)
     }
 
-    /// Judge the conditions about the rows of output `place`, which are in `table`.
-    #[allow(clippy::too_many_arguments)]
-    async fn judge_file(
-        &mut self,
-        id: &str,
-        name: &str,
-        version: &FormatFile,
-        judgement: &Judgement,
-        place: usize,
-        places: &[Option<usize>],
-        table: &str,
-    ) -> Result<()> {
+    /// Judge the conditions about the kinds of `records` whose rows are in `table`. `path` is the file
+    /// that holds the conditions.
+    pub(super) async fn judge(&mut self, id: &str, name: &str, path: &str, judgement: &Judgement, records: &[usize], table: &str) -> Result<()> {
         let mut wrong = Vec::new();
-        for c in judgement.checks.iter().filter(|c| places[c.record] == Some(place)) {
+        for c in judgement.checks.iter().filter(|c| records.contains(&c.record)) {
             let sql = match c.whole {
                 true => format!("SELECT {} FROM {}", c.sql, quote(table)),
                 false => format!("SELECT count(*) FILTER (WHERE NOT ({})) = 0 FROM {}", c.sql, quote(table)),
             };
-            let at = || format!("{}: \"{}\"", version.path, c.text);
+            let at = || format!("{}: \"{}\"", path, c.text);
             let got = self.ctx.sql(&sql).await.with_context(at)?.collect().await.with_context(at)?;
             let ok = got.iter().find(|b| b.num_rows() > 0).and_then(|b| b.column(0).as_boolean_opt().map(|a| a.is_valid(0) && a.value(0)));
             match ok {
@@ -463,9 +434,9 @@ impl Executor<'_> {
             }
         }
         if !wrong.is_empty() {
-            bail!("CHECK_FAILED: '{name}' does not meet the conditions of '{}': {}", version.path, wrong.join("; "));
+            bail!("CHECK_FAILED: '{name}' does not meet the conditions of '{}': {}", path, wrong.join("; "));
         }
-        let wanted: Vec<_> = judgement.wanted.iter().filter(|(r, ..)| places[*r] == Some(place)).collect();
+        let wanted: Vec<_> = judgement.wanted.iter().filter(|(r, ..)| records.contains(r)).collect();
         if let (Some(load), false) = (&judgement.load, wanted.is_empty()) {
             let all: Vec<&str> = wanted.iter().map(|(_, _, sql)| sql.as_str()).collect();
             let got = self.ctx.sql(&format!("SELECT {} FROM {}", all.join(", "), quote(table))).await?.collect().await?;
@@ -545,10 +516,10 @@ impl Reading {
             None => Ok(()),
         };
         match &self.version.body {
-            FormatBody::Csv { has_header, delimiter, quote, encoding, skip_lines, record_type } => {
+            FormatBody::Csv { has_header, delimiter, quote, encoding, skip_lines, record_type, keep_text } => {
                 let encoding = encoding.as_deref().map(TextEncoding::parse).transpose()?.and_then(TextEncoding::for_reading);
                 let through = self.through.as_deref();
-                let format = CsvFormat { delimiter: *delimiter, quote: *quote, encoding, through, skip_lines: *skip_lines };
+                let format = CsvFormat { delimiter: *delimiter, quote: *quote, encoding, through, skip_lines: *skip_lines, exact: *keep_text };
                 if let Some(kind_at) = *record_type {
                     let spec = CsvKindsSpec { kinds: csv_kinds(&self.version), kind_at, format, step: Some(self.step.as_ref()) };
                     return stream_csv_kinds(&[self.path.clone()], &spec, &mut |kind, b| match kind {
@@ -653,14 +624,53 @@ fn check_not_empty(name: &str, rows: u64, version: &FormatFile) -> Result<()> {
 
 /// What is judged when all rows of a file are there.
 #[derive(Default)]
-struct Judgement {
+pub(super) struct Judgement {
     checks: Vec<WholeCheck>,
     /// Kind of record, name and SQL of the totals to keep for the next load.
     wanted: Vec<(usize, String, String)>,
-    load: Option<Load>,
+    pub load: Option<Load>,
+}
+
+/// The kinds of records whose rows go to output `place`.
+fn records_in(places: &[Option<usize>], place: usize) -> Vec<usize> {
+    (0..places.len()).filter(|r| places[*r] == Some(place)).collect()
 }
 
 impl Judgement {
+    /// Add a condition about all rows of `record`. `false` when it compares with an earlier load and
+    /// there is none.
+    pub fn add(&mut self, record: usize, name: &str, (text, sql, warn): (&str, &str, bool), parse: &dyn Fn(&str) -> Result<Expr>) -> Result<bool> {
+        let mut last = Vec::new();
+        replace_last(sql, |t| {
+            last.push(t.to_string());
+            String::new()
+        })
+        .map_err(anyhow::Error::msg)?;
+        let key = |t: &str| if name.is_empty() { t.to_string() } else { format!("{name}: {t}") };
+        let none = totals::Totals::new();
+        let before = self.load.as_ref().map_or(&none, |l| &l.before);
+        let mut shown = Vec::new();
+        for t in &last {
+            shown.extend(before.get(&key(t)).map(|v| format!("last.{} is {}", if t == "count(*)" { "count" } else { t }, totals::shown(v))));
+            if !self.wanted.iter().any(|(_, k, _)| *k == key(t)) {
+                self.wanted.push((record, key(t), t.clone()));
+            }
+        }
+        if !last.iter().all(|t| before.contains_key(&key(t))) {
+            return Ok(false);
+        }
+        let sql = replace_last(sql, |t| before[&key(t)].clone()).map_err(anyhow::Error::msg)?;
+        let expr = parse(&sql)?;
+        let whole = has_aggregate(&expr);
+        self.checks.push(WholeCheck { text: text.to_string(), record, sql, expr, whole, warn, shown });
+        Ok(true)
+    }
+
+    /// Rows are missing from this load, so later ones are not compared with it.
+    pub fn do_not_keep(&mut self) {
+        self.wanted.clear();
+    }
+
     fn is_empty(&self) -> bool {
         self.checks.is_empty() && self.wanted.is_empty()
     }

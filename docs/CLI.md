@@ -37,6 +37,8 @@ Location, configuration, and other options can be found in [PROJECTS.md](PROJECT
 | Draft format files from copybook, schema file, or CSV sample; draft new versions when format changes | `clearpipe format new CUSTMAST.cpy` |
 | View position and length of each column in the format file | `clearpipe format show custmast` |
 | Dry run an entire file using the format file without writing anywhere | `clearpipe format try cust_HK_20261222.csv` |
+| See what is in a file: type, empty values and different values of each column, what looks wrong, and checks to consider | `clearpipe overview data/in/cust.csv`; for Excel add `--sheet <name>`; for programs add `--json` |
+| The same for a source of a pipeline, also a database | `clearpipe overview pipelines/x.pipe.md src_cust -p biz_date=2026-12-22` |
 | View final parameter values and execution order | `clearpipe explain pipelines/x.pipe.md` |
 | Peek at data from a specific node without writing files | `clearpipe debug pipelines/x.pipe.md --peek tr_map.valid --limit 20` |
 | Query written output files and print CSV to stdout | `clearpipe query "SELECT * FROM o WHERE ccy = $ccy" -t o=data/out/x.parquet -p ccy=HKD` |
@@ -94,6 +96,18 @@ Automatic execution requires `clearpipe ui` to be running continuously. For othe
 
 See [BASELINE.md](BASELINE.md).
 
+## Backup and cleaning
+
+| Goal | Command |
+| --- | --- |
+| Back up now; you can name a folder or a `.zip` file | `clearpipe backup`, `clearpipe backup /backup/before-move.zip` |
+| Also all daily inputs of SCD2 dimensions and all datasets | `clearpipe backup --all` |
+| List old records that are kept too long, without deleting | `clearpipe clean` |
+| Delete them | `clearpipe clean --yes` |
+| Restore into an empty folder | `clearpipe restore FILE --to FOLDER` |
+
+See [BACKUP.md](BACKUP.md).
+
 ## service
 
 | Goal | Command |
@@ -102,6 +116,7 @@ See [BASELINE.md](BASELINE.md).
 | Check service files | `clearpipe service check` |
 | Try once locally | `clearpipe service call credit_score application.json`; use `-` as filename to read from standard input. Adding `--rows` only views the converted data rows without calculation or writing |
 | Enable, disable | `clearpipe service on credit_score`、`off` |
+| Outside `dev`: make a service use the changed design | `clearpipe service use credit_score` |
 | Load files already in the folder, or reload | `clearpipe service load receive_files 2026-12-22`, or specify filename |
 
 After enabling, `clearpipe ui` must be running to automatically start service programs. See [SERVICES.md](SERVICES.md).
@@ -120,12 +135,14 @@ See [LOGIN.md](LOGIN.md) for instructions.
 
 | Goal | Command |
 | --- | --- |
-| Compare with legacy system output | `clearpipe verify-parity --legacy old.csv --candidate new.csv --keys txn_id` |
+| Compare the old and the new system every day and keep the results; how to write it is in [ai/compare.md](ai/compare.md) | `clearpipe compare run loans --date 2026-12-22`, `clearpipe compare show loans`, `clearpipe compare list` |
+| Compare two files only once; differences of one kind are together, with what the rows share and how much the totals differ | `clearpipe verify-parity --legacy old.csv --candidate new.csv --keys txn_id` |
 | Generate test fixtures from real data (personal data will only be masked if specified with `--pii-cols`) | `clearpipe fixture-capture data/x.csv --test-id tc_x --target tr_map --pii-cols cust_id` |
 | Check lines sent to other systems; make decisions for lines with unknown arrival status | `clearpipe sent list`, `clearpipe sent arrived <name> <key>`, `clearpipe sent again <name> <key>` |
 | Check assigned keys | `clearpipe keys list`, `clearpipe keys find customer C001` |
 | Merge Parquet files in a folder | `clearpipe compact <folder> -o merged.parquet` |
 | Clean up temporary files in `_runs/`. It will be cleaned automatically next time; only needed when you want to free up space immediately or when the machine storing files is no longer in use; do not use while a pipeline is writing to this folder | `clearpipe vacuum <folder> --keep-latest 0` |
+| Read the guide for AI assistants, without the internet; it belongs to this version. The first line of `clearpipe --help` tells an assistant about it | `clearpipe guide`, `clearpipe guide flow`, `clearpipe guide nodes transform.join` |
 | Connect to editor or AI | `clearpipe lsp`, `clearpipe mcp` |
 
 ## Exit Codes

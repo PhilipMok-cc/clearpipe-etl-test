@@ -8,6 +8,7 @@ use crate::compiler::{JoinKey, KeyPart, CHANGE_COLUMNS};
 use crate::format::{ColumnSource, FormatFiles};
 use crate::output::FixedTarget;
 use crate::pii::RIGHT_SUFFIX;
+use crate::rules::{columns_in, Rules};
 use crate::schema::{ColumnSpec, FieldType};
 use crate::sql_columns::{query_columns, unknown_columns, value_columns, Origins, Relation, Seen, SqlColumn};
 
@@ -640,7 +641,11 @@ impl Lineage {
             }
             StageKind::SourceExcel { schema, columns, .. } => {
                 let at = |i: usize, c: &ColumnSpec| columns.get(i).and_then(|x| x.at.clone()).unwrap_or_else(|| c.name.clone());
-                let p = Port::new(schema.iter().enumerate().map(|(i, c)| read(c, &at(i, c), FILE)).collect());
+                let column = |(i, c): (usize, &ColumnSpec)| match i < columns.len() {
+                    true => read(c, &at(i, c), FILE),
+                    false => Column { kind: Some(c.field_type.clone()), ..made(&c.name, "the name of the sheet") },
+                };
+                let p = Port::new(schema.iter().enumerate().map(column).collect());
                 out.push((id.clone(), if schema.is_empty() { open(p, FILE) } else { p }));
             }
             StageKind::SourceFixed { layout, records, schema, pii, .. } => {
@@ -701,9 +706,12 @@ impl Lineage {
             }
             _ => {}
         }
-        if matches!(node.kind, StageKind::SourceFormat { .. }) || node.kind.reject_route().is_some() {
+        if let Some(rules) = &node.rules {
+            out.iter_mut().for_each(|(_, p)| clean(p, rules));
+        }
+        if matches!(node.kind, StageKind::SourceFormat { .. }) || node.kind.reject_route().is_some() || node.rules.is_some() {
             let r = reject(&out);
-            if !matches!(node.kind, StageKind::SourceFixed { .. } | StageKind::SourceFormat { .. }) {
+            if !matches!(node.kind, StageKind::SourceFixed { .. } | StageKind::SourceFormat { .. }) && node.kind.reject_route().is_some() {
                 out.iter_mut().for_each(|(_, p)| p.columns.extend(facts()));
             }
             out.push(r);
@@ -734,6 +742,36 @@ impl Lineage {
             }
         }
         out
+    }
+}
+
+/// Say which columns the rules change, and from what.
+fn clean(p: &mut Port, rules: &Rules) {
+    let before = p.columns.clone();
+    for r in &rules.columns {
+        let known = before.iter().find(|c| is(&c.name, &r.name));
+        let open = |name: &str| p.rest.iter().map(|x| ((x.clone(), name.to_string()), Seen::Raw)).collect::<Origins>();
+        let mut new = known.cloned().unwrap_or_else(|| Column { name: r.name.clone(), from: open(&r.name), ..Column::default() });
+        if new.note.is_empty() {
+            new.note = r.note.clone();
+        }
+        if let Some(sql) = &r.clean {
+            new.how = Some(sql.clone());
+            new.from = Origins::default();
+            for name in columns_in(sql) {
+                match before.iter().find(|c| is(&c.name, &name)) {
+                    Some(c) => {
+                        new.pii |= c.pii;
+                        new.from.extend(c.from.clone());
+                    }
+                    None => new.from.extend(open(&name)),
+                }
+            }
+        }
+        match p.columns.iter_mut().find(|c| is(&c.name, &r.name)) {
+            Some(c) => *c = new,
+            None => p.columns.push(new),
+        }
     }
 }
 

@@ -89,8 +89,7 @@ fn settings(s: &KafkaServer) -> Result<ClientConfig> {
         (false, false) => "PLAINTEXT",
     });
     if let Some(user) = &s.user {
-        let password = std::env::var(&s.password_env)
-            .ok()
+        let password = crate::secrets::find(&s.password_env)?
             .filter(|p| !p.is_empty())
             .with_context(|| format!("connection '{}' needs its password in the environment variable {}", s.name, s.password_env))?;
         c.set("sasl.mechanism", s.auth.mechanism()).set("sasl.username", user).set("sasl.password", password);

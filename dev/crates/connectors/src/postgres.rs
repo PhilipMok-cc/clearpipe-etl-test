@@ -23,7 +23,7 @@ use tokio_postgres::{NoTls, Row};
 use crate::rules::{EmptyKeys, Limit, TableRules, TextUnit, TimeRange};
 use crate::db::{
     check_columns, compare_columns, create_table, tab_text, BoundSql, Holds, TableWrite, TargetColumn, TypeNames,
-    WriteMode, Written, BATCH_ROWS,
+    Missing, WriteMode, Written, BATCH_ROWS,
 };
 
 const COPY_CHUNK_BYTES: usize = 1 << 20;
@@ -78,25 +78,21 @@ pub async fn connect(c: &Connection, timezone: &str) -> Result<Client> {
             "-c timezone={timezone} -c synchronize_seqscans=off -c max_parallel_workers_per_gather=0"
         ))
         .connect_timeout(Duration::from_secs(15));
-    let password = std::env::var(&c.password_env).ok();
+    let (password, missing) = crate::secrets::password(&c.password_env);
     if let Some(p) = &password {
         cfg.password(p);
     }
-    let missing = || match password {
-        Some(_) => String::new(),
-        None => format!("; environment variable {} is not set", c.password_env),
-    };
     let client = if c.tls {
         cfg.ssl_mode(tokio_postgres::config::SslMode::Require);
         let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config(c)?);
         let (client, conn) =
-            cfg.connect(tls).await.map_err(explain).with_context(|| format!("{at}{}", missing()))?;
+            cfg.connect(tls).await.map_err(explain).with_context(|| format!("{at}{missing}"))?;
         tokio::spawn(conn);
         client
     } else {
         cfg.ssl_mode(tokio_postgres::config::SslMode::Disable);
         let (client, conn) =
-            cfg.connect(NoTls).await.map_err(explain).with_context(|| format!("{at}{}", missing()))?;
+            cfg.connect(NoTls).await.map_err(explain).with_context(|| format!("{at}{missing}"))?;
         tokio::spawn(conn);
         client
     };
@@ -226,6 +222,7 @@ fn column_type(
         }
         Some(FieldType::Boolean) if *t == Type::BOOL => {}
         Some(FieldType::Date) if *t == Type::DATE => {}
+        Some(FieldType::Double) if [Type::FLOAT4, Type::FLOAT8].contains(t) => {}
         Some(FieldType::Timestamp) if is_time => {}
         Some(other) => bail!(wrong(&format!("{other:?}").to_ascii_lowercase())),
     }
@@ -432,7 +429,9 @@ async fn inspect(client: &Client, w: &TableWrite, input: &Schema) -> Result<Targ
     let (may_insert, may_truncate, may_delete, may_update): (bool, bool, bool, bool) =
         (r.get(2), r.get(3), r.get(4), r.get(5));
     let referenced: bool = r.get(6);
-    if w.mode == WriteMode::Delete {
+    if w.mode == WriteMode::Update {
+        // It adds no rows.
+    } else if w.mode == WriteMode::Delete {
         if !may_delete {
             bail!("this user has no DELETE permission, which delete_when needs");
         }
@@ -443,8 +442,8 @@ async fn inspect(client: &Client, w: &TableWrite, input: &Schema) -> Result<Targ
     if w.mode == WriteMode::Truncate && delete_instead_of_truncate && !may_delete {
         bail!("this user may neither TRUNCATE nor DELETE");
     }
-    if w.mode == WriteMode::Merge && !may_update {
-        bail!("this user has no UPDATE permission, which merge needs");
+    if w.mode.changes_rows() && !may_update {
+        bail!("this user has no UPDATE permission, which mode = \"{}\" needs", w.mode.name());
     }
 
     let columns: Vec<TargetColumn> = client
@@ -489,7 +488,7 @@ async fn inspect(client: &Client, w: &TableWrite, input: &Schema) -> Result<Targ
         .map_err(explain)?;
     let primary = unique.iter().find(|r| r.get(3)).map(|r| r.get(0));
     let unique: Vec<(Vec<String>, bool, bool)> = unique.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect();
-    if w.mode == WriteMode::Merge {
+    if w.goes_by_key() {
         let mut keys = w.keys.clone();
         keys.sort();
         let is_key = |c: &[String]| {
@@ -501,7 +500,8 @@ async fn inspect(client: &Client, w: &TableWrite, input: &Schema) -> Result<Targ
         if !unique.iter().any(|(c, at_once, _)| *at_once && is_key(c)) {
             let cols: Vec<String> = w.keys.iter().map(|k| quote(k)).collect();
             bail!(
-                "merge needs a primary key or unique index on exactly ({}), for example: CREATE UNIQUE INDEX ON {q} ({})",
+                "{} needs a primary key or unique index on exactly ({}), for example: CREATE UNIQUE INDEX ON {q} ({})",
+                w.mode.name(),
                 w.keys.join(", "),
                 cols.join(", ")
             );
@@ -597,7 +597,13 @@ pub async fn write_table(
             let sql = format!("DELETE FROM {table} AS t USING _clearpipe_load l WHERE {}", on.join(" AND "));
             let rows = tx.execute(&sql, &[]).await.map_err(explain)?;
             batch(tx, "DROP TABLE _clearpipe_load").await?;
-            return Ok(Written { rows, method: "COPY + DELETE".to_string() });
+            return Ok(Written { rows, method: "COPY + DELETE".to_string(), missing: None });
+        }
+        if w.mode == WriteMode::Update {
+            batch(tx, "ANALYZE _clearpipe_load").await?;
+            let missing = update(tx, w, schema, &table).await?;
+            batch(tx, "DROP TABLE _clearpipe_load").await?;
+            return Ok(Written { rows, method: "COPY + UPDATE".to_string(), missing });
         }
         let conflict = if w.mode == WriteMode::Merge { merge_clause(w, schema) } else { String::new() };
         tx.batch_execute(&format!(
@@ -612,7 +618,7 @@ pub async fn write_table(
         rows = copy(tx, &table, &columns, batches).await?;
         method += "COPY";
     }
-    Ok(Written { rows, method })
+    Ok(Written { rows, method, missing: None })
 }
 
 pub(crate) async fn run_bound(tx: &Client, s: &BoundSql) -> Result<()> {
@@ -622,6 +628,26 @@ pub(crate) async fn run_bound(tx: &Client, s: &BoundSql) -> Result<()> {
         tx.execute(&s.sql, &refs(s)).await.map(|_| ())
     };
     done.map_err(explain).with_context(|| format!("in SQL: {}", s.sql))
+}
+
+/// Change the rows of the table that are in the temporary one, where they really differ.
+async fn update(tx: &Client, w: &TableWrite, schema: &Schema, table: &str) -> Result<Option<Missing>> {
+    let keys: Vec<String> = w.keys.iter().map(|k| quote(k)).collect();
+    let on = keys.iter().map(|k| format!("t.{k} = l.{k}")).collect::<Vec<_>>().join(" AND ");
+    let shown = keys.iter().map(|k| format!("l.{k}::text")).collect::<Vec<_>>().join(", ");
+    // Asked before the update: a row that somebody adds in between is then rather reported than missed.
+    let r = tx
+        .query_one(
+            &format!("SELECT count(*), coalesce(min(concat_ws(', ', {shown})), '') FROM _clearpipe_load l WHERE NOT EXISTS (SELECT 1 FROM {table} t WHERE {on})"),
+            &[],
+        )
+        .await
+        .map_err(explain)?;
+    let values: Vec<String> = schema.fields().iter().filter(|f| !w.keys.contains(f.name())).map(|f| quote(f.name())).collect();
+    let set: Vec<String> = values.iter().map(|c| format!("{c} = l.{c}")).collect();
+    let differs: Vec<String> = values.iter().map(|c| format!("t.{c} IS DISTINCT FROM l.{c}")).collect();
+    batch(tx, &format!("UPDATE {table} AS t SET {} FROM _clearpipe_load l WHERE {on} AND ({})", set.join(", "), differs.join(" OR "))).await?;
+    Ok(Missing::of(r.get::<_, i64>(0) as u64, r.get(1)))
 }
 
 /// Update only rows that really differ, so triggers and history see no empty changes.
@@ -715,10 +741,13 @@ mod tests {
         let params = HashMap::from([
             ("d".to_string(), p(FieldType::Date, "2026-12-23")),
             ("n".to_string(), p(FieldType::Int64, "5")),
+            ("r".to_string(), p(FieldType::Double, "0.5")),
         ]);
         let b = bind_named(DbKind::Postgres, "SELECT $n, $d, $n;", &params).unwrap();
         assert_eq!(b.sql, "SELECT CAST($1::text AS BIGINT), CAST($2::text AS DATE), CAST($1::text AS BIGINT)");
         assert_eq!(b.values, ["5", "2026-12-23"]);
+        let b = bind_named(DbKind::Postgres, "SELECT $r", &params).unwrap();
+        assert_eq!(b.sql, "SELECT CAST($1::text AS DOUBLE PRECISION)");
         assert!(bind_named(DbKind::Postgres, "SELECT $x", &params).is_err());
     }
 }

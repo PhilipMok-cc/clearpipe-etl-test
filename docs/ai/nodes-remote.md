@@ -5,9 +5,10 @@ Files are on servers, still use `source.file` and `sink.file`, with an additiona
 ## Set up connection first
 
 1. `cp connections.toml.example connections.toml`, then modify a section with `type = "s3"`, `"sftp"`, or `"http"` according to the example.
-2. **Do not write passwords, secrets, or tokens into any file.** Users must set them in environment variables; the default name is `<connection_name>_PASSWORD`, for example `PARTNER_PASSWORD`. AI must not ask for or display passwords.
+2. **Do not write passwords, secrets, or tokens into any file.** Users type them on the page of the connection, or set them in environment variables; the default name is `<connection_name>_PASSWORD`, for example `PARTNER_PASSWORD`. AI must not ask for or display passwords.
 3. The SFTP `host_key` (server fingerprint) must be verified by the user with the counterparty. Do not directly enter the fingerprint listed in error messages.
-6. `clearpipe debug <pipeline> --peek <source id> --limit 5` allows previewing without writing.
+4. When a REST API wants OAuth2: `auth = "oauth2"`, `user = "<client ID>"`, `token_url = "<address that gives the token>"`, and `scope` only when the service asks for it. The client secret is the password of the connection. Take the address and the scope from the documents of the service, **do not guess**. Only the ID of a system (client credentials) works, not a person who signs in.
+5. `clearpipe debug <pipeline> --peek <source id> --limit 5` allows previewing without writing.
 
 ## Examples
 

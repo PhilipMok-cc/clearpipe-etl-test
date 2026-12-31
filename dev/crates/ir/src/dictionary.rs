@@ -1,12 +1,12 @@
 //! The data dictionary of a project: every table and file that its pipelines write, with where each
 //! column comes from in the end, through as many pipelines as it takes.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 
 use pipemd::parse_pipe_md;
 
-use crate::compiler::{compile_pipeline, PipelineIR, StageKind, StageNode};
+use crate::compiler::{compile_to_follow, PipelineIR, StageKind, StageNode};
 use crate::dataset::pipeline_files;
 use crate::lineage::{lineage_across, table_place, Column, Lineage, Place, Port};
 use crate::defaults::ProjectDefaults;
@@ -166,16 +166,16 @@ pub struct Project {
     unclear: Vec<(At, String)>,
 }
 
-/// The value of a column on its way through the pipelines.
-#[derive(Clone, Copy)]
-struct State {
-    seen: Seen,
-    pii: bool,
-}
+/// The columns that were followed for one entry, each with how much of its value still comes through.
+type Followed = HashMap<(String, String, String), Seen>;
 
 impl Project {
     /// Every pipeline of the project. Those with errors are told in [`Dictionary::unclear`].
     pub fn load(defaults: &ProjectDefaults) -> Self {
+        crate::dataset::remember(|| Self::read(defaults))
+    }
+
+    fn read(defaults: &ProjectDefaults) -> Self {
         let mut out = Self { flows: BTreeMap::new(), writers: BTreeMap::new(), readers: BTreeMap::new(), linked: BTreeMap::new(), unclear: Vec::new() };
         for file in pipeline_files(&defaults.root.join("pipelines")) {
             let at = |node: &str| At { pipeline: file.trim_end_matches(".pipe.md").to_string(), node: node.to_string() };
@@ -186,11 +186,16 @@ impl Project {
                     continue;
                 }
             };
-            let ir = parse_pipe_md(&raw).map_err(|e| e.to_string()).and_then(|d| compile_pipeline(&d, defaults).map_err(|e| e.to_string()));
+            let ir = parse_pipe_md(&raw).map_err(|e| e.to_string()).and_then(|d| compile_to_follow(&d, defaults).map_err(|e| e.to_string()));
             match ir {
                 // A file for `type = "subflow"` is part of the pipelines that use it.
-                Ok(ir) if ir.stages.values().any(|s| matches!(s.kind, StageKind::FlowInput { .. })) => {}
-                Ok(ir) => out.add(ir),
+                Ok((ir, _)) if ir.stages.values().any(|s| matches!(s.kind, StageKind::FlowInput { .. })) => {}
+                Ok((ir, open)) => {
+                    for t in open {
+                        out.unclear.push((at(&t.node.unwrap_or_default()), format!("unfinished, so the pipeline does not run yet: {}", t.text)));
+                    }
+                    out.add(ir);
+                }
                 Err(e) => out.unclear.push((at(""), format!("the pipeline has an error and is left out: {}", e.lines().next().unwrap_or_default()))),
             }
         }
@@ -212,6 +217,9 @@ impl Project {
         let mut lineage = lineage_across(&ir);
         let id = ir.id.clone();
         let at = |node: &str| At { pipeline: id.clone(), node: node.to_string() };
+        for (p, from) in ir.params.iter().filter_map(|p| Some((p, p.from.as_ref()?))) {
+            self.readers.entry(Asset::Dataset(from.dataset.clone())).or_default().push(at(&format!("params.{}", p.name)));
+        }
         for node_id in &ir.topo_order {
             let node = &ir.stages[node_id];
             if let Some(asset) = Asset::of(node) {
@@ -347,12 +355,12 @@ impl Project {
                             columns.last_mut().expect("just added")
                         }
                     };
-                    self.follow(&w.at.pipeline, &w.port, &c.name, State { seen: Seen::Raw, pii: false }, &marked, &mut vec![asset.clone()], e);
+                    self.follow(asset, &w.at.pipeline, &w.port, &c.name, Seen::Raw, &marked, &mut Followed::new(), e);
                     if e.kind.is_empty() {
                         e.kind = self.kind(&w.at.pipeline, &w.port, &c.name);
                     }
                     if e.note.is_empty() {
-                        e.note = self.note(&w.at.pipeline, &w.port, &c.name, 0);
+                        e.note = self.note(&w.at.pipeline, &w.port, &c.name, &mut HashSet::new());
                     }
                 }
             }
@@ -423,8 +431,15 @@ impl Project {
         asset.map_or(node, |a| a.name().to_string())
     }
 
-    fn follow(&self, pipeline: &str, port: &str, column: &str, state: State, marked: &BTreeSet<(Asset, String)>, way: &mut Vec<Asset>, out: &mut Entry) {
+    fn follow(&self, start: &Asset, pipeline: &str, port: &str, column: &str, state: Seen, marked: &BTreeSet<(Asset, String)>, done: &mut Followed, out: &mut Entry) {
         let Some(flow) = self.flows.get(pipeline) else { return };
+        // Pipelines may read each other in a circle, and many ways may lead to one column. Once is
+        // enough, unless more of the value comes through this time.
+        let here = (pipeline.to_string(), port.to_string(), column.to_lowercase());
+        if done.get(&here).is_some_and(|before| *before >= state) {
+            return;
+        }
+        done.insert(here, state);
         let t = flow.lineage.trace(port, column);
         for (node, how) in t.steps {
             let step = (At { pipeline: pipeline.to_string(), node }, how);
@@ -442,10 +457,10 @@ impl Project {
             let reader = At { pipeline: pipeline.to_string(), node: root.node.clone() };
             let Some(asset) = self.asset_of(&reader, &root.place) else { continue };
             let pii = pii || marked.contains(&(asset.clone(), root.column.to_lowercase()));
-            let now = State { seen: state.seen.min(seen), pii: state.pii || pii };
+            let now = state.min(seen);
             let here = Origin { asset: asset.clone(), column: root.column.clone() };
             let writers = self.writers.get(&asset).map_or(&[][..], Vec::as_slice);
-            let personal = match (now.pii, now.seen) {
+            let personal = match (pii, now) {
                 (true, Seen::Raw) => Personal::Yes,
                 (true, Seen::Masked) => Personal::Masked,
                 _ => Personal::No,
@@ -455,18 +470,13 @@ impl Project {
                 out.origins.insert(here);
                 continue;
             }
-            // A pipeline that reads what it wrote the day before adds nothing new.
-            if way.contains(&asset) {
-                continue;
-            }
-            if !out.via.contains(&here) {
+            // A pipeline that reads what it wrote the day before does not pass through another place.
+            if asset != *start && !out.via.contains(&here) {
                 out.via.push(here);
             }
-            way.push(asset.clone());
             for w in writers {
-                self.follow(&w.at.pipeline, &w.port, &root.column, now, marked, way, out);
+                self.follow(start, &w.at.pipeline, &w.port, &root.column, now, marked, done, out);
             }
-            way.pop();
         }
     }
 
@@ -481,8 +491,10 @@ impl Project {
     }
 
     /// What somebody wrote about the column, here or where it is taken over from unchanged.
-    fn note(&self, pipeline: &str, port: &str, column: &str, depth: usize) -> String {
-        let Some(flow) = self.flows.get(pipeline).filter(|_| depth < 50) else { return String::new() };
+    fn note(&self, pipeline: &str, port: &str, column: &str, seen: &mut HashSet<(String, String, String)>) -> String {
+        // What was asked before had nothing to say.
+        let new = seen.insert((pipeline.to_string(), port.to_string(), column.to_lowercase()));
+        let Some(flow) = self.flows.get(pipeline).filter(|_| new) else { return String::new() };
         let Some(here) = flow.lineage.get(port) else { return String::new() };
         // A source that does not name its columns passes them on as they are.
         let passed = here.rest.first().filter(|_| here.rest.len() == 1).map(|place| Column {
@@ -496,11 +508,11 @@ impl Project {
         }
         let ((place, name), _) = c.from.first_key_value().expect("just counted");
         if let Place::Port(p) = Place::of(place) {
-            return self.note(pipeline, p, name, depth + 1);
+            return self.note(pipeline, p, name, seen);
         }
         let reader = At { pipeline: pipeline.to_string(), node: port.split('.').next().unwrap_or(port).to_string() };
         let writers = self.asset_of(&reader, place).and_then(|a| self.writers.get(&a));
-        let notes = writers.into_iter().flatten().map(|w| self.note(&w.at.pipeline, &w.port, name, depth + 1));
+        let notes = writers.into_iter().flatten().map(|w| self.note(&w.at.pipeline, &w.port, name, seen));
         notes.into_iter().find(|n| !n.is_empty()).unwrap_or_default()
     }
 }
@@ -652,6 +664,110 @@ uri = "out/c.parquet"
         let d = p.dictionary();
         assert_eq!(origins(output(&d, "out/c.parquet"), "customer"), ["in/a.csv.cust"]);
         assert_eq!(output(&d, "out/c.parquet").columns[0].personal, Personal::Yes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Thirty pipelines that each read what five others wrote, so that there are more ways round than
+    /// anybody can walk. Every column is followed once.
+    #[test]
+    fn pipelines_that_read_each_other_in_a_circle_are_followed_once() {
+        let n = 30;
+        let flow = |i: usize| {
+            let mut nodes: Vec<String> = Vec::new();
+            for k in 1..=5 {
+                nodes.push(format!("id = \"s{k}\"\ntype = \"source.file\"\nuri = \"f{}.csv\"\n[schema]\na = \"string\"\nb = \"string\"", (i + k) % n));
+            }
+            if i == 7 {
+                nodes.push("id = \"s6\"\ntype = \"source.file\"\nuri = \"in.csv\"\n[schema]\na = \"string pii\"\nb = \"string\"".to_string());
+            }
+            let last = if i == 7 { 6 } else { 5 };
+            let sql: Vec<String> = (1..=last).map(|k| format!("SELECT a, b FROM s{k}")).collect();
+            let inputs: Vec<String> = (1..=last).map(|k| format!("s{k} = \"s{k}\"")).collect();
+            nodes.push(format!("id = \"q\"\ntype = \"transform.sql\"\nsql = \"{}\"\ninputs = {{ {} }}", sql.join(" UNION ALL "), inputs.join(", ")));
+            nodes.push(format!("id = \"out\"\ntype = \"sink.file\"\ninput = \"q\"\nuri = \"f{i}.csv\""));
+            (format!("p{i}"), nodes.join("\n---\n"))
+        };
+        let flows: Vec<(String, String)> = (0..n).map(flow).collect();
+        let flows: Vec<(&str, &str)> = flows.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let (root, p) = project("circle", &flows);
+        let d = p.dictionary();
+        assert_eq!(d.outputs.len(), n);
+        for o in &d.outputs {
+            assert_eq!((origins(o, "a"), origins(o, "b")), (vec!["in.csv.a".to_string()], vec!["in.csv.b".to_string()]));
+            assert_eq!((o.columns[0].personal, o.columns[1].personal), (Personal::Yes, Personal::No));
+            assert_eq!(o.columns[0].via.len(), n - 1, "every other file is passed once");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The day after, one column of a file becomes another one of the same file.
+    #[test]
+    fn a_column_that_was_another_column_the_day_before_is_followed() {
+        let flow = r#"
+id = "before"
+type = "source.file"
+uri = "state.csv"
+[schema]
+today = "string"
+yesterday = "string"
+---
+id = "src"
+type = "source.file"
+uri = "in.csv"
+[schema]
+name = "string pii"
+---
+id = "q"
+type = "transform.sql"
+inputs = { b = "before", s = "src" }
+sql = "SELECT s.name AS today, b.today AS yesterday FROM s CROSS JOIN b"
+---
+id = "out"
+type = "sink.file"
+input = "q"
+uri = "state.csv"
+"#;
+        let (root, p) = project("day", &[("d1", flow)]);
+        let d = p.dictionary();
+        let o = output(&d, "state.csv");
+        assert_eq!((origins(o, "today"), origins(o, "yesterday")), (vec!["in.csv.name".to_string()], vec!["in.csv.name".to_string()]));
+        assert!(o.columns.iter().all(|c| c.personal == Personal::Yes && c.via.is_empty()), "{o:#?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A pipeline that somebody still has to finish does not run, but its columns can be followed, also
+    /// through a function that stands for what was not converted.
+    #[test]
+    fn an_unfinished_pipeline_is_followed_and_told() {
+        let first = |mark: &str, more: &str| {
+            format!("{FIRST}---\nid = \"tr\"\ntype = \"transform.sql\"\n{mark}inputs = {{ r = \"ren\" }}\nsql = \"SELECT customer, NOT_CONVERTED('routine FxRate', amt) AS hkd FROM r\"\n---\nid = \"out\"\ntype = \"sink.file\"\ninput = \"tr\"\ndataset = \"stg.cust\"\n{more}")
+        };
+        let second = "id = \"f\"\ntype = \"source.file\"\ndataset = \"stg.cust\"\n---\nid = \"out\"\ntype = \"sink.file\"\ninput = \"f\"\nuri = \"out/c.parquet\"\n";
+        let mark = "unfinished = [\"which rate?\", \"ask risk\"]\n";
+        for mark in ["", mark] {
+            let (root, p) = project(if mark.is_empty() { "whole" } else { "open" }, &[("u1", &first(mark, "")), ("u2", second)]);
+            let d = p.dictionary();
+            for o in ["stg.cust", "out/c.parquet"] {
+                let o = output(&d, o);
+                assert_eq!((origins(o, "customer"), origins(o, "hkd")), (vec!["in/a.csv.cust".to_string()], vec!["in/a.csv.amt".to_string()]), "{mark}");
+                assert!(o.open.is_empty() && o.columns[0].personal == Personal::Yes, "{o:#?}");
+            }
+            let said: Vec<String> = d.unclear.iter().map(|(at, why)| format!("{} {}: {why}", at.pipeline, at.node)).collect();
+            let want = ["u1 tr: unfinished, so the pipeline does not run yet: ask risk", "u1 tr: unfinished, so the pipeline does not run yet: which rate?"];
+            assert_eq!(said, if mark.is_empty() { &want[..0] } else { &want[..] });
+
+            // Whoever reads the dataset knows its columns; the pipeline itself still does not compile.
+            let defaults = ProjectDefaults { root: root.clone(), ..ProjectDefaults::default() };
+            let compile = |f: &str| crate::compile_pipeline(&parse_pipe_md(&fs::read_to_string(root.join("pipelines").join(f)).unwrap()).unwrap(), &defaults);
+            let known = compile("u2.pipe.md").unwrap().stages["f"].dataset.clone().unwrap();
+            assert_eq!((known.columns.len(), known.pii), (2, vec!["customer".to_string()]), "{mark}");
+            assert_eq!(compile("u1.pipe.md").is_err(), !mark.is_empty());
+            fs::remove_dir_all(root).unwrap();
+        }
+        // With another mistake there is nothing to follow, and the mistake is said.
+        let (root, p) = project("wrong", &[("u1", &first(mark, "date = \"previous\"\n"))]);
+        let d = p.dictionary();
+        assert!(d.outputs.is_empty() && d.unclear.len() == 1 && d.unclear[0].1.contains("'date' is for reading"), "{:?}", d.unclear);
         fs::remove_dir_all(root).unwrap();
     }
 }

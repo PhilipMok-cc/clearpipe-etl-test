@@ -165,6 +165,17 @@ fn help_is_complete() {
     }
 }
 
+/// An assistant that meets the program for the first time reads the first line.
+#[test]
+fn help_begins_with_where_the_guide_is() {
+    let t = tempfile::tempdir().unwrap();
+    let alone = Command::new(env!("CARGO_BIN_EXE_clearpipe")).current_dir(t.path()).output().unwrap();
+    for out in [String::from_utf8(alone.stderr).unwrap(), cp(t.path(), "-h").1, cp(t.path(), "--help").1] {
+        assert!(out.starts_with("AI assistants: run `clearpipe guide`\n"), "{out}");
+    }
+    assert!(!cp(t.path(), "run --help").1.contains("AI assistants"));
+}
+
 #[test]
 fn validate_takes_required_parameters_and_notices_unknown_placeholders() {
     let t = project();

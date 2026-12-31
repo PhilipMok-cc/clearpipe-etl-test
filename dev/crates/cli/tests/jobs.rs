@@ -2,7 +2,7 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -153,6 +153,9 @@ fn the_next_attempt_deletes_what_was_left() {
     signal("STOP", master.id() as i32);
     until("stopped", || told_by("ps", &["-o", "stat=", "-p", &master.id().to_string()]).starts_with('T'));
     kill(job);
+    // The kill only counts from when the system comes to it. A master that is gone before that
+    // makes the job clean up by itself. The stopped master does not ask about it, so it is a Z.
+    until("killed", || told_by("ps", &["-o", "stat=", "-p", &job.to_string()]).starts_with('Z'));
     master.kill().unwrap();
     master.wait().unwrap();
     let left = || fs::read_dir(t.path().join("data/out/_runs")).unwrap().count();
@@ -219,9 +222,9 @@ impl Drop for Ends {
     }
 }
 
-#[test]
-fn a_run_on_the_page_cleans_up_when_the_master_is_stopped() {
-    let t = project(3_000_000);
+/// A master, what it prints, and a run that was just asked for on its page. Keep all three: a master
+/// whose output nobody reads any more ends by itself.
+fn run_on_the_page(t: &tempfile::TempDir) -> (Ends, BufReader<std::process::ChildStdout>, std::net::TcpStream) {
     let master = Command::new(env!("CARGO_BIN_EXE_clearpipe"))
         .args(["ui", "--port", "0"])
         .current_dir(t.path())
@@ -230,16 +233,36 @@ fn a_run_on_the_page_cleans_up_when_the_master_is_stopped() {
         .spawn()
         .unwrap();
     let mut master = Ends(master);
-    let mut lines = BufReader::new(master.0.stdout.take().unwrap()).lines().map(|l| l.unwrap());
-    let address = lines.find_map(|l| l.split_once("running at http://").map(|(_, a)| a.to_string())).unwrap();
+    let mut printed = BufReader::new(master.0.stdout.take().unwrap());
+    let address = printed.by_ref().lines().map(|l| l.unwrap()).find_map(|l| l.split_once("running at http://").map(|(_, a)| a.to_string())).unwrap();
     let body = r#"{"file":"pipelines/big.pipe.md","env":"dev","params":{"biz_date":"2026-12-22"}}"#;
     let mut page = std::net::TcpStream::connect(&address).unwrap();
     write!(page, "POST /api/pipeline/run HTTP/1.1\r\nHost: {address}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    (master, printed, page)
+}
+
+#[test]
+fn a_run_on_the_page_cleans_up_when_the_master_is_stopped() {
+    let t = project(3_000_000);
+    let (mut master, _printed, _page) = run_on_the_page(&t);
     until("running", || left_over(t.path()).iter().any(|n| n.starts_with("run_")));
     signal("TERM", master.0.id() as i32);
     assert!(master.0.wait().unwrap().success());
     assert!(!t.path().join("data/out/big_20261222.csv").exists());
     assert_eq!(left_over(t.path()), [String::new(); 0]);
+}
+
+/// The run is only beginning, so it does not listen yet.
+#[test]
+fn a_run_on_the_page_publishes_nothing_when_the_master_is_stopped_at_once() {
+    let t = project(3_000_000);
+    for wait in (2..26).step_by(3) {
+        let (mut master, _printed, _page) = run_on_the_page(&t);
+        std::thread::sleep(Duration::from_millis(wait));
+        signal("TERM", master.0.id() as i32);
+        assert!(master.0.wait().unwrap().success());
+        assert!(!t.path().join("data/out/big_20261222.csv").exists(), "stopped after {wait} ms");
+    }
 }
 
 #[test]

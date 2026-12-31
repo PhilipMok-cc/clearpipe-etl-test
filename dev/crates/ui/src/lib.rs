@@ -4,13 +4,16 @@ pub mod model;
 mod coverage;
 mod config;
 mod checks;
+mod compares;
+mod data;
 mod dictionary;
 mod given;
 pub mod history;
 mod languages;
 mod names;
 mod objects;
-mod query;
+pub mod overview;
+mod rules;
 mod running;
 mod schedule;
 mod sent;
@@ -27,6 +30,17 @@ pub use model::{
     list_pipelines, load_layout, save_layout, LayoutFile, PipelineGraphResponse,
 };
 pub use server::{serve_ui, start_ui_server, Open, Web};
+
+/// The connections of an environment whose password is not on this machine.
+pub fn passwords_missing(root: &std::path::Path, env: &str) -> Vec<String> {
+    config::secrets(root, env).into_iter().filter(|(_, s)| s["set"] == false).map(|(name, _)| name).collect()
+}
+
+/// The version, and for a copy that dev/scripts/latest.sh made, the commit it is from and when it was compiled.
+pub static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| match option_env!("CLEARPIPE_BUILD") {
+    Some(build) => format!("{} ({build})", env!("CARGO_PKG_VERSION")),
+    None => env!("CARGO_PKG_VERSION").into(),
+});
 
 #[cfg(test)]
 mod tests {
@@ -629,6 +643,87 @@ mod tests {
         handle.abort();
     }
 
+    /// Old and new, from the form to the explanation and the workbook.
+    #[tokio::test]
+    async fn old_and_new_are_compared_on_the_page() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = tmp.path();
+        let put = |f: &str, t: &str| std::fs::write(at.join(f), t).unwrap();
+        put("clearpipe.toml", "");
+        put("connections.toml", "[dev.bank]\ntype = \"sftp\"\nhost = \"example.test\"\nuser = \"u\"\n");
+        put("old_20261222.csv", "id,name,amount,at\n1,Ann,1.00,x\n2,Bob,2.00,x\n");
+        put("new_20261222.csv", "id,name,amount,at\n1,Ann ,1.0,y\n2,Bob,2.00,y\n");
+        let (addr, handle) = start_ui_server(at.to_path_buf(), "127.0.0.1:0").await.unwrap();
+        let ask = |method: &'static str, path: String, body: serde_json::Value| async move {
+            let (code, text) = http_req(addr, method, &path, &if body.is_null() { String::new() } else { body.to_string() }).await;
+            (code, serde_json::from_str::<serde_json::Value>(&text).unwrap_or_else(|_| panic!("{text}")))
+        };
+        let post = |what: &str, body| ask("POST", format!("/api/compare/{what}"), body);
+        let get = |path: &str| ask("GET", path.to_string(), serde_json::Value::Null);
+        for p in ["/compare", "/compare.js", "/compare.css"] {
+            assert_eq!(http_req(addr, "GET", p, "").await.0, 200, "{p}");
+        }
+        let side = |s: &str| serde_json::json!({ "uri": format!("{}/{s}_${{param.biz_date}}.csv", at.display()), "more": "" });
+        let mut form = serde_json::json!({ "id": "", "title": "People", "key": [], "skip": [], "personal": [], "old": side("old"), "new": side("new"), "day": "2026-12-22" });
+        let (code, v) = post("suggest", form.clone()).await;
+        assert_eq!((code, &v["key"], &v["columns"]), (200, &serde_json::json!(["id"]), &serde_json::json!(["id", "name", "amount", "at"])), "{v}");
+        form["key"] = v["key"].clone();
+        form["skip"] = serde_json::json!(["at"]);
+        assert_eq!(post("save", form.clone()).await.0, 400, "it has no name");
+        form["id"] = "people".into();
+        form["daily"] = "08:15".into();
+        let (code, v) = post("save", form.clone()).await;
+        assert_eq!((code, v["schedule"].as_str()), (200, Some("compare_people")), "{v}");
+        assert_eq!(post("save", form.clone()).await.0, 400, "nobody writes over what is there");
+        let done = || async {
+            for _ in 0..200 {
+                let (_, v) = get("/api/compare/running?id=people").await;
+                if v["running"] == false {
+                    return v;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("it does not end");
+        };
+        assert!(done().await["error"].is_null());
+        let (_, v) = get("/api/compare?id=people").await;
+        let f = &v["result"]["found"];
+        assert_eq!((v["result"]["verdict"]["passed"].as_bool(), f["differences"][0]["kind"].as_str()), (Some(false), Some("spaces")), "{v}");
+        let which = serde_json::json!({ "id": "people", "day": f["day"], "run": f["run"], "kind": 0 });
+        let q = format!("/api/compare/rows?id=people&day=2026-12-22&run={}", f["run"].as_str().unwrap());
+        let (code, rows) = get(&q).await;
+        assert_eq!((code, &rows["page"]["rows"][0]["new"][1]), (200, &serde_json::json!("Ann ")), "{rows}");
+        assert_eq!(post("explain", which.clone()).await.0, 400, "without a reason");
+        let mut why = which.clone();
+        why["reason"] = "The new one keeps the space".into();
+        assert_eq!(post("explain", why).await.0, 200);
+        let (_, all) = get("/api/compares").await;
+        let c = &all["all"][0];
+        assert_eq!((c["last"]["passed"].as_bool(), c["last"]["explained"].as_u64(), c["in_a_row"].as_u64(), c["schedule"]["on"].as_bool()), (Some(true), Some(1), Some(1), Some(false)), "{all}");
+        let mut book = which.clone();
+        book["words"] = serde_json::json!({ "values": "v", "kinds": "k", "only_old": "o", "only_new": "n", "key": "k", "column": "c", "old": "o", "new": "n", "kind": "k", "rows": "r", "reason": "r", "shared": "s", "names": [] });
+        let (code, bytes) = http_bytes(addr, "POST", "/api/compare/excel", book.to_string().as_bytes()).await;
+        assert_eq!((code, &bytes[..2]), (200, &b"PK"[..]));
+        let rule = &get("/api/compare?id=people").await.1["result"]["found"]["differences"][0]["explained"].clone();
+        assert_eq!(post("unexplain", serde_json::json!({ "id": "people", "rule": { "column": rule["column"], "kind": rule["kind"], "only": rule["only"] } })).await.0, 200);
+        assert_eq!(get("/api/compares").await.1["all"][0]["last"]["passed"], false);
+        // Nothing outside the folder, and no comparison that a schedule still needs.
+        for id in ["../people", "nobody", ""] {
+            assert_eq!(get(&format!("/api/compare?id={id}")).await.0, 400, "{id}");
+        }
+        assert_eq!(post("delete", serde_json::json!({ "id": "people" })).await.0, 400);
+        std::fs::remove_file(at.join("schedules/compare_people.sched.md")).unwrap();
+        assert_eq!(post("delete", serde_json::json!({ "id": "people" })).await.0, 200);
+        assert!(!at.join("compares/people.compare.md").exists() && at.join("state/dev/compares/people").exists());
+        // A connection gets another name in a comparison too.
+        let far = |s: &str| serde_json::json!({ "uri": format!("{s}_${{param.biz_date}}.csv"), "connection": "bank", "more": "" });
+        (form["old"], form["new"], form["daily"], form["day"]) = (far("old"), far("new"), serde_json::Value::Null, serde_json::Value::Null);
+        assert_eq!(post("save", form).await.0, 200);
+        let (_, plan) = ask("POST", "/api/rename".into(), serde_json::json!({ "kind": "connection", "id": "bank", "name": "sftp1" })).await;
+        assert!(plan["files"].as_array().unwrap().iter().any(|f| f["file"] == "compares/people.compare.md"), "{plan}");
+        handle.abort();
+    }
+
     /// Everything a person needs, made on the pages in an empty folder, then run.
     #[tokio::test]
     async fn a_pipeline_is_copied_and_writes_to_its_own_place() {
@@ -837,6 +932,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checks_of_a_dataset_become_rules_for_all_who_read_it() {
+        use serde_json::{json, Value};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("pipelines")).unwrap();
+        std::fs::write(root.join("clearpipe.toml"), "").unwrap();
+        std::fs::write(root.join("in.csv"), "id,tier\n1,A\n2,B\n").unwrap();
+        let dir = root.display().to_string().replace('\\', "/");
+        let flow = |id: &str, from: &str, to: &str| {
+            let text = format!("# X\n\n~~~~toml pipeline\nid = \"{id}\"\n~~~~\n\n~~~~toml node\nid = \"src\"\ntype = \"source.file\"\n{from}\n~~~~\n\n~~~~toml node\nid = \"snk\"\ntype = \"sink.file\"\ninput = \"src\"\n{to}\n~~~~\n");
+            std::fs::write(root.join(format!("pipelines/{id}.pipe.md")), text).unwrap();
+        };
+        flow("w", &format!("uri = \"{dir}/in.csv\"\n[schema]\nid = \"int\"\ntier = \"string\""), "dataset = \"risk.cust\"");
+        for r in ["r1", "r2"] {
+            flow(r, "dataset = \"risk.cust\"", &format!("uri = \"{dir}/{r}.csv\""));
+        }
+        let (addr, handle) = start_ui_server(root.to_path_buf(), "127.0.0.1:0").await.unwrap();
+        let post = |path: &'static str, body: Value| async move {
+            let (code, text) = http_req(addr, "POST", path, &body.to_string()).await;
+            (code, serde_json::from_str::<Value>(&text).unwrap_or(Value::Null))
+        };
+        let file = "formats/risk_cust.format.md";
+        let checks = json!([{ "column": "tier", "rule": "tier in ('A', 'B')" }, { "column": "id", "rule": "id", "unique": true }]);
+        let ask = |file: &str| json!({ "file": file, "target": "src", "everywhere": true, "checks": checks });
+        let (code, g) = post("/api/pipeline/add-checks", ask("pipelines/r1.pipe.md")).await;
+        assert_eq!((code, &g["nodes"][0]["rules"], g["nodes"].as_array().unwrap().len()), (200, &json!(file), 2), "{g}");
+        assert_eq!(post("/api/pipeline/add-checks", ask("pipelines/w.pipe.md")).await.0, 400, "a CSV file has a format file instead");
+        let (_, body) = http_req(addr, "GET", "/api/objects", "").await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let item = v["items"].as_array().unwrap().iter().find(|i| i["kind"] == "format").unwrap().clone();
+        assert_eq!((&item["id"], &item["rules"], &item["error"]), (&json!(file), &json!(true), &Value::Null));
+        for r in ["r1", "r2"] {
+            assert!(v["links"].as_array().unwrap().contains(&json!([format!("pipeline:pipelines/{r}.pipe.md"), format!("format:{file}")])), "{body}");
+        }
+        let (_, body) = http_req(addr, "GET", &format!("/api/format?file={file}"), "").await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((&v["rules"]["dataset"], &v["error"], &v["versions"][0]["tables"][0]["rows"][0][2]), (&json!("risk.cust"), &Value::Null, &json!("tier in ('A', 'B')")), "{body}");
+        let new = |name: &str, of: &str| json!({ "kind": "format", "name": name, "format": "rules", "rules": of });
+        assert_eq!(post("/api/new", new("again", "risk.cust")).await.0, 400, "it has rules already");
+        assert_eq!(post("/api/new", new("bad", "")).await.0, 400);
+        assert_eq!(post("/api/new", new("book", "format:excel")).await.0, 200);
+        let (_, body) = http_req(addr, "GET", "/api/format?file=formats/book.format.md", "").await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((&v["error"], &v["versions"][0]["tables"][0]["rows"]), (&Value::Null, &json!([])), "a table to fill in: {body}");
+        // A wrong column is shown with the file.
+        std::fs::write(root.join(file), "~~~~toml format\ndataset = \"risk.cust\"\ncheck = [\"max(age) > 1\"]\n~~~~\n").unwrap();
+        let (_, body) = http_req(addr, "GET", &format!("/api/format?file={file}"), "").await;
+        assert!(body.contains("there is no column 'age'"), "{body}");
+        handle.abort();
+    }
+
+    #[tokio::test]
     async fn results_of_checks_have_a_page() {
         use serde_json::Value;
         let tmp = tempfile::tempdir().unwrap();
@@ -911,9 +1058,18 @@ mod tests {
         assert_eq!((code, &v["envs"]), (200, &json!(["dev", "prod"])), "{v}");
         assert_eq!(call("POST", "/api/connection/try", json!({ "id": "api" })).await, (200, json!({ "ok": true })));
         assert_eq!(call("POST", "/api/connection/try", json!({ "id": "extends" })).await.0, 400);
+        // Only for a connection that has a password, and what was sent is never in the answer.
+        for body in [json!({ "id": "api", "password": "hunter2" }), json!({ "id": "none", "password": "hunter2" })] {
+            let (code, e) = call("POST", "/api/connection/password", body).await;
+            assert!(code == 400 && e["error"].as_str().unwrap().contains("needs no password") && !e.to_string().contains("hunter2"), "{e}");
+        }
         let (code, e) = call("POST", "/api/connection/tables", json!({ "id": "api" })).await;
         assert!(code == 400 && e["error"].as_str().unwrap().contains("is not a database"), "{e}");
         assert_eq!(call("POST", "/api/connection/columns", json!({ "id": "api", "table": "" })).await.0, 400);
+        // A pipeline can only start from a database.
+        assert_eq!(call("GET", "/api/databases", Value::Null).await, (200, json!({ "databases": [] })));
+        let (code, e) = call("POST", "/api/new", json!({ "kind": "pipeline", "name": "t", "connection": "api", "table": "t" })).await;
+        assert!(code == 400 && e["error"].as_str().unwrap().contains("is not a database"), "{e}");
         let (_, v) = call("GET", "/api/objects", Value::Null).await;
         let found: Vec<_> = v["items"].as_array().unwrap().iter().filter(|x| x["kind"] == "connection").map(|x| x["name"].as_str().unwrap()).collect();
         assert_eq!(found, ["api"]);

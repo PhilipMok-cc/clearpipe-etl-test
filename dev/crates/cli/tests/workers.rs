@@ -59,6 +59,10 @@ fn clearpipe(dir: &Path, args: &[&str]) -> Command {
 impl Bench {
     /// A master whose jobs have to run on the worker `w`, unless `free`.
     fn new(rows: usize, free: bool) -> Self {
+        Self::with(rows, free, "")
+    }
+
+    fn with(rows: usize, free: bool, settings: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         for d in ["pipelines", "schedules", "calendars", "params", "data/out", "work"] {
             fs::create_dir_all(dir.path().join(d)).unwrap();
@@ -66,7 +70,7 @@ impl Bench {
         let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).unwrap();
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../demo");
         fs::copy(repo.join("calendars/hkg.toml"), dir.path().join("calendars/hkg.toml")).unwrap();
-        write("clearpipe.toml", "[scheduler]\nworkers = \"127.0.0.1:0\"\n");
+        write("clearpipe.toml", &format!("[scheduler]\nworkers = \"127.0.0.1:0\"\n{settings}"));
         write("params/ps.toml", "[dev]\nwork_dir = \"work\"\n");
         let pipe = |name: &str, from: &str, to: &str| PIPE.replace("NAME", name).replace("IN", from).replace("OUT", to);
         write("pipelines/one.pipe.md", &pipe("one", "data/big.csv", "${env.work_dir}/a_${param.biz_date}.csv"));
@@ -124,6 +128,25 @@ fn a_named_worker_does_the_job_and_what_belongs_to_it() {
     let log = b.status();
     assert!(log.contains("one: Started, on Worker “w”") && log.contains("two: Started, on Worker “w”"), "{log}");
     assert_eq!(fs::read_to_string(b.out()).unwrap().lines().count(), 1001);
+}
+
+/// A master that only schedules leaves every pipeline to the workers, and knows what they took.
+/// Outside Kubernetes nothing opens a worker, so that part of the settings does not matter.
+#[test]
+fn a_master_can_leave_all_pipelines_to_the_workers() {
+    let b = Bench::with(1000, true, "master_runs_pipelines = false\n[kubernetes]\nworker = \"x\"\n");
+    let _start = b.start();
+    b.until("the run starts", || b.status().contains("The run starts"));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!b.status().contains("Started, on") && !b.status().contains("one: Started"), "{}", b.status());
+    let _w = b.worker("w");
+    b.until("done", || b.status().contains("The run is done"));
+    let log = b.status();
+    assert!(log.contains("one: Started, on Worker “w”") && log.contains("two: Started, on Worker “w”"), "{log}");
+    let page = fs::read_to_string(b.dir.path().join(".clearpipe/page.json")).unwrap();
+    let address = page.split('"').find(|t| t.starts_with("http://")).expect("the address of the page");
+    let run = ureq::get(format!("{}/api/schedule?id=s&date=2026-12-22", address.trim_end_matches('/'))).call().unwrap().body_mut().read_to_string().unwrap();
+    assert!(run.contains("\"peak_mb\":") && !run.contains("\"peak_mb\":0"), "{run}");
 }
 
 /// How far the threads of the job in this project have stepped back.

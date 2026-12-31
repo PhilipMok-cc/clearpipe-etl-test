@@ -6,6 +6,9 @@ use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+mod common;
+use common::free_port;
+
 fn command(cwd: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_clearpipe"));
     // Never the real home folder of whoever runs the tests.
@@ -35,10 +38,6 @@ impl Drop for Started {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 fn get(port: u16, path: &str) -> Option<String> {
@@ -77,13 +76,41 @@ fn the_first_start_makes_the_home_folder_and_the_next_ones_keep_it() {
         std::thread::sleep(Duration::from_millis(50));
     }
     drop(first);
-    for f in ["config.toml", "projects/default/clearpipe.toml", "projects/default/.gitignore", "projects/default/calendars/hkg.toml"] {
+    for f in ["config.toml", "projects/default/clearpipe.toml", "projects/default/.gitignore", "projects/default/AGENTS.md", "projects/default/calendars/hkg.toml"] {
         assert!(home.join(f).is_file(), "{f}");
     }
     let project = home.join("projects/default");
     assert!(project.join("pipelines").is_dir() && !cwd.join("never").exists());
     let logs: Vec<_> = fs::read_dir(home.join("logs")).unwrap().flatten().collect();
     assert_eq!(logs.len(), 1);
+
+    // An assistant finds the program and its guide, also when there is no command `clearpipe`.
+    #[cfg(unix)]
+    {
+        let read = |args: &[&str]| {
+            let out = Command::new(project.join(".clearpipe/clearpipe")).args(args).current_dir(&project).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(read(&["guide"]), fs::read_to_string(project.join("AGENTS.md")).unwrap());
+        // The whole example of the guide works in a new project, changed as AGENTS.md says.
+        let example = read(&["guide", "flow"]).replace("param_sets = [\"ps_dwh_storage\"]\n\n[params]\nbiz_date   = { type = \"date\"", "\n[params]\nbiz_date   = { type = \"date\"");
+        fs::write(project.join("pipelines/guide.pipe.md"), example.replace("${env.raw_dir}", "data/in").replace("${env.out_dir}", "data/out")).unwrap();
+        for f in ["sample_txn.csv", "sample_cust.csv"] {
+            fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../demo/data").join(f), project.join("data/in").join(f)).unwrap();
+        }
+        for c in ["validate", "lint", "test", "run"] {
+            read(&[c, "pipelines/guide.pipe.md"]);
+        }
+        fs::remove_file(project.join("pipelines/guide.pipe.md")).unwrap();
+        for f in fs::read_dir(project.join("data")).unwrap().flatten().flat_map(|d| fs::read_dir(d.path()).unwrap().flatten()) {
+            if f.path().is_dir() {
+                fs::remove_dir_all(f.path()).unwrap();
+            } else if f.file_name() != "example.csv" {
+                fs::remove_file(f.path()).unwrap();
+            }
+        }
+    }
 
     // The project works, by name and from inside.
     for c in ["validate", "lint", "run"] {
@@ -131,6 +158,11 @@ fn projects_are_added_and_chosen_by_name() {
     assert!(bad(cwd, &["project", "new", "risk", "--home", "h"]).contains("already"));
     assert!(bad(cwd, &["project", "new", "../x", "--home", "h"]).contains("cannot be the name"));
     assert!(bad(cwd, &["dictionary", "--home", "h", "--project", "nope"]).contains("default, risk, finance"));
+    // The folder that is not there is the one that is named, not the project.
+    for project in ["finance", "projects/finance"] {
+        let e = bad(cwd, &["dictionary", "--home", "gone", "--project", project]);
+        assert!(e.contains("there is no home folder") && e.contains("gone'") && !e.contains("project folder"), "{e}");
+    }
     fs::write(cwd.join("h/config.toml"), config.replace("port", "prot")).unwrap();
     assert!(bad(cwd, &["project", "list", "--home", "h"]).contains("unknown setting 'prot'"));
 }
@@ -311,15 +343,28 @@ fn opening_it_again_only_shows_the_pages() {
     assert!(again.success());
     assert_eq!(opened(2), [url.clone(), url.clone()]);
 
+    // Another version runs: its pages open, and it is said that they are not of this one.
+    let note = t.path().join("h/projects/default/.clearpipe/page.json");
+    let version = format!(r#","version":"{}""#, env!("CARGO_PKG_VERSION"));
+    let was = fs::read_to_string(&note).unwrap();
+    assert!(was.contains(&version), "{was}");
+    for (now, name) in [(r#","version":"0.1.9""#, "0.1.9"), ("", "an older version")] {
+        fs::write(&note, was.replace(&version, now)).unwrap();
+        let o = start(&["ui", "--open", "--home", "h"]).stderr(Stdio::piped()).output().unwrap();
+        let said = String::from_utf8(o.stderr).unwrap();
+        assert!(!o.status.success() && said.contains(&format!("were opened: {name}. This one is {}", env!("CARGO_PKG_VERSION"))), "{said}");
+    }
+    assert_eq!(opened(4)[3], url);
+    fs::write(&note, was).unwrap();
+
     assert!(post(port_of(&url), "/api/quit").starts_with("HTTP/1.1 200"));
     assert!(first.0.wait().unwrap().success());
     // What a crash leaves behind does not count as running.
-    let note = t.path().join("h/projects/default/.clearpipe/page.json");
     assert!(!note.exists());
     fs::write(&note, format!(r#"{{"url":"http://127.0.0.1:{port}","at":"127.0.0.1:{port}","id":"00"}}"#)).unwrap();
     drop(other);
     let _second = Started(start(&["ui", "--open", "--home", "h"]).spawn().unwrap());
-    assert_eq!(port_of(&opened(3)[2]), port);
+    assert_eq!(port_of(&opened(5)[4]), port);
 }
 
 #[test]

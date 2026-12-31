@@ -46,10 +46,13 @@
     G.buttons = () => `<div class="cp-acts cal-save"><button type="button" class="main" data-do="save"${G.dirty() ? "" : " disabled"}>${F.save}</button><button type="button" data-do="undo"${G.dirty() ? "" : " disabled"}>${T.undo}</button><button type="button" data-do="text">${F.editFile}</button><span class="dim" role="status">${esc(G.told)}</span></div>
       <div class="err" role="alert">${esc(G.say)}</div>`;
     G.draw = () => {
-      const y = box.scrollTop, k = document.activeElement?.dataset?.path;
+      const y = box.scrollTop, was = document.activeElement, k = was?.dataset?.path, from = was?.selectionStart, to = was?.selectionEnd;
       box.innerHTML = page(G);
       box.scrollTop = y;
-      if (k) [...box.querySelectorAll("[data-path]")].find((x) => x.dataset.path === k)?.focus();
+      const now = k && [...box.querySelectorAll("[data-path]")].find((x) => x.dataset.path === k);
+      now?.focus();
+      // Somebody may be typing there already; without this the next letter would go to the front.
+      if (typeof from === "number") now?.setSelectionRange?.(from, to);
     };
     G.text = () => window.sourceEditor.plain(box, file, G.D, (text) => request("/api/config", { file, was: G.D.text, text }), G.load);
     G.load = async () => {

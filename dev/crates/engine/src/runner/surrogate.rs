@@ -167,7 +167,8 @@ pub(super) async fn lock_shared_files(ir: &PipelineIR, resolved: &ResolvedParams
     for (dir, what) in folders {
         fs::create_dir_all(&dir).with_context(|| format!("cannot create the folder of {what}"))?;
         let path = dir.join(".lock");
-        let file = File::options().create(true).append(true).open(&path)?;
+        // Not append: Windows only locks a file that is open for writing anywhere in it.
+        let file = File::options().create(true).truncate(false).write(true).open(&path)?;
         let mut waited = 0;
         loop {
             match file.try_lock() {

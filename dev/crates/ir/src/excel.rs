@@ -12,6 +12,45 @@ pub struct ExcelRange {
     pub last_column: Option<u32>,
 }
 
+impl ExcelRange {
+    /// The same cells of a sheet whose rows and columns are swapped.
+    pub fn turned(self) -> Self {
+        Self { first: (self.first.1, self.first.0), last_row: self.last_column, last_column: self.last_row }
+    }
+}
+
+/// Which sheets of a file are read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExcelSheets {
+    /// The only visible one.
+    Only,
+    Named(String),
+    /// These, one after the other.
+    List(Vec<String>),
+    /// All visible ones whose name fits, in the order of the file; `*` stands for any text, which
+    /// no name of a sheet can have in it.
+    Like(String),
+}
+
+/// The column with the name of the sheet, when several are read into one.
+pub const SHEET_COLUMN: &str = "_source_sheet";
+
+impl ExcelSheets {
+    pub fn several(&self) -> bool {
+        matches!(self, Self::List(_) | Self::Like(_))
+    }
+}
+
+impl std::fmt::Display for ExcelSheets {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::Only => Ok(()),
+            Self::Named(n) | Self::Like(n) => f.write_str(n),
+            Self::List(all) => f.write_str(&all.join(", ")),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExcelColumn {
     /// The header or, without a header row, the letter of the column.

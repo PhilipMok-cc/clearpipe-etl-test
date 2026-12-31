@@ -57,6 +57,9 @@ pub fn check(s: &Schedule, j: &Job, text: &str) -> Result<()> {
                 bail!("run_if does not know “{a}.{b}”. It can use when, param.name, or status and rows of an earlier job")
             }
             _ if !j.after.iter().any(|x| x == a) => bail!("run_if uses the result of “{a}”; add \"{a}\" to after"),
+            _ if j.after_any => {
+                bail!("run_if cannot use “{a}.{b}” with after = {{ any = … }}: that job may still be running when this one starts")
+            }
             _ if !["status", "rows"].contains(&b) => bail!("run_if does not know “{a}.{b}”; a job has only status and rows"),
             _ => {}
         }

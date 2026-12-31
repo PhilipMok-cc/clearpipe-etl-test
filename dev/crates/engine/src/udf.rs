@@ -67,7 +67,9 @@ pub fn register_builtin_udfs(ctx: &SessionContext) {
     ctx.register_udf(ScalarUDF::from(NormCdfUdf::new()));
     ctx.register_udf(ScalarUDF::from(NormInvUdf::new()));
     ctx.register_udf(ScalarUDF::from(ToFloatUdf::new()));
+    crate::stop::register(ctx);
     crate::regexp::register(ctx);
+    crate::moments::register(ctx);
     crate::tree_get::register(ctx);
 }
 
@@ -533,6 +535,10 @@ impl std::fmt::Debug for ShapeUdf {
     }
 }
 
+pub(crate) fn shape_and_mark(raw: &str, key: &str) -> String {
+    format!("{}~{}", operators::shape_of(raw), &operators::tokenize_pii_value(raw, key)[4..])
+}
+
 pub(crate) fn shape_udf(key: &str) -> ScalarUDF {
     ScalarUDF::from(ShapeUdf { signature: Signature::any(1, Volatility::Immutable), key: key.to_string() })
 }
@@ -558,7 +564,7 @@ impl ScalarUDFImpl for ShapeUdf {
                 return Ok(None);
             }
             let raw = read_str_cell(arr, i)?;
-            Ok(Some(format!("{}~{}", operators::shape_of(&raw), &operators::tokenize_pii_value(&raw, &self.key)[4..])))
+            Ok(Some(shape_and_mark(&raw, &self.key)))
         };
         let out: Vec<Option<String>> = (0..arr.len()).map(cover).collect::<Result<_>>()?;
         Ok(ColumnarValue::Array(Arc::new(StringArray::from(out))))
@@ -1126,7 +1132,8 @@ pub fn is_true(condition: &str) -> anyhow::Result<bool> {
         ctx
     });
     let empty = datafusion::common::DFSchema::empty();
-    let expr = CTX.create_physical_expr(CTX.parse_sql_expr(condition, &empty)?, &empty)?;
+    let expr = crate::moments::dates_and_times(CTX.parse_sql_expr(condition, &empty)?, &empty)?;
+    let expr = CTX.create_physical_expr(expr, &empty)?;
     let one = RecordBatchOptions::new().with_row_count(Some(1));
     let row = RecordBatch::try_new_with_options(std::sync::Arc::new(Schema::empty()), vec![], &one)?;
     let out = expr.evaluate(&row)?.into_array(1)?;
@@ -1266,5 +1273,16 @@ mod tests {
         };
         assert!(err.contains("norm_inv needs a probability from 0 to 1, got 1.5"), "{err}");
     }
-}
 
+    /// DataFusion 55 took `b AND c` together, and gave the wrong rows without a message.
+    #[tokio::test]
+    async fn distinct_from_ends_before_and_and_or() {
+        let ctx = SessionContext::new();
+        for (sql, right) in [("a IS NOT DISTINCT FROM b AND c", "(a IS NOT DISTINCT FROM b) AND c"), ("a IS DISTINCT FROM b OR c", "(a IS DISTINCT FROM b) OR c")] {
+            let all = "(VALUES (true), (false), (NULL))";
+            let wrong = format!("SELECT 1 FROM {all} x(a), {all} y(b), {all} z(c) WHERE ({sql}) IS DISTINCT FROM ({right})");
+            let rows: usize = ctx.sql(&wrong).await.unwrap().collect().await.unwrap().iter().map(|b| b.num_rows()).sum();
+            assert_eq!(rows, 0, "{sql}");
+        }
+    }
+}

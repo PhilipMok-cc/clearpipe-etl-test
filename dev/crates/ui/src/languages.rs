@@ -16,7 +16,7 @@ mod tests {
     const WEB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web");
     const CRATES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
     /// The crates whose messages reach the pages.
-    const SPEAKING: [&str; 10] = ["ir", "pipemd", "engine", "operators", "connectors", "scheduler", "service", "devx", "versions", "ui"];
+    const SPEAKING: [&str; 11] = ["compare", "ir", "pipemd", "engine", "operators", "connectors", "scheduler", "service", "devx", "versions", "ui"];
 
     #[derive(Debug, PartialEq, Clone, Copy)]
     enum Kind {
@@ -385,8 +385,8 @@ mod tests {
         let spaced = text.trim().contains(' ');
         let code = [
             "~~~~", "####", "#!/bin", "HTTP/1.1", "CREATE TABLE IF", "ALTER TABLE batches", "CASE WHEN", "CAST(", "COLLATE ", "LOAD DATA", "DISTINCT {", "FILTER (", "OVER (", "NULLS LAST", "WHEN COALESCE(",
-            "DEFAULT CHARSET", "-c timezone", "ANALYZE", "-- it's", "/* ", "btrim(", "* EXCEPT", "__risk", "| :---", "| --- |",
-            "303 See", "401 Un", "403 For", "429 Too", "; Secure", "Content-Disposition: ", "Location: /", "Retry-After: ", "Set-Cookie: ", "sign-in: ", "default-src ",
+            "DEFAULT CHARSET", "-c timezone", "ANALYZE", "-- it's", "/* ", "btrim(", "* EXCEPT", "__risk", "min({", "count(distinct {", "coalesce(trim({", "} is not null", "} between DATE '", "| :---", "| --- |",
+            "303 See", "304 Not", "ETag: ", "401 Un", "403 For", "429 Too", "; Secure", "Content-Disposition: ", "Location: /", "Retry-After: ", "Set-Cookie: ", "sign-in: ", "default-src ",
         ];
         // Parts that a message is recognised by.
         let known = [" by itself", ". Tries again", ". No more tries by itself", "stage '", "sink '"];
@@ -510,7 +510,9 @@ mod tests {
     #[test]
     fn the_program_speaks_english() {
         // Older schedule files have Chinese headings, which are still read.
-        const READ: [&str; 6] = ["（`", "## 2. 工作一覽", "## 3. 工作定義", "> **上游**", "> **開始**", "）"];
+        const READ: [&str; 22] = ["（`", "## 2. 工作一覽", "## 3. 工作定義", "> **上游**", "> **開始**", "）",
+            // Names of columns, for the overview of data.
+            "編號", "號碼", "代碼", "代號", "编号", "号码", "代码", "番号", "コード", "到期", "結束", "终", "終", "屆滿", "满期", "満期"];
         let mut wrong = Vec::new();
         for c in fs::read_dir(CRATES).unwrap().flatten() {
             for p in files(&c.path().join("src"), ".rs") {

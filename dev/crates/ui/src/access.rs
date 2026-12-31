@@ -26,28 +26,33 @@ pub fn needs(method: &str, path: &str, body: &[u8]) -> Option<Option<Role>> {
         ("GET", "/api/me" | "/api/alive" | "/api/objects" | "/api/schedules" | "/api/schedules/month" | "/api/schedule" | "/api/services" | "/api/service" | "/api/sent") => return Some(None),
         ("POST", "/api/password") => return Some(None),
 
-        ("GET", "/api/pipelines" | "/api/pipeline" | "/api/source" | "/api/config" | "/api/params" | "/api/calendar" | "/api/format" | "/api/dictionary" | "/api/checks" | "/api/datasets" | "/api/service/reply" | "/api/schedule/outputs") => Viewer,
+        ("GET", "/api/databases") => Builder,
+        ("GET", "/api/pipelines" | "/api/pipeline" | "/api/source" | "/api/config" | "/api/params" | "/api/calendar" | "/api/format" | "/api/dictionary" | "/api/checks" | "/api/compares" | "/api/compare" | "/api/compare/rows" | "/api/compare/running" | "/api/datasets" | "/api/service/reply" | "/api/schedule/outputs") => Viewer,
         ("GET", "/api/history" | "/api/history/gone" | "/api/history/at" | "/api/history/show" | "/api/release") => Viewer,
-        ("GET", "/api/output/download") => Viewer,
-        ("POST", "/api/output/preview" | "/api/pipeline/peek" | "/api/pipeline/columns" | "/api/dataset/query" | "/api/dataset/stop") => Viewer,
+        ("GET", "/api/output/download" | "/api/data/download") => Viewer,
+        ("POST", "/api/output/preview" | "/api/pipeline/peek" | "/api/pipeline/overview" | "/api/pipeline/columns" | "/api/pipeline/dates") => Viewer,
+        ("POST", "/api/data/ask" | "/api/data/rows" | "/api/data/stop" | "/api/data/close") => Viewer,
+        // The words of the headings come with it.
+        ("POST", "/api/compare/excel") => Viewer,
         // Only the list; the others work on a test.
         ("POST", "/api/pipeline/tests") if ["start", "result", "change"].iter().all(|k| read(body)[k].is_null()) => Viewer,
 
-        ("POST", "/api/service/switch" | "/api/service/load" | "/api/sent/arrived" | "/api/sent/again") => Operator,
+        ("POST", "/api/service/switch" | "/api/service/use" | "/api/service/load" | "/api/sent/arrived" | "/api/sent/again" | "/api/compare/run" | "/api/compare/stop" | "/api/compare/explain" | "/api/compare/unexplain") => Operator,
         ("POST", p) if p.strip_prefix("/api/schedule/").is_some_and(|c| ["start", "backfill", "pause", "stop", "resume", "skip", "release", "accept", "notify", "enable", "test_alert"].contains(&c)) => Operator,
 
         // A connection says where data goes and which password is used.
         ("POST", "/api/rename" | "/api/delete") if read(body)["kind"] == "connection" => Admin,
-        ("POST", "/api/new" | "/api/source" | "/api/rename" | "/api/copy" | "/api/delete" | "/api/params" | "/api/calendar" | "/api/connection/try" | "/api/connection/tables" | "/api/connection/columns") => Builder,
-        ("POST", "/api/file" | "/api/file/columns" | "/api/service/map" | "/api/service/try" | "/api/service/try-reply") => Builder,
+        ("POST", "/api/new" | "/api/source" | "/api/rename" | "/api/copy" | "/api/delete" | "/api/params" | "/api/calendar" | "/api/connection/try" | "/api/connection/tables" | "/api/connection/columns" | "/api/connection/overview") => Builder,
+        ("POST", "/api/file" | "/api/file/look" | "/api/file/overview" | "/api/file/columns" | "/api/service/map" | "/api/service/try" | "/api/service/try-reply") => Builder,
+        ("POST", "/api/compare/save" | "/api/compare/delete" | "/api/compare/suggest") => Builder,
         ("POST", "/api/schedule/save" | "/api/schedule/create" | "/api/schedule/layout") => Builder,
         ("POST", "/api/pipeline/save" | "/api/pipeline/layout" | "/api/pipeline/auto-layout" | "/api/pipeline/patch-node" | "/api/pipeline/patch-settings" | "/api/pipeline/outputs") => Builder,
         ("POST", "/api/pipeline/patch-mapping" | "/api/pipeline/patch-fsm" | "/api/pipeline/connect" | "/api/pipeline/add-node" | "/api/pipeline/delete-node") => Builder,
-        ("POST", "/api/pipeline/rename-node" | "/api/pipeline/disconnect" | "/api/pipeline/tests" | "/api/pipeline/test" | "/api/pipeline/run") => Builder,
+        ("POST", "/api/pipeline/add-checks" | "/api/pipeline/rename-node" | "/api/pipeline/disconnect" | "/api/pipeline/tests" | "/api/pipeline/test" | "/api/pipeline/run") => Builder,
         // Putting back connections.toml or clearpipe.toml needs more: see `history::restore`.
         ("POST", "/api/history/restore" | "/api/baseline") | ("GET", "/api/baseline/package") => Builder,
 
-        ("POST", "/api/config" | "/api/package/install" | "/api/package/use" | "/api/accounts" | "/api/quit") | ("GET", "/api/accounts" | "/api/records") => Admin,
+        ("POST", "/api/config" | "/api/connection/password" | "/api/package/install" | "/api/package/use" | "/api/accounts" | "/api/quit") | ("GET", "/api/accounts" | "/api/records") => Admin,
         _ => return None,
     };
     Some(Some(role))
@@ -68,8 +73,8 @@ pub fn refusal(me: &Account, method: &str, path: &str, body: &[u8]) -> Option<An
 /// What the pages have to know about whoever is signed in.
 /// `quit`: ClearPipe was started from the desktop, where a page is the only way to stop it.
 pub fn rights(me: Option<&Account>, quit: bool) -> Value {
-    let Some(me) = me else { return json!({ "name": null, "quit": quit }) };
-    json!({ "name": me.name, "quit": quit && me.may(Role::Admin), "look": me.may(Role::Viewer), "operate": me.may(Role::Operator), "build": me.may(Role::Builder), "admin": me.may(Role::Admin), "personal": me.sees_personal() })
+    let Some(me) = me else { return json!({ "name": null, "quit": quit, "version": *crate::VERSION }) };
+    json!({ "name": me.name, "version": *crate::VERSION, "quit": quit && me.may(Role::Admin), "look": me.may(Role::Viewer), "operate": me.may(Role::Operator), "build": me.may(Role::Builder), "admin": me.may(Role::Admin), "personal": me.sees_personal() })
 }
 
 /// Whether [`conceal`] has something to do with this answer.
@@ -150,6 +155,10 @@ impl Sight {
 
 /// The columns with personal data of a file that a pipeline writes; `None` when none writes it.
 fn personal_columns(root: &Path, defaults: &ProjectDefaults, file: &Path) -> Option<HashSet<String>> {
+    ir::dataset::remember(|| writers_personal_columns(root, defaults, file))
+}
+
+fn writers_personal_columns(root: &Path, defaults: &ProjectDefaults, file: &Path) -> Option<HashSet<String>> {
     let (root, file) = (ir::canonical(root).ok()?, ir::canonical(file).ok()?);
     let mut found: Option<HashSet<String>> = None;
     for f in std::fs::read_dir(root.join("pipelines")).ok()?.flatten() {
@@ -215,10 +224,10 @@ pub fn stays_in_place(value: &str) -> bool {
 /// Codes at the start of our own messages. They say what went wrong without a value from the data.
 const CODES: &[&str] = &[
     "BAD_GZIP", "BAD_SOURCE_ROW", "BAD_TARGET_ROW", "CHECK_FAILED", "CIRCUIT_BREAKER_TRIPPED", "COLUMN_COUNT_MISMATCH", "COPYBOOK_TRAILER_ERROR", "CSV_PARSE_ERROR", "DUPLICATE_KEYS", "EMPTY_FILE", "ENDLESS_PAGES",
-    "FORMULA_WITHOUT_RESULT", "FROM_FAILED", "FSM_MAX_STEPS_EXCEEDED", "INCOMPLETE_FILE", "INVALID_BOOL", "INVALID_DATE", "INVALID_DECIMAL", "INVALID_INT", "INVALID_TEXT", "INVALID_TIMESTAMP",
+    "FORMULA_WITHOUT_RESULT", "FROM_FAILED", "FSM_MAX_STEPS_EXCEEDED", "INCOMPLETE_FILE", "INVALID_BOOL", "INVALID_DATE", "INVALID_DECIMAL", "INVALID_DOUBLE", "INVALID_INT", "INVALID_TEXT", "INVALID_TIMESTAMP",
     "JOIN_CARDINALITY_UNCHECKED", "JOIN_CARDINALITY_VIOLATION", "JSON_PARSE_ERROR", "KEY_FORMAT_EMPTY", "KEY_MAP_BUSY", "KEY_MAP_CHANGED", "KEY_MAP_INCOMPLETE", "KEY_NOT_UNIQUE", "KEY_NUMBERS_USED_UP", "KEY_SENT_WITH_OTHER_CONTENT", "KEY_TYPE_MISMATCH",
-    "LOGIN_REFUSED", "LOOKUP_MISS", "MISSING_COLUMN", "NOT_A_SINGLE_VALUE", "NO_HEADER", "NO_TOKEN_KEY", "NO_VALUE", "NULL_KEYS", "NULL_NOT_ALLOWED", "PARTIAL_PUBLISH", "PIVOT_DUPLICATE_ROWS", "PIVOT_UNLISTED_VALUE", "PREFLIGHT_FAILED",
-    "RANGE_LOOKUP_MISS", "RANGE_OVERLAP", "RECONCILIATION_CONTRACT_FAILED", "RECORD_TOO_LONG", "RECORD_TOO_SHORT", "REPLACE_TOO_WIDE", "ROWS_NOT_FOUND", "SAME_PAGE_AGAIN", "SCD2_BUSY", "SCHEMA_MISMATCH", "SCRIPT_FAILED", "SEND_BUSY", "SEND_NOT_ACCEPTED", "SEND_REFUSED", "SEND_UNKNOWN", "SEVERAL_VALUES",
+    "LOGIN_REFUSED", "LOOKUP_MISS", "MISSING_COLUMN", "NOT_A_SINGLE_VALUE", "NO_HEADER", "NO_TOKEN", "NO_TOKEN_KEY", "NO_VALUE", "NULL_KEYS", "NULL_NOT_ALLOWED", "PARTIAL_PUBLISH", "PIVOT_DUPLICATE_ROWS", "PIVOT_UNLISTED_VALUE", "PREFLIGHT_FAILED",
+    "RANGE_LOOKUP_MISS", "RANGE_OVERLAP", "RECONCILIATION_CONTRACT_FAILED", "RECORD_TOO_LONG", "RECORD_TOO_SHORT", "REPLACE_TOO_WIDE", "ROWS_NOT_FOUND", "SAME_PAGE_AGAIN", "SCD2_BUSY", "SCHEMA_MISMATCH", "SCRIPT_FAILED", "SEND_BUSY", "SEND_NOT_ACCEPTED", "SEND_REFUSED", "SEND_UNKNOWN", "SEVERAL_VALUES", "STOPPED_BY_RULE", "TOKEN_REFUSED", "TOO_MANY_ROWS",
     "TRAILER_COUNT_MISMATCH", "TRAILER_EMPTY", "TRAILER_MISSING", "TRAILER_UNREADABLE", "TRUNCATED_RECORD", "UNION_COLUMN_MISMATCH", "UNION_TYPE_MISMATCH", "UNKNOWN_RECORD_TYPE", "UNKNOWN_SERVER", "UNMAPPED_COLUMNS", "WRONG_COUNT",
     "WRONG_FILE", "WRONG_SERVER", "XML_PARSE_ERROR",
 ];
@@ -297,8 +306,8 @@ pub fn conceal(v: &mut Value) {
 /// Is this worth a line in the records? Looking at the design is not; looking at data is.
 pub fn is_recorded(method: &str, path: &str) -> bool {
     match (method, path) {
-        ("GET", "/api/output/download" | "/api/baseline/package") => true,
-        ("POST", "/api/dataset/stop" | "/api/file/columns" | "/api/connection/tables" | "/api/connection/columns" | "/api/pipeline/columns" | "/api/pipeline/outputs" | "/api/pipeline/tests" | "/api/schedule/callback" | "/api/service/try" | "/api/accounts" | "/api/password") => false,
+        ("GET", "/api/output/download" | "/api/data/download" | "/api/baseline/package") => true,
+        ("POST", "/api/data/rows" | "/api/data/stop" | "/api/data/close" | "/api/file/look" | "/api/file/overview" | "/api/file/columns" | "/api/connection/tables" | "/api/connection/columns" | "/api/pipeline/columns" | "/api/pipeline/dates" | "/api/pipeline/outputs" | "/api/pipeline/tests" | "/api/schedule/callback" | "/api/service/try" | "/api/accounts" | "/api/password") => false,
         ("POST", p) => p.starts_with("/api/") && !p.ends_with("layout"),
         _ => false,
     }
@@ -309,8 +318,10 @@ pub fn is_recorded(method: &str, path: &str) -> bool {
 pub fn item(path: &str, query: &std::collections::HashMap<String, String>, body: &[u8]) -> String {
     let b = if ["/api/package/install", "/api/file"].contains(&path) { Value::Null } else { read(body) };
     let word = |k: &str| b[k].as_str().filter(|t| t.len() <= 200).map(String::from);
-    if path == "/api/dataset/query" {
-        return datasets(b["sql"].as_str().unwrap_or_default()).join(", ");
+    if path == "/api/data/ask" {
+        let mut out: Vec<String> = ["file", "target", "name", "path"].iter().filter_map(|k| b["from"][k].as_str()).filter(|t| t.len() <= 200).map(String::from).collect();
+        out.extend(datasets(b["sql"].as_str().unwrap_or_default()));
+        return out.join(" ");
     }
     let mut out: Vec<String> = ["kind", "file", "path", "id"].iter().filter_map(|k| word(k)).collect();
     out.extend(["path", "name"].iter().filter_map(|k| query.get(*k).cloned()));
@@ -355,6 +366,7 @@ mod tests {
         assert_eq!(of("/api/delete", r#"{"kind":"connection","id":"dwh"}"#), Role::Admin);
         assert_eq!(of("/api/delete", r#"{"kind":"format","id":"x"}"#), Role::Builder);
         assert_eq!(of("/api/pipeline/tests", r#"{"file":"a"}"#), Role::Viewer);
+        assert_eq!(of("/api/connection/password", "{}"), Role::Admin);
         for k in ["start", "result", "change"] {
             assert_eq!(of("/api/pipeline/tests", &format!(r#"{{"file":"a","{k}":{{}}}}"#)), Role::Builder);
         }
@@ -393,9 +405,13 @@ mod tests {
     #[test]
     fn the_records_hold_names_and_no_data() {
         let none = std::collections::HashMap::new();
-        let q = r#"{"sql":"SELECT * FROM risk.cust c JOIN \"risk\".acct a ON a.id = c.id WHERE c.name = 'Chan.Tai'"}"#;
-        assert_eq!(item("/api/dataset/query", &none, q.as_bytes()), "risk.acct, risk.cust");
+        let q = r#"{"from":{"kind":"dataset","name":"risk.x"},"sql":"SELECT * FROM risk.cust c JOIN \"risk\".acct a ON a.id = c.id WHERE c.name = 'Chan.Tai'"}"#;
+        assert_eq!(item("/api/data/ask", &none, q.as_bytes()), "risk.x risk.acct risk.cust");
         assert_eq!(item("/api/pipeline/peek", &none, br#"{"file":"pipelines/a.pipe.md","target":"calc","params":{"x":"secret"}}"#), "pipelines/a.pipe.md calc");
+        assert!(is_recorded("POST", "/api/connection/password"));
+        assert_eq!(item("/api/connection/password", &none, br#"{"id":"dwh","password":"hunter2"}"#), "dwh");
+        assert!(is_recorded("POST", "/api/data/ask") && !is_recorded("POST", "/api/data/rows"));
+        assert_eq!(item("/api/data/ask", &none, br#"{"from":{"kind":"step","file":"pipelines/a.pipe.md","target":"q"},"sql":"SELECT * FROM risk.customer WHERE name = 'SECRETNAME'"}"#), "pipelines/a.pipe.md q risk.customer");
         assert_eq!(item("/api/package/use", &[("name".to_string(), "v1".to_string())].into(), b""), "v1");
     }
 

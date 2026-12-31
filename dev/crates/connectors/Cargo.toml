@@ -32,6 +32,8 @@ rustls-native-certs = "0.8.5"
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 object_store = { version = "0.14.3", default-features = false, features = ["aws"] }
 base64 = "0.22"
+# Encrypts the passwords that are typed on a page. rustls uses the same one.
+ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "http2", "gzip", "stream", "system-proxy"] }
 russh = { version = "0.67", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
 russh-sftp = "4"

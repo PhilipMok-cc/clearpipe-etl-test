@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS problems (
 CREATE TABLE IF NOT EXISTS reading (id TEXT PRIMARY KEY, behind INTEGER, problem TEXT NOT NULL, at INTEGER NOT NULL,
   avro TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS places (id TEXT PRIMARY KEY, places TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS renew (id TEXT PRIMARY KEY, at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS problems_service ON problems (service, id);
 ";
 
@@ -91,6 +92,24 @@ pub fn enable_as(c: &Connection, on: &[(String, i64)]) -> Result<()> {
         c.execute("INSERT OR REPLACE INTO services (id, enabled, changed_at) VALUES (?1, 1, ?2)", params![id, since])?;
     }
     Ok(())
+}
+
+/// Somebody chose to use the design as it is now.
+pub fn renew(c: &Connection, id: &str) -> Result<()> {
+    renew_as(c, &[(id.to_string(), now())])
+}
+
+/// The same as the master says: when somebody last chose the new design.
+pub fn renew_as(c: &Connection, asked: &[(String, i64)]) -> Result<()> {
+    for (id, at) in asked {
+        c.execute("INSERT OR REPLACE INTO renew (id, at) VALUES (?1, ?2)", params![id, at])?;
+    }
+    Ok(())
+}
+
+/// When somebody last chose the new design, if ever.
+pub fn renewed_at(c: &Connection, id: &str) -> Result<Option<i64>> {
+    Ok(c.query_row("SELECT at FROM renew WHERE id = ?1", [id], |r| r.get(0)).optional()?)
 }
 
 /// When it was last switched on or off; now, when it never was.

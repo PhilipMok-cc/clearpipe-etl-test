@@ -27,7 +27,7 @@
   const said = new Map();
   /** A message of the program in the language of the page. What is not known stays English. */
   function message(text, depth = 0) {
-    if (id === "en" || typeof text !== "string" || !/[A-Za-z]/.test(text) || depth > 4) return text;
+    if (id === "en" || typeof text !== "string" || !/[A-Za-z]/.test(text) || /^CHECK:/.test(text) || depth > 4) return text; // after CHECK: is SQL
     const whole = window.MESSAGES?.[text] ?? words()[text];
     if (whole !== undefined) return whole;
     if (said.has(text)) return said.get(text);

@@ -188,7 +188,8 @@ pub fn script_writes(sql: &str, table: &dyn Fn(&str) -> Relation) -> (Vec<Write>
 }
 
 fn parse(sql: &str) -> Result<Vec<Statement>, String> {
-    Parser::parse_sql(&GenericDialect {}, sql).map_err(|e| format!("the SQL cannot be read: {e}"))
+    let sql = if sql.contains("${") { crate::sql_names::readable(sql) } else { sql.to_string() };
+    Parser::parse_sql(&GenericDialect {}, &sql).map_err(|e| format!("the SQL cannot be read: {e}"))
 }
 
 /// A name as the engine takes it: small letters, unless it is in quotes.
@@ -713,6 +714,7 @@ mod tests {
             ("WITH RECURSIVE r AS (SELECT id, amt FROM t UNION ALL SELECT id, amt + 1 FROM r) SELECT * FROM r", "id=t.id amt=t.amt"),
             ("SELECT v FROM (VALUES (1, 'a')) AS q(k, v)", "v="),
             ("SELECT amt FROM t WHERE amt > $limit", "amt=t.amt"),
+            ("SELECT a.id FROM ${env.schema}.acct_${param.region} a", "id=${env.schema}.acct_${param.region}.id"),
             ("SELECT l.n FROM t, LATERAL (SELECT t.name || u.name AS n FROM u) l", "n=t.name+u.name"),
         ] {
             assert_eq!(show(&query_columns(sql, &table).unwrap()), expected, "{sql}");

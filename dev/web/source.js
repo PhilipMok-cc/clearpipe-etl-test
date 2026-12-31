@@ -17,6 +17,9 @@
     return v;
   }
 
+  // Settings of a file that only cleans and checks, instead of describing a CSV or fixed-width file.
+  window.isRules = (config) => !!config && (config.dataset !== undefined || (config.table !== undefined && config.connection !== undefined) || ["excel", "json", "xml", "parquet", "database"].includes(config.format));
+
   // Opens `how` (settings, text or a table) in `box`. `done(saved)` puts back what was there.
   async function open(box, kind, file, how, done) {
     if (window.unsaved?.() && !confirm(T.leave)) return;
@@ -51,11 +54,12 @@
       box.querySelector("[data-save-file]").addEventListener("click", () => send({ text: text.value }));
       text.focus();
     } else if (how === "settings") {
-      box.innerHTML = `<div class="set-form cp-form" data-form="${kind}"></div><div class="cp-acts"><button type="button" data-no>${T.cancel}</button></div><div class="err" role="alert"></div>`;
+      const rules = kind === "format" && window.isRules(s.config);
+      box.innerHTML = `<div class="set-form cp-form" data-form="${rules ? "rules" : kind}"></div><div class="cp-acts"><button type="button" data-no>${T.cancel}</button></div><div class="err" role="alert"></div>`;
       const items = window.projectItems?.() || [];
-      const lists = { connections: s.connections, calendars: s.calendars, flows: items.filter((x) => x.kind === "pipeline" || x.kind === "subflow").map((x) => x.id) };
+      const lists = { connections: s.connections, calendars: s.calendars, datasets: items.filter((x) => x.kind === "dataset").map((x) => x.name), flows: items.filter((x) => x.kind === "pipeline" || x.kind === "subflow").map((x) => x.id) };
       // Without `format`, the layout column tells that a file is of fixed width.
-      if (kind === "format" && !s.config.format && /^\|.*\blayout\b.*\|\s*$/m.test(s.text)) s.config.format = "fixed";
+      if (kind === "format" && !rules && !s.config.format && /^\|.*\blayout\b.*\|\s*$/m.test(s.text)) s.config.format = "fixed";
       const form = box.firstElementChild;
       window.ClearPipeSettings.mount(form, { config: s.config }, lists, (settings, problem) => (problem ? (box.querySelector(".err").textContent = problem) : send({ settings })));
       form.addEventListener("click", (e) => { if (e.target.closest("[data-add], [data-del], [data-up], [data-chip]")) dirty = true; });
@@ -70,7 +74,7 @@
   function grid(box, table, acts, touch) {
     const all = ["column", "layout", "type", "from", "clean", "check", "note"];
     // Every heading that a table may have, so that a check can be added to a table without one.
-    const fixed = table.headers.includes("layout"), full = all.filter((h) => h !== "layout" || fixed);
+    const fixed = table.headers.includes("layout"), full = table.rules ? ["column", "clean", "check", "note"] : all.filter((h) => h !== "layout" || fixed);
     table.rows = table.rows.map((r) => full.map((h) => (table.headers.includes(h) ? r[table.headers.indexOf(h)] : "")));
     table.headers = full;
     box.innerHTML = `<div class="wide grid-edit"></div>${acts}`;

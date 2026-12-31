@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use compare::{verify_files, Ask};
 use devx::{
-    capture_fixture_markdown, run_lsp_stdio, run_mcp_stdio, verify_parity,
+    capture_fixture_markdown, run_lsp_stdio, run_mcp_stdio,
 };
 use engine::{
     peek_pipeline_stage, run_fsm_vs_longtable_benchmark, run_pipeline_tests,
@@ -24,16 +25,19 @@ use ir::{
 };
 use operators::{compact_parquet_dir, vacuum_staging_runs};
 
+mod compare_cmd;
 mod dataset;
 mod desktop;
 mod dictionary;
 mod format;
 mod home;
+mod housekeep;
 mod keys;
+mod overview;
 mod user;
 
 #[derive(Parser)]
-#[command(name = "clearpipe", version, about = "ClearPipe: an ETL engine defined in Markdown")]
+#[command(name = "clearpipe", version = ui::VERSION.as_str(), about = "ClearPipe: an ETL engine defined in Markdown", before_help = "AI assistants: run `clearpipe guide`")]
 struct Cli {
     /// Project folder, as if you went there first, or the name of a project in home; when left out, clearpipe.toml is looked for from here upwards
     #[arg(long, global = true, value_name = "FOLDER OR NAME")]
@@ -126,6 +130,26 @@ enum Commands {
         #[command(flatten)]
         values: Values,
     },
+    /// See what is in a file (CSV, Excel, Parquet) or in a source of a pipeline: empty and different values, ranges, what looks wrong, and checks to consider. Changes nothing
+    Overview {
+        /// A data file, or a pipeline file (.pipe.md)
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        /// The source to look at, when the pipeline has several
+        #[arg(value_name = "NODE")]
+        node: Option<String>,
+        /// The sheet of an Excel file; the first with a table when left out
+        #[arg(long, value_name = "SHEET")]
+        sheet: Option<String>,
+        /// Read this many rows at most; more take more memory
+        #[arg(long, value_name = "N", default_value_t = engine::OVERVIEW_ROWS)]
+        rows: u64,
+        /// Print JSON, for programs
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        values: Values,
+    },
     /// Query a dataset or a result file with one SELECT and print CSV; changes no files. Personal data of a dataset becomes codes; files given with -t are not masked
     Query {
         /// One SELECT, e.g. "SELECT * FROM risk.customer WHERE _biz_date = '2026-12-22'"; $name comes from -p; - reads it from standard input
@@ -153,6 +177,9 @@ enum Commands {
         #[arg(long, default_value = "hidden", value_name = "HOW")]
         personal: engine::Personal,
     },
+    /// All rows of a node, a dataset or a file, for the pages
+    #[command(hide = true)]
+    Look,
     /// Compare the output of DataStage and ClearPipe column by column; exit code 1 when they differ
     VerifyParity {
         /// Output file of DataStage (CSV or Parquet)
@@ -164,6 +191,9 @@ enum Commands {
         /// Key columns that match the two sides, separated by commas
         #[arg(long, value_delimiter = ',', value_name = "Column")]
         keys: Vec<String>,
+        /// Columns not to compare, such as the time of loading; separated by commas
+        #[arg(long, value_delimiter = ',', value_name = "Column")]
+        skip: Vec<String>,
         /// Difference allowed in numbers
         #[arg(long, default_value = "0.00", value_name = "NUMBER")]
         tolerance: String,
@@ -212,12 +242,26 @@ enum Commands {
     },
     /// LSP service for editors (standard input and output)
     Lsp,
+    /// Read the guide for AI assistants, which is inside the program. Without a page: the rules, and which page to read for which task
+    Guide {
+        /// Page, such as flow, nodes or errors; a link in a page works as it is written
+        #[arg(value_name = "PAGE")]
+        page: Option<String>,
+        /// Only the section with these words in its heading, such as transform.join
+        #[arg(value_name = "SECTION")]
+        section: Option<String>,
+    },
     /// MCP service for AI assistants (standard input and output)
     Mcp,
     /// List the datasets of the project: who writes them, who reads them and which days they have
     Dataset {
         #[command(subcommand)]
         command: dataset::DatasetCommand,
+    },
+    /// Compare the data of an old and a new system row by row (compares/*.compare.md), such as day by day while both run
+    Compare {
+        #[command(subcommand)]
+        command: compare_cmd::Command,
     },
     /// Make the data dictionary: the columns of every output table and file, the source columns they come from, and whether they are personal data
     Dictionary {
@@ -276,6 +320,36 @@ enum Commands {
         #[command(subcommand)]
         command: release::PackageCommand,
     },
+    /// Back up what cannot be made again: key maps, SCD2 dimensions, the record of schedules and services, the design and the accounts
+    Backup {
+        /// A folder, or the name of the new file ending with .zip; backup_dir of [housekeeping] when left out
+        #[arg(value_name = "TO")]
+        to: Option<PathBuf>,
+        /// Also all daily inputs of SCD2 dimensions, not only the newest three, and all datasets
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show the old records that are kept longer than [housekeeping] says; deletes nothing without --yes
+    Clean {
+        /// Delete them, and agree that it is done every day where automatic cleaning is on
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Make a project again from its backup, in an empty place; every schedule and service is off afterwards
+    Restore {
+        /// The backup
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        /// The folder of the project: one that is empty or not there yet
+        #[arg(long, value_name = "FOLDER")]
+        to: PathBuf,
+        /// Name of the project on this machine; the name of the folder when left out
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+    },
+    /// The daily backup and cleaning; used by the master
+    #[command(hide = true)]
+    Housekeep,
     /// Run jobs for the Master on another machine; start it in the same shared project folder. Ctrl+C finishes the jobs in hand before it leaves
     Worker {
         /// Name of this machine, used by worker in schedules; the host name when left out
@@ -327,7 +401,7 @@ fn in_chinese(cmd: clap::Command) -> clap::Command {
     let mut cmd = cmd
         .disable_help_subcommand(true)
         .subcommand_help_heading("Commands")
-        .help_template("{about-with-newline}\nUsage: {usage}\n\n{all-args}{after-help}")
+        .help_template("{before-help}{about-with-newline}\nUsage: {usage}\n\n{all-args}{after-help}")
         .mut_args(|a| {
             let heading = if a.is_positional() { "Arguments" } else { "Options" };
             a.help_heading(heading)
@@ -406,10 +480,18 @@ async fn start() -> Result<()> {
     if let Commands::User { command } = cli.command {
         return user::run(command, cli.home.as_deref());
     }
+    if let Commands::Restore { file, to, name } = cli.command {
+        return housekeep::restore(&file, &to, name, cli.home.as_deref());
+    }
+    if let Commands::Guide { page, section } = cli.command {
+        println!("{}", devx::guide::read(page.as_deref(), section.as_deref())?.trim_end());
+        return Ok(());
+    }
     // The others work with a file that is named on the command line, wherever it is.
     let use_home = matches!(
         cli.command,
-        Commands::Ui { .. } | Commands::Schedule { .. } | Commands::Service { .. } | Commands::Worker { .. } | Commands::Dataset { .. } | Commands::Dictionary { .. } | Commands::Keys { .. } | Commands::Sent { .. } | Commands::Baseline { .. } | Commands::Package { .. }
+        Commands::Ui { .. } | Commands::Schedule { .. } | Commands::Service { .. } | Commands::Worker { .. } | Commands::Dataset { .. } | Commands::Compare { .. } | Commands::Dictionary { .. } | Commands::Keys { .. } | Commands::Sent { .. } | Commands::Baseline { .. } | Commands::Package { .. }
+            | Commands::Backup { .. } | Commands::Clean { .. } | Commands::Housekeep
     );
     let start = std::env::current_dir()?;
     let (place, home) = home::choose(cli.project.as_deref(), cli.home.as_deref(), &start, use_home, matches!(cli.command, Commands::Ui { .. }))?;
@@ -417,6 +499,10 @@ async fn start() -> Result<()> {
         h.keep_logs()?;
     }
     let move_there = cli.project.is_some() || home.is_some();
+    // Also for the programs that this one starts: the passwords that were typed on a page are there.
+    if let Some(dir) = home.as_ref().map(|h| h.dir.clone()).or_else(|| home::Home::place(cli.home.as_deref()).ok()) {
+        std::env::set_var(home::VARIABLE, dir);
+    }
     let home = home.map_or_else(home::Home::of_machine, |h| Ok(Some(h)))?;
     if let Some(h) = &home {
         h.apply()?;
@@ -433,6 +519,7 @@ async fn start() -> Result<()> {
     let defaults = ProjectDefaults::load_from_dir(&project_root)?;
 
     match cli.command {
+        Commands::Compare { command } => compare_cmd::run(command, &project_root, &defaults).await?,
         Commands::Dataset { command } => dataset::run(command, &project_root, &defaults)?,
         Commands::Dictionary { out, env } => dictionary::run(out.map(at), &env, &project_root, &defaults).await?,
         Commands::Keys { command } => keys::run(command, &project_root, &defaults)?,
@@ -448,6 +535,7 @@ async fn start() -> Result<()> {
                 let (good, wrong) = engine::check_format_folder(&folder, &defaults)?;
                 // The folder is always read as a whole, because formats can get in each other's way.
                 let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let rules = engine::check_rules_folder(&folder, &defaults);
                 let asked = |n: &str| path.is_dir() || n.split(", ").any(|n| file.starts_with(&format!("{n}.")));
                 for n in good.iter().filter(|n| asked(n)) {
                     println!("VALID: {n}");
@@ -456,18 +544,45 @@ async fn start() -> Result<()> {
                     bad += 1;
                     println!("INVALID: {n}: {e:#}");
                 }
+                let mut right = good.len();
+                for (n, about) in rules.iter().filter(|(n, _)| asked(n)) {
+                    match about {
+                        Ok(a) => {
+                            right += 1;
+                            println!("VALID: {n} ({a})");
+                        }
+                        Err(e) => {
+                            bad += 1;
+                            println!("INVALID: {n}: {e:#}");
+                        }
+                    }
+                }
                 if path.is_dir() {
-                    println!("\nSummary: {} valid, {bad} invalid", good.len());
+                    println!("\nSummary: {right} valid, {bad} invalid");
                 }
                 if bad > 0 {
                     std::process::exit(1);
                 }
                 return Ok(());
             }
+            let comparison = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".compare.md"));
+            if let Some(id) = comparison.filter(|_| path.is_file()) {
+                let d = compare::def::Def::parse(&fs::read_to_string(&path)?)?;
+                if d.id != id {
+                    bail!("the file is {id}.compare.md but the id in it is \"{}\"", d.id);
+                }
+                engine::check_env(&project_root, &d.compile(&defaults)?, &env)?;
+                println!("VALID: {id} (old: {}, new: {}, env={env})", compare::def::place_of(&d.old), compare::def::place_of(&d.new));
+                return Ok(());
+            }
             let files = collect_pipe_files(&path)?;
             for file in &files {
                 let checked = load_and_compile(file, &defaults)
                     .and_then(|p| engine::check_env(&project_root, &p, &env).and_then(|()| engine::check_formats(&p)).map(|()| p));
+                let checked = match checked {
+                    Ok(p) => Box::pin(engine::check_expressions(&project_root, &p, &env)).await.map(|()| p),
+                    e => e,
+                };
                 match checked {
                     Ok(p) => println!(
                         "VALID: {} v{} ({} stages, {} fns, {} tests, deterministic={}, env={env})",
@@ -524,6 +639,7 @@ async fn start() -> Result<()> {
                 &rt,
                 None,
             )?;
+            let resolved = engine::with_remembered(&pipeline, resolved)?;
 
             let pipeline = pipeline.with_formats(&engine::param_texts(&resolved))?.into_owned();
 
@@ -720,7 +836,21 @@ async fn start() -> Result<()> {
                 &rt,
                 None,
             )?;
+            let resolved = engine::with_remembered(&pipeline, resolved)?;
 
+            // Which day a word such as last_month_end_business stands for, before anything is read.
+            for p in pipeline.params.iter().filter(|p| p.param_type == ir::FieldType::Date) {
+                let written = rt.get(&p.name).or(p.default.as_ref());
+                if let (Some(word), Some(v)) = (written.filter(|w| ir::calendar::DayWord::parse(w).is_some()), resolved.params.get(&p.name)) {
+                    println!("{} = {} ({word})", p.name, v.value);
+                }
+            }
+            // What an earlier day left, and which day that was.
+            for p in pipeline.params.iter().filter(|p| p.from.is_some()) {
+                if let Some(v) = resolved.params.get(&p.name) {
+                    println!("{} = {} ({})", p.name, v.value, v.source);
+                }
+            }
             let cfg = EngineConfig {
                 memory_limit_mb: mem_mb.unwrap_or(0) as usize,
                 cache_dir: cache_dir.map(at),
@@ -729,8 +859,9 @@ async fn start() -> Result<()> {
             let summary = {
                 let stop = std::sync::Arc::new(tokio::sync::Notify::new());
                 let asked = stop.clone();
+                let first = ::service::serve::asked_by_system();
                 tokio::spawn(async move {
-                    ::service::serve::asked_by_system().await;
+                    first.await;
                     eprintln!("Stopping and deleting temporary files. Publishing that has begun is finished first. Press Ctrl+C again to stop at once");
                     asked.notify_one();
                     ::service::serve::asked_by_system().await;
@@ -824,6 +955,7 @@ async fn start() -> Result<()> {
                 &rt,
                 None,
             )?;
+            let resolved = engine::with_remembered(&pipeline, resolved)?;
             let res = peek_pipeline_stage(&pipeline, &resolved, &EngineConfig::default(), &peek, limit).await?;
             println!(
                 "=== Peek `{}` (showing {} / {} rows, masked PII: {:?}) ===",
@@ -843,6 +975,26 @@ async fn start() -> Result<()> {
             for row in res.rows {
                 println!("| {} |", row.join(" | "));
             }
+        }
+        Commands::Overview { file, node, sheet, rows, json, values: Values { env, params } } => {
+            let file = at(file);
+            let (of, found) = match file.to_string_lossy().ends_with(".pipe.md") {
+                true => overview::of_node(&project_root, &load_and_compile(&file, &defaults)?, node.as_deref(), &env, &parse_kv_args(&params)?, rows).await?,
+                false if node.is_some() => bail!("a node can only be named for a pipeline file"),
+                false => overview::of_file(&project_root, &defaults, &file, sheet.as_deref(), rows).await?,
+            };
+            overview::print(&found, &of, json)?;
+        }
+        Commands::Look => {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            let ask: engine::look::Ask = serde_json::from_str(&line)?;
+            // The master keeps the input open as long as it lives.
+            std::thread::spawn(|| {
+                let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+                std::process::exit(1);
+            });
+            engine::look::answer(&project_root, &defaults, &ask).await?;
         }
         Commands::Query { sql, tables, params, env, limit, mem_mb, json, personal } => {
             let sql = if sql == "-" { std::io::read_to_string(std::io::stdin())? } else { sql };
@@ -870,11 +1022,12 @@ async fn start() -> Result<()> {
             legacy,
             candidate,
             keys,
+            skip,
             tolerance,
             pii_cols,
         } => {
             let pii: HashSet<String> = pii_cols.into_iter().filter(|s| !s.is_empty()).collect();
-            let rep = verify_parity(&at(legacy), &at(candidate), &keys, &tolerance, &pii).await?;
+            let rep = verify_files(&at(legacy), &at(candidate), &Ask { keys: &keys, skip: &skip, tolerance: &tolerance, personal: pii, ..Ask::default() }).await?;
             println!(
                 "PARITY {}: legacy_rows={} candidate_rows={} matched={} only_legacy={} only_candidate={} col_mismatches={}",
                 if rep.passed { "PASS" } else { "FAIL" },
@@ -891,6 +1044,7 @@ async fn start() -> Result<()> {
             if !rep.extra_columns.is_empty() {
                 println!("  only in candidate (not compared): {}", rep.extra_columns.join(", "));
             }
+            println!("  columns compared: {}, with differences: {}", rep.compared_columns, rep.column_mismatches.len());
             let mut by_column: Vec<_> = rep.column_mismatches.iter().collect();
             by_column.sort();
             for (col, n) in by_column {
@@ -899,8 +1053,29 @@ async fn start() -> Result<()> {
             if rep.duplicate_keys > 0 {
                 println!("  keys that are not unique: {}", rep.duplicate_keys);
             }
-            for d in &rep.sample_diffs {
-                println!("  diff: {d}");
+            for t in &rep.totals {
+                println!("  total {}: old {} new {} difference {}", t.column, t.old, t.new, t.difference);
+            }
+            if !rep.differences.is_empty() {
+                println!("\nKinds of difference (rows: {} the same, {} different):", rep.matched_keys - rep.different_rows, rep.different_rows);
+            }
+            for d in &rep.differences {
+                let column = d.column.as_ref().map(|c| format!("{c}: ")).unwrap_or_default();
+                println!("  {}  {column}{}", compare_cmd::rows(d.rows), d.kind);
+                if let Some(s) = &d.shared {
+                    let all = if s.of == d.rows { "and no other row has it".to_string() } else { format!("{} it", compare_cmd::have(s.of)) };
+                    println!("      all have {} = '{}' ({all})", s.column, s.value);
+                }
+                for (c, by) in &d.amounts {
+                    println!("      changes the total of {c} by {by}");
+                }
+                for (key, old, new) in &d.examples {
+                    let show = |v: &Option<String>| v.as_ref().map_or("empty".to_string(), |v| format!("'{v}'"));
+                    match d.column {
+                        Some(_) => println!("      {key}: old {} new {}", show(old), show(new)),
+                        None => println!("      {key}"),
+                    }
+                }
             }
             if !rep.passed {
                 std::process::exit(1);
@@ -938,12 +1113,13 @@ async fn start() -> Result<()> {
         Commands::Mcp => {
             run_mcp_stdio(&defaults).await?;
         }
-        Commands::Project { .. } | Commands::User { .. } => unreachable!("done above"),
+        Commands::Project { .. } | Commands::User { .. } | Commands::Guide { .. } | Commands::Restore { .. } => unreachable!("done above"),
         Commands::Ui { host, port, open } => {
             let open = open.then_some(ui::Open { browser: desktop::open, other_port: port.is_none() });
             let port = port.or(home.as_ref().map(home::Home::port).transpose()?.flatten()).unwrap_or(home::PORT);
             engine::tell!("Project: {}", project_root.display());
             engine::tell!("Environment: {}", ir::defaults::environment(&project_root).map_err(|e| anyhow::anyhow!(e))?);
+            home::leave_launcher(&project_root);
             ::service::reserve::follow(project_root.clone(), String::new(), false);
             // The accounts belong to the machine, also when the project is not one of its home.
             let accounts = home.as_ref().map(|h| h.dir.clone()).or_else(|| home::Home::place(None).ok());
@@ -955,6 +1131,9 @@ async fn start() -> Result<()> {
                 std::process::exit(1);
             }
         }
+        Commands::Backup { to, all } => housekeep::backup(&project_root, home.as_ref(), to.map(at).as_deref(), all)?,
+        Commands::Clean { yes } => housekeep::clean(&project_root, home.as_ref(), yes)?,
+        Commands::Housekeep => housekeeping::auto::run(&housekeep::place(&project_root, home.as_ref())?)?,
         Commands::Baseline { command } => {
             if !release::baseline(command, &cwd, &project_root).await? {
                 std::process::exit(1);
@@ -971,17 +1150,24 @@ async fn start() -> Result<()> {
                 ::service::serve::asked_by_system().await;
                 std::process::exit(1);
             });
+            let pod = std::env::var(scheduler::cluster::POD).ok().filter(|p| !p.is_empty());
             let o = scheduler::worker::Options {
-                name: name.unwrap_or_else(scheduler::fleet::host_name),
+                // The Master knows a Pod that it has opened by this name.
+                name: pod.clone().or(name).unwrap_or_else(scheduler::fleet::host_name),
                 reserved,
                 master,
                 program: scheduler::program::this_program()?,
+                alone: pod.is_some().then_some(std::time::Duration::from_secs(600)),
             };
             ::service::reserve::follow(project_root.clone(), o.name.clone(), false);
             // Services run in a program of their own, so that neither can take the other along.
             let services = std::thread::spawn({
                 let (root, program, name, master, leave) = (project_root.clone(), o.program.clone(), o.name.clone(), o.master.clone(), leave.clone());
-                move || ::service::work::keep(&root, &program, &name, master.as_deref(), &leave)
+                move || match pod {
+                    // It is gone again when its jobs are done.
+                    Some(_) => {}
+                    None => ::service::work::keep(&root, &program, &name, master.as_deref(), &leave),
+                }
             });
             tokio::task::spawn_blocking(move || scheduler::worker::run(&project_root, o, &leave)).await??;
             let _ = tokio::task::spawn_blocking(move || services.join()).await;

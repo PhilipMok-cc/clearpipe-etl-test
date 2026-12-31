@@ -1207,7 +1207,8 @@ fn parameters_must_fit_their_type() {
         let e = resolve(ty, "", Some(v)).unwrap_err().to_string();
         assert!(e.contains("parameter 'v'"), "{ty} {v}: {e}");
     }
-    assert!(resolve("date", ", default = \"22/12/2026\"", None).is_err());
+    // A default that is no date is found before anybody runs it.
+    assert!(ir::compile_pipeline(&doc("date", ", default = \"22/12/2026\""), &ir::ProjectDefaults::default()).is_err());
 }
 
 /// Every node: a correct one compiles, the same with one unknown setting does not.
@@ -1373,4 +1374,104 @@ async fn a_failing_test_tells_what_is_wrong_with_its_sql() {
     }
     let e = build(&body.replace("id = \"int\"", "id = \"int32!\""), d.path(), &[]).err().map(|e| format!("{e:#}")).unwrap_or_default();
     assert!(e.contains("'src'") && e.contains("'id'") && e.contains("timestamp or decimal"), "{e}");
+}
+
+// --- Differences put together by kind ---------------------------------------------------------
+
+/// Old and new loans with four causes, and the parts of the totals they explain.
+fn loans(rows: usize) -> (String, String) {
+    let (mut l, mut c) = ("id,src,status,branch,balance,interest\n".to_string(), "id,src,status,branch,balance,interest\n".to_string());
+    for i in 0..rows {
+        let (src, status) = (if i % 50 == 7 { "CORE2" } else { "CORE1" }, if i % 40 == 3 { "WRITEOFF" } else if i % 60 == 5 { "CLOSED" } else { "OPEN" });
+        let (branch, balance, interest) = (i % 90 + 1, i * 3 + 1, i % 700);
+        l += &format!("L{i},{src},{status},{branch:04},{balance}.25,{interest}.10\n");
+        if status == "CLOSED" {
+            continue;
+        }
+        let branch = if src == "CORE2" { branch.to_string() } else { format!("{branch:04}") };
+        let sign = if status == "WRITEOFF" { "-" } else { "" };
+        c += &format!("L{i},{src},{status},{branch},{sign}{balance}.25,{interest}.{}\n", if i % 9 == 0 { "11" } else { "10" });
+    }
+    (l, c)
+}
+
+#[tokio::test]
+async fn differences_of_one_kind_are_together_with_what_they_share() {
+    let (l, c) = loans(6000);
+    let r = parity(&l, &c, &["id"]).await.unwrap();
+    let find = |id: &str| r.differences.iter().find(|d| d.kind.id() == id).unwrap_or_else(|| panic!("{id}: {:?}", r.differences));
+    let shared = |id: &str| find(id).shared.as_ref().map(|s| format!("{}={} {}", s.column, s.value, s.of));
+    assert_eq!(r.differences.len(), 4, "{:?}", r.differences);
+    assert_eq!((shared("leading_zeros").unwrap(), find("leading_zeros").rows), ("src=CORE2 120".into(), 120));
+    assert_eq!((shared("sign_reversed").unwrap(), find("sign_reversed").rows), ("status=WRITEOFF 150".into(), 150));
+    assert_eq!((shared("only_old").unwrap(), find("only_old").rows), ("status=CLOSED 100".into(), 100));
+    assert_eq!(shared("last_decimal:0.01"), None, "rows spread over all values have no cause to show");
+    // Every part of a difference in the totals belongs to a kind.
+    assert_eq!(r.totals.iter().map(|t| t.column.as_str()).collect::<Vec<_>>(), ["balance", "interest"], "codes have no total");
+    for t in &r.totals {
+        let cents = |s: &str| s.replace('.', "").parse::<i64>().unwrap();
+        let parts: i64 = r.differences.iter().flat_map(|d| &d.amounts).filter(|(n, _)| *n == t.column).map(|(_, v)| cents(v)).sum();
+        assert_eq!(parts, cents(&t.difference), "{t:?}");
+        assert_eq!(cents(&t.new) - cents(&t.old), parts);
+        assert_ne!(parts, 0);
+    }
+    assert_eq!(r.matched_keys - r.different_rows, l.lines().filter(|x| c.contains(&format!("{x}\n"))).count() - 1);
+}
+
+#[tokio::test]
+async fn a_tolerance_shows_what_it_allowed_in_the_totals() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(d.path().join("l.csv"), "id,amt\n1,10.00\n2,20.00\n").unwrap();
+    fs::write(d.path().join("c.csv"), "id,amt\n1,10.01\n2,20.01\n").unwrap();
+    let r = verify_parity(&d.path().join("l.csv"), &d.path().join("c.csv"), &["id".into()], "0.01", &HashSet::new()).await.unwrap();
+    assert!(r.passed && r.differences.is_empty());
+    assert_eq!((r.totals[0].difference.as_str(), r.totals[0].allowed.as_str()), ("0.02", "0.02"));
+}
+
+#[tokio::test]
+async fn translated_codes_are_named_and_free_text_is_not() {
+    let make = |f: &dyn Fn(usize) -> (String, String)| (0..200).map(|i| { let (a, b) = f(i); format!("{i},{a},{b}\n") }).collect::<String>();
+    let l = format!("id,code,note\n{}", make(&|i| (["A", "B"][i % 2].into(), format!("x{i}"))));
+    let c = format!("id,code,note\n{}", make(&|i| (["01", "02"][i % 2].into(), format!("y{i}"))));
+    let r = parity(&l, &c, &["id"]).await.unwrap();
+    let got: Vec<_> = r.differences.iter().map(|d| (d.column.clone().unwrap(), d.kind.to_string(), d.rows)).collect();
+    assert_eq!(got, [("note".into(), "other values".into(), 200), ("code".into(), "'A' became '01'".to_string(), 100), ("code".into(), "'B' became '02'".into(), 100)]);
+}
+
+#[tokio::test]
+async fn personal_data_is_not_in_the_kinds() {
+    let d = tempfile::tempdir().unwrap();
+    let rows = |to: &str| (0..50).map(|i| format!("{i},Chan Tai Man,{to}\n")).collect::<String>();
+    fs::write(d.path().join("l.csv"), format!("id,name,phone\n{}", rows("91234567"))).unwrap();
+    fs::write(d.path().join("c.csv"), format!("id,name,phone\n{}", rows("61234568"))).unwrap();
+    let pii = HashSet::from(["NAME".to_string(), "phone".to_string()]);
+    let r = verify_parity(&d.path().join("l.csv"), &d.path().join("c.csv"), &["id".into()], "0", &pii).await.unwrap();
+    let all = format!("{:?}", r);
+    assert!(!all.contains("91234567") && !all.contains("61234568") && !all.contains("Chan Tai"), "{all}");
+    assert_eq!(r.differences.len(), 1);
+}
+
+#[tokio::test]
+async fn columns_that_are_not_compared_must_exist() {
+    let d = tempfile::tempdir().unwrap();
+    let (l, c) = (d.path().join("l.csv"), d.path().join("c.csv"));
+    fs::write(&l, "ID,bal,ts\n1,5.00,a\n2,6.00,b\n").unwrap();
+    fs::write(&c, "id,BAL,loaded\n1,5.00,x\n2,7.00,y\n").unwrap();
+    let go = |keys: &'static [&'static str], skip: &'static [&'static str]| {
+        let (l, c) = (l.clone(), c.clone());
+        async move {
+            let text = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            compare::verify_files(&l, &c, &compare::Ask { keys: &text(keys), skip: &text(skip), ..Default::default() }).await
+        }
+    };
+    let r = go(&["id"], &["TS", "loaded"]).await.unwrap();
+    assert_eq!((r.matched_keys, r.compared_columns, r.column_mismatches["bal"]), (2, 1, 1), "{r:?}");
+    assert!(r.missing_columns.is_empty() && r.extra_columns.is_empty());
+    // A column that only one side has is said, not passed over.
+    let r = go(&["id"], &[]).await.unwrap();
+    assert_eq!((r.missing_columns, r.extra_columns), (vec!["ts".to_string()], vec!["loaded".to_string()]));
+    for (keys, skip, why) in [(&["id"][..], &["x"][..], "neither side"), (&["id"], &["ID"], "cannot be left out"), (&["no"], &[], "missing key column 'no'"), (&[], &["ts"], "the same columns")] {
+        let e = format!("{:#}", go(keys, skip).await.unwrap_err());
+        assert!(e.contains(why), "{e}");
+    }
 }

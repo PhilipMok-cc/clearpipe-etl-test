@@ -22,6 +22,9 @@ pub(crate) struct Note {
     at: SocketAddr,
     /// Only the program that wrote this note answers with it. What a crash left is told from it.
     pub(crate) id: String,
+    /// Empty from before 0.2.0, which did not write it.
+    #[serde(default)]
+    pub(crate) version: String,
 }
 
 /// Taken away again when the pages stop.
@@ -47,7 +50,7 @@ impl Note {
         }
         let mut id = [0u8; 16];
         getrandom::fill(&mut id).map_err(|e| anyhow::anyhow!("no random numbers: {e}"))?;
-        Ok(Self { url: format!("{scheme}://{at}"), at, id: id.iter().map(|b| format!("{b:02x}")).collect() })
+        Ok(Self { url: format!("{scheme}://{at}"), at, id: id.iter().map(|b| format!("{b:02x}")).collect(), version: crate::VERSION.clone() })
     }
 
     pub(crate) fn write(&self, root: &Path) -> Result<Written> {
@@ -79,15 +82,15 @@ impl Note {
     }
 }
 
-/// The address of the pages of this project, when they can be opened on this machine now.
-pub fn address(root: &Path) -> Option<String> {
-    read(&root.join(".clearpipe").join(FILE)).filter(Note::answers).map(|n| n.url)
+/// Where the pages of this project are, when they can be opened on this machine now.
+pub(crate) fn there(root: &Path) -> Option<Note> {
+    read(&root.join(".clearpipe").join(FILE)).filter(Note::answers)
 }
 
-/// A place to serve the pages, or the address where another one, started at the same moment, does.
+/// A place to serve the pages, or where another one, started at the same moment, does.
 pub(crate) enum Place {
     Free(tokio::net::TcpListener),
-    Served(String),
+    Served(Note),
 }
 
 /// The first port from `port` on that nobody uses.
@@ -104,8 +107,8 @@ pub(crate) async fn place(root: &Path, host: &str, port: u16) -> Result<Place> {
             let since = Instant::now();
             while since.elapsed() < Duration::from_secs(2) {
                 let root = root.to_path_buf();
-                if let Some(url) = tokio::task::spawn_blocking(move || address(&root)).await? {
-                    return Ok(Place::Served(url));
+                if let Some(note) = tokio::task::spawn_blocking(move || there(&root)).await? {
+                    return Ok(Place::Served(note));
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }

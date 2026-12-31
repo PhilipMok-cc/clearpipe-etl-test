@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item, TableLike};
 
 use crate::dataset::DatasetSettings;
+use crate::housekeeping::HousekeepingSettings;
 use crate::{IrError, UnmappedPolicy};
 
 /// The calendar of a schedule when neither it nor the project names one.
@@ -30,6 +31,9 @@ pub struct ProjectDefaults {
     /// `[defaults.prod]`: what is different in one environment.
     pub by_env: BTreeMap<String, Care>,
     pub dataset: DatasetSettings,
+    /// `[compare] keep`: days for which the rows with a difference are kept.
+    pub compare_keep: u32,
+    pub housekeeping: HousekeepingSettings,
     /// The project's directory; empty is the current one.
     pub root: PathBuf,
 }
@@ -44,6 +48,8 @@ pub struct Care {
     pub timeout: Option<String>,
 }
 
+/// Days for which the differing rows of a comparison are kept when the project does not say it.
+pub const COMPARE_KEEP: u32 = 30;
 const CARE: [&str; 3] = ["alert", "retry", "timeout"];
 const ALL: [&str; 8] = ["timezone", "calendar", "nullable", "unmapped", "pii_propagation", "alert", "retry", "timeout"];
 /// Settings that never did anything, with the only value that says what happens.
@@ -61,6 +67,8 @@ impl Default for ProjectDefaults {
             usual: Care::default(),
             by_env: BTreeMap::new(),
             dataset: DatasetSettings::default(),
+            compare_keep: COMPARE_KEEP,
+            housekeeping: HousekeepingSettings::default(),
             root: PathBuf::new(),
         }
     }
@@ -78,6 +86,17 @@ impl ProjectDefaults {
         let fail = |message: String| IrError::ConfigParse { path: path.display().to_string(), message };
         let doc = raw.parse::<DocumentMut>().map_err(|e| fail(e.to_string()))?;
         d.dataset = DatasetSettings::read(&doc).map_err(fail)?;
+        d.housekeeping = HousekeepingSettings::read(&doc).map_err(fail)?;
+        if let Some(t) = doc.get("compare") {
+            let t = t.as_table_like().ok_or_else(|| fail("[compare] must be a table".into()))?;
+            for (k, v) in t.iter() {
+                if k != "keep" {
+                    return Err(fail(format!("[compare] has no setting '{k}'; it has: keep")));
+                }
+                let days = v.as_str().and_then(|t| t.trim().strip_suffix('d')).and_then(|n| n.trim().parse().ok()).filter(|n| *n > 0);
+                d.compare_keep = days.ok_or_else(|| fail("[compare] keep must be a number of days, such as \"30d\"".into()))?;
+            }
+        }
         if let Some(t) = doc.get("defaults") {
             let t = t.as_table_like().ok_or_else(|| fail("defaults must be written as [defaults]".into()))?;
             d.read(t).map_err(|m| fail(format!("[defaults] {m}")))?;
@@ -298,6 +317,14 @@ mod tests {
         assert_eq!(e(Some("uat"), "[scheduler]\nenv = \"uat\"").unwrap(), "uat");
         assert!(e(Some("prod"), "[scheduler]\nenv = \"dev\"").unwrap_err().contains("Delete that line"));
         assert!(e(None, "[scheduler]\nenv = 1").is_err());
+    }
+
+    #[test]
+    fn rows_of_a_comparison_are_kept_as_long_as_the_project_says() {
+        assert_eq!(load("").unwrap().compare_keep, 30);
+        assert_eq!(load("[compare]\nkeep = \"7d\"").unwrap().compare_keep, 7);
+        assert!(load("[compare]\nkeep = 7").unwrap_err().contains("30d"));
+        assert!(load("[compare]\nkeeps = \"7d\"").unwrap_err().contains("no setting 'keeps'"));
     }
 
     #[test]

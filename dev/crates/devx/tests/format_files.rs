@@ -807,6 +807,24 @@ async fn a_load_is_compared_with_the_one_before() {
 }
 
 #[tokio::test]
+async fn a_load_without_its_bad_rows_is_not_compared_with_later() {
+    let j = job("check = [\"count(*) >= 0.7 * last.count\", \"count(*) >= 2\"]", &[]).out("out", "src").out("bad", "src.reject");
+    send(&j, "cust_HK_20261222.csv", 10, "1.5");
+    let at = j.path().join("cust_HK_20261222.csv");
+    fs::write(&at, fs::read_to_string(&at).unwrap() + "ab12,much,20200101,,\n").unwrap();
+    j.run().await.unwrap();
+    assert_eq!(j.read("bad").lines().count(), 2, "{}", j.read("bad"));
+    send(&j, "cust_HK_20261223.csv", 3, "1.5");
+    let w = j.run().await.unwrap().warnings;
+    assert!(w.iter().any(|w| w.contains("no earlier load to compare with")), "{w:?}");
+    // The rows that are loaded still have to be enough.
+    send(&j, "cust_HK_20261224.csv", 1, "1.5");
+    let at = j.path().join("cust_HK_20261224.csv");
+    fs::write(&at, fs::read_to_string(&at).unwrap() + "ab12,much,20200101,,\n").unwrap();
+    assert!(j.error().await.contains("count(*) >= 2 (here count(*) is 1"));
+}
+
+#[tokio::test]
 async fn mistakes_about_the_load_before_are_found_early() {
     for (set, why) in [
         ("check = [\"count(*) > last.sum(nothing)\"]", "nothing"),
@@ -1105,4 +1123,62 @@ async fn values_are_taken_out_of_json_while_cleaning() {
     fs::write(j.path().join("formats/log.format.md"), wrong).unwrap();
     let e = format!("{:#}", j.build().unwrap_err());
     assert!(e.contains("column 'name', from: the path of json_get"), "{e}");
+}
+
+#[tokio::test]
+async fn text_can_be_kept_as_it_is_written() {
+    let row = "k001, 1 ,20260101, USD ,x\n";
+    let e = one("keep_text = true", row).error().await;
+    assert!(e.contains("CHECK:currency"), "{e}");
+    one("", row).run().await.unwrap();
+    // Kinds of lines, and a value that another kind gives.
+    for (setting, want) in [("", "id,note,day,n\n1,,a,5\n2,,a,\n3,x,a,7\n"), ("keep_text = true", "id,note,day,n\n1,NULL, a ,5\n2,  , a ,\n3, x , a ,7\n")] {
+        let j = Job::new();
+        fs::create_dir(j.path().join("formats")).unwrap();
+        fs::write(
+            j.path().join("formats/pay.format.md"),
+            format!(
+                "~~~~toml format\nname = \"pay.csv\"\nrecord_type = \"column 1\"\n{setting}\n[records.header]\nwhen = \"H\"\n[records.detail]\nwhen = \"D\"\n~~~~\n\n\
+                 #### Columns: `header`\n\n| column | type | from | clean | check | note |\n|---|---|---|---|---|---|\n| k | skip | | | | |\n| day | string! | | | | |\n\n\
+                 #### Columns: `detail`\n\n| column | type | from | clean | check | note |\n|---|---|---|---|---|---|\n| k | skip | | | | |\n| id | int! | | | | |\n| note | string? | | | | |\n| n | int? | | | | |\n| day | string! | header.day | | | |\n"
+            ),
+        )
+        .unwrap();
+        fs::write(j.path().join("pay.csv"), "H, a \nD, 1 ,NULL, 5\nD,2,  ,NULL\nD,3, x ,7\n").unwrap();
+        let uri = j.path().join("pay.csv").display().to_string().replace('\\', "/");
+        let j = j.node("src", "source.file", &format!("uri = \"{uri}\"\nformat_file = \"formats/pay.format.md\""))
+            .node("q", "transform.sql", "sql = \"SELECT id, note, day, n FROM x ORDER BY id\"\n[inputs]\nx = \"src.detail\"")
+            .out("o", "q");
+        j.run().await.unwrap();
+        assert_eq!(j.read("o"), want, "{setting}");
+    }
+}
+
+#[tokio::test]
+async fn a_double_can_be_cleaned_and_checked() {
+    let run = |kind: &'static str, clean: &'static str| {
+        let j = Job::new();
+        fs::create_dir(j.path().join("formats")).unwrap();
+        fs::write(
+            j.path().join("formats/pd.format.md"),
+            format!(
+                "~~~~toml format\nname = \"pd.csv\"\n~~~~\n\n#### Columns\n\n| column | type | from | clean | check | note |\n|---|---|---|---|---|---|\n\
+                 | id | int! | | | | |\n| pd | {kind} | | {clean} | pd between 0 and 1 | |\n"
+            ),
+        )
+        .unwrap();
+        fs::write(j.path().join("pd.csv"), "id,pd\n1,12.5\n2,1.5e-8\n").unwrap();
+        let uri = j.path().join("pd.csv").display().to_string().replace('\\', "/");
+        j.node("src", "source.file", &format!("uri = \"{uri}\"\nformat_file = \"formats/pd.format.md\"")).out("o", "src")
+    };
+    let j = run("double!", "cast(pd as double) / 100");
+    assert_eq!(ir::lint_pipeline(&j.build().unwrap().0), []);
+    j.run().await.unwrap();
+    assert_eq!(j.read("o"), "id,pd\n1,0.125\n2,1.5e-10\n");
+    let e = run("double!", "").error().await;
+    assert!(e.contains("row 1: CHECK:pd"), "{e}");
+    let e = run("double!", "case when pd like '%e%' then fail('no exponents, please') else 0.5 end").error().await;
+    assert!(e.contains("row 2: STOPPED_BY_RULE:pd: no exponents, please") && !e.contains("row 1"), "{e}");
+    let e = run("decimal(9, 4)!", "cast(pd as double) / 100").error().await;
+    assert!(e.contains("becomes a floating-point number"), "{e}");
 }

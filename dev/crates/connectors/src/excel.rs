@@ -11,7 +11,7 @@ use chrono::NaiveDate;
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Date32Type, Float32Type, Float64Type, Schema, TimeUnit, TimestampMicrosecondType};
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
-use ir::excel::{excel_column, excel_letters, plain_header, ExcelColumn, ExcelRange};
+use ir::excel::{excel_column, excel_letters, plain_header, ExcelColumn, ExcelRange, ExcelSheets};
 use ir::{ColumnSpec, FieldType};
 use operators::{parse_value, ParsedCell, RejectRows, RowBuilder, RowSink, SourceCounts, SOURCE_BATCH_ROWS};
 use rust_xlsxwriter::{DocProperties, ExcelDateTime as FileTime, Format, Workbook};
@@ -19,10 +19,12 @@ use rust_xlsxwriter::{DocProperties, ExcelDateTime as FileTime, Format, Workbook
 use crate::tree::plain_number;
 
 pub struct ExcelSpec<'a> {
-    /// `None`: the only visible sheet.
-    pub sheet: Option<&'a str>,
+    pub sheets: &'a ExcelSheets,
     pub range: ExcelRange,
     pub has_header: bool,
+    /// The names are in the first column and each further column is a row.
+    pub header_left: bool,
+    /// When several sheets are read, the last one is the name of the sheet.
     pub schema: &'a [ColumnSpec],
     pub columns: &'a [ExcelColumn],
     /// Append `_source_file` and `_source_row`.
@@ -37,7 +39,10 @@ pub fn stream_excel(paths: &[PathBuf], spec: &ExcelSpec, sink: &mut RowSink) -> 
         let label = path.file_name().and_then(|n| n.to_str()).unwrap_or("unknown");
         let mut rows = Rows {
             spec,
+            range: if spec.header_left { spec.range.turned() } else { spec.range },
+            sheet: None,
             label,
+            place: label.to_string(),
             places: Vec::new(),
             builder: RowBuilder::new(spec.schema, spec.lineage.then_some(label)),
             reject: RejectRows::default(),
@@ -55,15 +60,37 @@ type Cell = (u32, Data, bool);
 
 fn read_file(path: &Path, rows: &mut Rows, notes: &mut Vec<String>) -> Result<()> {
     let mut book = open_workbook_auto(path).map_err(|e| anyhow!("not an Excel file that can be opened: {e}"))?;
-    let sheet = pick_sheet(&book, rows.spec.sheet)?;
+    let sheets = pick_sheets(&book, rows.spec.sheets)?;
+    for sheet in sheets {
+        if rows.spec.sheets.several() {
+            rows.places.clear();
+            rows.place = format!("{} [{sheet}]", rows.label);
+            rows.sheet = Some(sheet.trim().to_string());
+        }
+        let read = read_sheet(&mut book, &sheet, rows, notes);
+        if rows.spec.sheets.several() { read.with_context(|| format!("sheet '{sheet}'"))? } else { read? }
+    }
+    Ok(())
+}
+
+fn read_sheet(book: &mut Sheets<BufReader<File>>, sheet: &str, rows: &mut Rows, notes: &mut Vec<String>) -> Result<()> {
+    let left = rows.spec.header_left;
+    // Of a sheet that lies on its side, every row has a piece of each record, so it is read whole.
+    let mut turned: std::collections::BTreeMap<u32, Vec<Cell>> = Default::default();
     let mut line: (u32, Vec<Cell>) = (0, Vec::new());
-    match &mut book {
+    match book {
         // Cell by cell, because a full sheet can be larger than memory.
         Sheets::Xlsx(book) => {
-            let merged = book.merge_cells_by_sheet_name(&sheet)?;
-            let mut cells = book.worksheet_cells_reader(&sheet)?;
+            let merged = book.merge_cells_by_sheet_name(sheet)?;
+            let mut cells = book.worksheet_cells_reader(sheet)?;
             while let Some(c) = cells.next_cell_with_formula()? {
                 let (row, column) = c.pos;
+                let value = Data::from(c.value);
+                let lost = c.formula.is_some() && value == Data::Empty;
+                if left {
+                    turned.entry(column).or_default().push((row, value, lost));
+                    continue;
+                }
                 if row != line.0 {
                     if row < line.0 {
                         bail!("the rows of the sheet are not in order; open the file in Excel and save it again");
@@ -71,68 +98,154 @@ fn read_file(path: &Path, rows: &mut Rows, notes: &mut Vec<String>) -> Result<()
                     rows.row(line.0, &line.1)?;
                     line = (row, Vec::new());
                 }
-                let value = Data::from(c.value);
-                let lost = c.formula.is_some() && value == Data::Empty;
                 line.1.push((column, value, lost));
             }
             rows.row(line.0, &line.1)?;
+            rows.turned(std::mem::take(&mut turned))?;
+            let across = |m: &calamine::Dimensions| if left { (m.start.0, m.end.0, m.end.1) } else { (m.start.1, m.end.1, m.end.0) };
             let inside: Vec<_> = merged
                 .iter()
-                .filter(|m| rows.places.iter().any(|(at, first)| m.start.1 <= *at && *at <= m.end.1 && m.end.0 >= *first))
-                .filter(|m| rows.spec.range.last_row.is_none_or(|l| m.start.0 <= l))
+                .filter(|m| {
+                    let (from, to, last) = across(m);
+                    rows.places.iter().any(|(at, first)| from <= *at && *at <= to && last >= *first)
+                })
+                .filter(|m| rows.spec.range.last_row.is_none_or(|l| m.start.0 <= l) && rows.spec.range.last_column.is_none_or(|l| m.start.1 <= l))
                 .collect();
             if let Some(m) = inside.first() {
                 let at = |(r, c): (u32, u32)| format!("{}{}", excel_letters(c), r + 1);
                 notes.push(format!(
                     "'{}' has {} merged areas in the columns that were read, such as {}:{}; only the first cell of each has \
                      a value, the others are NULL",
-                    rows.label, inside.len(), at(m.start), at(m.end)
+                    rows.place, inside.len(), at(m.start), at(m.end)
                 ));
             }
         }
         book => {
-            let formulas = book.worksheet_formula(&sheet).ok();
-            let range = book.worksheet_range(&sheet).map_err(|e| anyhow!("{e}"))?;
-            let (top, left) = range.start().unwrap_or_default();
+            let formulas = book.worksheet_formula(sheet).ok();
+            let range = book.worksheet_range(sheet).map_err(|e| anyhow!("{e}"))?;
+            let (top, side) = range.start().unwrap_or_default();
             for (r, cells) in range.rows().enumerate() {
                 let row = top + r as u32;
                 line.1.clear();
                 for (c, value) in cells.iter().enumerate() {
-                    let at = (row, left + c as u32);
+                    let at = (row, side + c as u32);
                     let formula = formulas.as_ref().and_then(|f| f.get_value(at)).is_some_and(|f| !f.is_empty());
-                    line.1.push((at.1, value.clone(), formula && *value == Data::Empty));
+                    let lost = formula && *value == Data::Empty;
+                    match left {
+                        true => turned.entry(at.1).or_default().push((at.0, value.clone(), lost)),
+                        false => line.1.push((at.1, value.clone(), lost)),
+                    }
                 }
                 rows.row(row, &line.1)?;
             }
+            rows.turned(turned)?;
         }
     }
     if rows.places.is_empty() {
+        // Old files have a blank Sheet2 and Sheet3 that nobody uses.
+        if let ExcelSheets::Like(_) = rows.spec.sheets {
+            notes.push(format!("'{}' has nothing in this range and was left out", rows.place));
+            return Ok(());
+        }
         bail!("ROWS_NOT_FOUND: the sheet '{sheet}' has nothing in this range");
     }
     Ok(())
 }
 
-fn pick_sheet(book: &Sheets<BufReader<File>>, wanted: Option<&str>) -> Result<String> {
+/// The cells of a sheet as text, for a person or a draft; blank ones are left out.
+pub struct SheetCells {
+    pub name: String,
+    /// The number of the row, and its cells with the number of their column.
+    pub rows: Vec<(u32, Vec<(u32, String)>)>,
+    /// Whether these are all the rows.
+    pub whole: bool,
+}
+
+/// Cells looked at in one sheet; enough to see what a column holds.
+const MOST_CELLS: usize = 400_000;
+
+/// The start of each visible sheet, or of the named ones.
+pub fn look_at_sheets(path: &Path, only: &[String]) -> Result<Vec<SheetCells>> {
+    let mut book = open_workbook_auto(path).map_err(|e| anyhow!("not an Excel file that can be opened: {e}"))?;
+    let wanted = if only.is_empty() { ExcelSheets::Like("*".to_string()) } else { ExcelSheets::List(only.to_vec()) };
+    let mut out = Vec::new();
+    for name in pick_sheets(&book, &wanted)? {
+        let (mut rows, mut count, mut whole) = (Vec::<(u32, Vec<(u32, String)>)>::new(), 0, true);
+        let mut add = |(row, column): (u32, u32), value: &Data| {
+            let text = as_text(value).trim().to_string();
+            if !text.is_empty() {
+                if rows.last().is_none_or(|(r, _)| *r != row) {
+                    // Only whole rows.
+                    if count >= MOST_CELLS {
+                        return false;
+                    }
+                    rows.push((row, Vec::new()));
+                }
+                count += 1;
+                rows.last_mut().expect("just added").1.push((column, text));
+            }
+            true
+        };
+        match &mut book {
+            Sheets::Xlsx(book) => {
+                let mut cells = book.worksheet_cells_reader(&name)?;
+                while let Some(c) = cells.next_cell()? {
+                    if !add(c.get_position(), &Data::from(c.get_value().clone())) {
+                        whole = false;
+                        break;
+                    }
+                }
+            }
+            book => {
+                let range = book.worksheet_range(&name).map_err(|e| anyhow!("{e}"))?;
+                let (top, side) = range.start().unwrap_or_default();
+                whole = range.used_cells().all(|(r, c, v)| add((top + r as u32, side + c as u32), v));
+            }
+        }
+        out.push(SheetCells { name, rows, whole });
+    }
+    Ok(out)
+}
+
+fn pick_sheets(book: &Sheets<BufReader<File>>, wanted: &ExcelSheets) -> Result<Vec<String>> {
     let sheets: Vec<_> = book.sheets_metadata().iter().filter(|s| s.typ == SheetType::WorkSheet).collect();
     let list = |visible: bool| {
         let names = sheets.iter().filter(|s| !visible || s.visible == SheetVisible::Visible);
         names.map(|s| s.name.as_str()).collect::<Vec<_>>()
     };
-    if let Some(w) = wanted {
-        return match sheets.iter().find(|s| s.name.trim() == w) {
-            Some(s) => Ok(s.name.clone()),
-            None => bail!("there is no sheet '{w}'; the file has: {}", list(false).join(", ")),
-        };
+    let named = |w: &String| match sheets.iter().find(|s| s.name.trim() == w.trim()) {
+        Some(s) => Ok(s.name.clone()),
+        None => bail!("there is no sheet '{w}'; the file has: {}", list(false).join(", ")),
+    };
+    match wanted {
+        ExcelSheets::Named(w) => return Ok(vec![named(w)?]),
+        ExcelSheets::List(all) => return all.iter().map(named).collect(),
+        ExcelSheets::Like(pattern) => {
+            let parts: Vec<String> = pattern.split('*').map(regex::escape).collect();
+            let fits = regex::Regex::new(&format!("^{}$", parts.join(".*")))?;
+            let found: Vec<String> = list(true).into_iter().filter(|n| fits.is_match(n.trim())).map(String::from).collect();
+            if found.is_empty() {
+                bail!("there is no sheet '{pattern}'; the file has: {}", list(false).join(", "));
+            }
+            return Ok(found);
+        }
+        ExcelSheets::Only => {}
     }
     match list(true)[..] {
-        [one] => Ok(one.to_string()),
+        [one] => Ok(vec![one.to_string()]),
         ref several => bail!("say which sheet to read with 'sheet'; the file has: {}", several.join(", ")),
     }
 }
 
 struct Rows<'a, 's> {
     spec: &'a ExcelSpec<'a>,
+    /// As the rows are read: turned when the names are at the left.
+    range: ExcelRange,
+    /// The sheet that is being read, when there are several.
+    sheet: Option<String>,
     label: &'a str,
+    /// The file, with the sheet when there are several.
+    place: String,
     /// Where each column is, and the first row of data; found at the first row that is not blank.
     places: Vec<(u32, u32)>,
     builder: RowBuilder<'a>,
@@ -142,8 +255,25 @@ struct Rows<'a, 's> {
 }
 
 impl Rows<'_, '_> {
+    fn turned(&mut self, lines: std::collections::BTreeMap<u32, Vec<Cell>>) -> Result<()> {
+        lines.iter().try_for_each(|(at, cells)| self.row(*at, cells))
+    }
+
+    /// What a person calls a line of cells, and a cell in it.
+    fn line_name(&self, at: u32) -> String {
+        if self.spec.header_left { format!("column {}", excel_letters(at)) } else { format!("row {}", at + 1) }
+    }
+
+    fn across_name(&self, at: u32) -> String {
+        if self.spec.header_left { format!("row {}", at + 1) } else { format!("column {}", excel_letters(at)) }
+    }
+
+    fn cell_name(&self, at: u32) -> String {
+        if self.spec.header_left { (at + 1).to_string() } else { excel_letters(at) }
+    }
+
     fn row(&mut self, row: u32, cells: &[Cell]) -> Result<()> {
-        let range = self.spec.range;
+        let range = self.range;
         if row < range.first.0 || range.last_row.is_some_and(|l| row > l) {
             return Ok(());
         }
@@ -171,12 +301,16 @@ impl Rows<'_, '_> {
             match value {
                 Ok(v) => out.push(v),
                 Err(why) => {
-                    let raw: Vec<_> = cells.iter().map(|(c, v, _)| format!("{}={}", excel_letters(*c), as_text(v))).collect();
-                    self.reject.push(self.label, i64::from(row) + 1, raw.join(" | "), why);
+                    let raw: Vec<_> = cells.iter().map(|(c, v, _)| format!("{}={}", self.cell_name(*c), as_text(v))).collect();
+                    let why = if self.spec.header_left { format!("{why} ({})", self.line_name(row)) } else { why };
+                    self.reject.push(&self.place, i64::from(row) + 1, raw.join(" | "), why);
                     self.counts.reject_rows += 1;
                     return self.flush_when_full();
                 }
             }
+        }
+        if let Some(sheet) = &self.sheet {
+            out.push(ParsedCell::String(Some(sheet.clone())));
         }
         self.builder.push(out, i64::from(row) + 1);
         self.counts.valid_rows += 1;
@@ -196,18 +330,18 @@ impl Rows<'_, '_> {
                     match (found.next(), found.next()) {
                         (Some((c, _)), None) => *c,
                         (Some((a, _)), Some((b, _))) => bail!(
-                            "the header '{name}' is in both column {} and {}; narrow 'range', or use has_header = false \
+                            "the header '{name}' is in both {} and {}; narrow 'range', or use has_header = false \
                              and column letters",
-                            excel_letters(*a),
-                            excel_letters(*b)
+                            self.across_name(*a),
+                            self.across_name(*b)
                         ),
-                        _ => bail!("row {} has no header '{name}'; it has: {}", row + 1, shown()),
+                        _ => bail!("{} has no header '{name}'; it has: {}", self.line_name(row), shown()),
                     }
                 }
                 (Some(letters), false) => excel_column(letters).context("not a column letter")?,
-                (None, false) => self.spec.range.first.1 + i as u32,
+                (None, false) => self.range.first.1 + i as u32,
             };
-            if at < self.spec.range.first.1 || self.spec.range.last_column.is_some_and(|l| at > l) {
+            if at < self.range.first.1 || self.range.last_column.is_some_and(|l| at > l) {
                 bail!("column '{}' is in {}, outside 'range'", spec.name, excel_letters(at));
             }
             self.places.push((at, data));
@@ -260,6 +394,8 @@ fn cell_value(cell: &Data, spec: &ColumnSpec, column: &ExcelColumn) -> Result<Pa
         },
         (Data::DateTimeIso(s), FieldType::Timestamp) if !s.contains('T') => parse_value(Some(&format!("{s}T00:00:00")), spec, None),
         (Data::DateTimeIso(s), _) => parse_value(Some(s), spec, None),
+        // As the file has it, which may be more digits than the cell shows.
+        (Data::Float(f), FieldType::Double) => Ok(ParsedCell::Double(Some(f + 0.0))),
         (_, FieldType::Boolean) => match as_text(cell).trim() {
             "1" => Ok(ParsedCell::Boolean(Some(true))),
             "0" => Ok(ParsedCell::Boolean(Some(false))),

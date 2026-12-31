@@ -51,8 +51,10 @@ pub struct Job {
     pub id: String,
     pub name: String,
     pub note: String,
-    /// File name under `pipelines/`. Exactly one of `pipeline`, `call` and `command` is set.
+    /// File name under `pipelines/`. Exactly one of `pipeline`, `compare`, `call` and `command` is set.
     pub pipeline: Option<String>,
+    /// The id of a comparison under `compares/`.
+    pub compare: Option<String>,
     /// `POST https://…`
     pub call: Option<String>,
     /// A file under `scripts/`, then its arguments.
@@ -65,6 +67,8 @@ pub struct Job {
     /// The other side recognises a repeated request id, so an unclear failure may be sent again.
     pub repeatable: bool,
     pub after: Vec<String>,
+    /// The first job in `after` that is done lets this one start; the others are not waited for.
+    pub after_any: bool,
     pub any: bool,
     pub conditions: Vec<Condition>,
     pub params: Vec<Param>,
@@ -72,6 +76,10 @@ pub struct Job {
     pub one_by_one: bool,
     /// The name of the machine that has to do it.
     pub worker: Option<String>,
+    /// Memory for this job. With Workers that Kubernetes opens: that of its Worker.
+    pub memory_mb: Option<u32>,
+    /// Cores of the Worker that Kubernetes opens for it.
+    pub cores: Option<u32>,
     pub retry: Option<u32>,
     pub timeout: Option<String>,
     pub wait_limit: Option<String>,
@@ -194,7 +202,7 @@ impl Schedule {
     /// Every kind of start this schedule has.
     pub fn starts(&self) -> Vec<When> {
         if !self.whens.is_empty() {
-            let own = |w: &When| When { deadline: w.deadline.clone().or(self.deadline.clone()), ..w.clone() };
+            let own = |w: &When| When { deadline: w.deadline.clone().or(self.deadline.clone().filter(|_| !w.by_hand())), ..w.clone() };
             return self.whens.iter().map(own).collect();
         }
         vec![When {
@@ -241,6 +249,11 @@ impl Schedule {
         mine.map_or(NaiveTime::MIN, |x| x.1)
     }
 
+    /// Nothing of it starts by itself.
+    pub fn only_by_hand(&self) -> bool {
+        self.starts().iter().all(When::by_hand)
+    }
+
     pub fn has_deadline(&self) -> bool {
         self.starts().iter().any(|w| w.deadline.is_some())
     }
@@ -259,6 +272,26 @@ impl Schedule {
                 .filter(|j| !out.contains(&j.id) && j.after.iter().any(|a| out.contains(a)))
                 .map(|j| j.id.clone())
                 .collect();
+            if more.is_empty() {
+                return out;
+            }
+            out.extend(more);
+        }
+    }
+}
+
+impl Schedule {
+    /// The jobs that can only start when `id` is done. Unlike [`Schedule::downstream`] it leaves
+    /// out a job that another one can start too.
+    pub fn waits_for(&self, id: &str) -> HashSet<String> {
+        let mut out = HashSet::from([id.to_string()]);
+        loop {
+            let held = |j: &&Job| match j.after_any {
+                true => j.after.iter().all(|a| out.contains(a)),
+                false => j.after.iter().any(|a| out.contains(a)),
+            };
+            let more: Vec<String> =
+                self.jobs.iter().filter(|j| !out.contains(&j.id) && !j.after.is_empty()).filter(held).map(|j| j.id.clone()).collect();
             if more.is_empty() {
                 return out;
             }
@@ -457,6 +490,12 @@ impl<'a> Reader<'a> {
         n.map(Some).with_context(|| format!("{}: retry must be a number from 0 to {MOST_RETRIES}", self.at))
     }
 
+    fn above_0(&self, k: &str) -> Result<Option<u32>> {
+        let Some(v) = self.doc.get(k) else { return Ok(None) };
+        let n = v.as_integer().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
+        n.map(Some).with_context(|| format!("{}: {k} must be a number above 0", self.at))
+    }
+
     fn need(&self, k: &str) -> Result<String> {
         self.text(k)?.with_context(|| format!("{}: “{k}” is missing", self.at))
     }
@@ -605,7 +644,7 @@ fn read_schedule(b: &Block) -> Result<Schedule> {
     Ok(s)
 }
 
-const START_LIKE: &str = "\"22:00\" or [\"10:00\", \"14:00\"]";
+const START_LIKE: &str = "\"22:00\", [\"10:00\", \"14:00\"] or \"manual\"";
 
 fn read_when(b: &Block) -> Result<When> {
     let at = if b.name.is_empty() { "Start" } else { b.name.as_str() };
@@ -632,12 +671,32 @@ fn read_job(b: &Block) -> Result<Job> {
         at,
         &b.toml,
         &[
-            "id", "pipeline", "call", "command", "secret", "wait", "poll", "repeatable", "after", "require", "params", "one_by_one",
-            "worker", "retry", "timeout", "wait_limit", "run_if", "backup", "late_ok",
+            "id", "pipeline", "compare", "call", "command", "secret", "wait", "poll", "repeatable", "after", "require", "params", "one_by_one",
+            "worker", "memory_mb", "cores", "retry", "timeout", "wait_limit", "run_if", "backup", "late_ok",
         ],
     )?;
     let id = r.need("id")?;
-    let after = r.list("after", "[\"job id\"]", false)?;
+    let like = "[\"job id\"], or { any = [\"job id\", \"job id\"] } to start when the first of them is done";
+    let (after, after_any) = match r.doc.get("after").and_then(|v| v.as_table_like()) {
+        None => (r.list("after", like, false)?, false),
+        Some(t) => {
+            let how = || format!("{at}: write after as {like}");
+            let (key, list) = t.iter().next().with_context(how)?;
+            if t.len() != 1 || !["any", "all"].contains(&key) {
+                bail!(how());
+            }
+            let mut ids: Vec<String> = Vec::new();
+            for x in list.as_array().with_context(how)? {
+                let x = x.as_str().with_context(how)?.trim().to_string();
+                if !ids.contains(&x) {
+                    ids.push(x);
+                }
+            }
+            // With one job there is nothing to choose from.
+            let any = key == "any" && ids.len() > 1;
+            (ids, any)
+        }
+    };
     let (mut any, mut conditions) = (false, Vec::new());
     if let Some(v) = r.doc.get("require") {
         let how = || format!("{at}: write require as {{ all = [ {{ file = \"a.csv\" }} ] }}, or with any");
@@ -679,6 +738,7 @@ fn read_job(b: &Block) -> Result<Job> {
         name: b.name.clone(),
         note: b.note.clone(),
         pipeline: r.text("pipeline")?,
+        compare: r.text("compare")?,
         call: r.text("call")?,
         command: r.words("command", "[\"unload.sh\", \"${param.biz_date}\"]")?,
         secret: r.list("secret", "[\"DB_PASSWORD\"]", true)?,
@@ -686,11 +746,14 @@ fn read_job(b: &Block) -> Result<Job> {
         poll: r.text("poll")?,
         repeatable: r.flag("repeatable")?,
         after,
+        after_any,
         any,
         conditions,
         params: r.params()?,
         one_by_one: r.flag("one_by_one")?,
         worker: r.text("worker")?,
+        memory_mb: r.above_0("memory_mb")?,
+        cores: r.above_0("cores")?,
         retry: r.retry()?,
         timeout: r.text("timeout")?,
         wait_limit: r.text("wait_limit")?,
@@ -772,8 +835,8 @@ pub fn check(s: &Schedule) -> Result<()> {
         if j.name.contains('\n') || j.note.contains("~~~~") {
             bail!("{at}: no line breaks in a name, and no ~~~~ in a description");
         }
-        if [j.pipeline.is_some(), j.call.is_some(), !j.command.is_empty()].iter().filter(|x| **x).count() != 1 {
-            bail!("{at}: needs one of pipeline, call or command");
+        if [j.pipeline.is_some(), j.compare.is_some(), j.call.is_some(), !j.command.is_empty()].iter().filter(|x| **x).count() != 1 {
+            bail!("{at}: needs one of pipeline, compare, call or command");
         }
         if let Some(file) = j.command.first() {
             if file.contains("..") || file.starts_with(['/', '-']) || file.contains(['\\', '$']) {
@@ -788,6 +851,9 @@ pub fn check(s: &Schedule) -> Result<()> {
         }
         if let Some(c) = &j.run_if {
             run_if::check(s, j, c).map_err(|e| anyhow::anyhow!("{at}: {e:#}"))?;
+        }
+        if j.after_any && j.one_by_one {
+            bail!("{at}: one_by_one waits for the item before it, so it does not go with after = {{ any = … }}");
         }
         if j.backup && j.late_ok {
             bail!("{at}: a backup job does not count for the deadline, so leave out late_ok");
@@ -807,8 +873,22 @@ pub fn check(s: &Schedule) -> Result<()> {
                 bail!("{at}: secret, wait, poll and repeatable are only for an outside API or a command");
             }
         }
+        if let Some(id) = &j.compare {
+            if !is_id(id) {
+                bail!("{at}: compare must be the id of a comparison, without folder and ending");
+            }
+            if !j.secret.is_empty() || j.wait != "no" || j.poll.is_some() || j.repeatable {
+                bail!("{at}: secret, wait, poll and repeatable are only for an outside API or a command");
+            }
+            if j.params.iter().any(|p| p.name != "biz_date") {
+                bail!("{at}: a comparison has only the parameter biz_date");
+            }
+        }
         if j.worker.is_some() && j.pipeline.is_none() {
-            bail!("{at}: worker is only for pipelines; the Master runs API calls and commands");
+            bail!("{at}: worker is only for pipelines; the Master runs API calls, commands and comparisons");
+        }
+        if (j.memory_mb.is_some() || j.cores.is_some()) && j.pipeline.is_none() {
+            bail!("{at}: memory_mb and cores are only for pipelines");
         }
         if let Some(c) = &j.call {
             split_call(c).with_context(|| format!("{at}: write call as \"POST https://address\""))?;
@@ -868,6 +948,15 @@ fn text_value(s: &str) -> Value {
 
 fn list_value(items: &[String]) -> Value {
     Value::Array(items.iter().map(|s| s.as_str()).collect())
+}
+
+fn after_value(j: &Job) -> Value {
+    if !j.after_any || j.after.len() < 2 {
+        return list_value(&j.after);
+    }
+    let mut t = InlineTable::new();
+    t.insert("any", list_value(&j.after));
+    Value::InlineTable(t)
 }
 
 fn require_value(j: &Job) -> Value {
@@ -1059,18 +1148,21 @@ fn write_job(j: &Job, old: &str) -> String {
         vec![
             ("id", Some(text_value(&j.id))),
             ("pipeline", opt(&j.pipeline)),
+            ("compare", opt(&j.compare)),
             ("call", opt(&j.call)),
             ("command", (!j.command.is_empty()).then(|| list_value(&j.command))),
             ("secret", one_or_list(&j.secret)),
             ("wait", j.call.as_ref().and_then(|_| unless(old, "wait", j.wait == "no", text_value(&j.wait)))),
             ("poll", opt(&j.poll)),
-            ("repeatable", unless(old, "repeatable", !j.repeatable, j.repeatable.into()).filter(|_| j.pipeline.is_none())),
-            ("after", (!j.after.is_empty()).then(|| list_value(&j.after))),
+            ("repeatable", unless(old, "repeatable", !j.repeatable, j.repeatable.into()).filter(|_| j.pipeline.is_none() && j.compare.is_none())),
+            ("after", (!j.after.is_empty()).then(|| after_value(j))),
             ("run_if", opt(&j.run_if)),
             ("require", (!j.conditions.is_empty()).then(|| require_value(j))),
             ("params", inline_params(&j.params, old)),
             ("one_by_one", unless(old, "one_by_one", !j.one_by_one, j.one_by_one.into())),
             ("worker", opt(&j.worker)),
+            ("memory_mb", j.memory_mb.map(|n| i64::from(n).into())),
+            ("cores", j.cores.map(|n| i64::from(n).into())),
             ("retry", j.retry.map(|n| i64::from(n).into())),
             ("timeout", opt(&j.timeout)),
             ("wait_limit", opt(&j.wait_limit)),
@@ -1087,6 +1179,7 @@ fn kind_name(j: &Job) -> &'static str {
     match (&j.call, j.command.is_empty()) {
         (Some(_), _) => "outside API",
         (_, false) => "command",
+        _ if j.compare.is_some() => "comparison",
         _ => "pipeline",
     }
 }
@@ -1110,13 +1203,13 @@ fn join_parts(parts: &[&str]) -> String {
 /// The file as sections. `old` supplies comments and extra text to keep.
 pub fn sections(s: &Schedule, old: &Document) -> Vec<Section> {
     let cell = |t: &str| t.replace('|', "\\|");
-    let names = |ids: &[String]| match ids {
+    let names = |ids: &[String], between: &str| match ids {
         [] => "none".to_string(),
         _ => ids
             .iter()
             .map(|i| format!("{} (`{i}`)", s.job(i).map_or(i.as_str(), |j| &j.name)))
             .collect::<Vec<_>>()
-            .join(", "),
+            .join(between),
     };
     let fence = |kind: &str, toml: &str| format!("~~~~toml {kind}\n{toml}\n~~~~");
     let mut out = vec![Section {
@@ -1163,7 +1256,7 @@ pub fn sections(s: &Schedule, old: &Document) -> Vec<Section> {
             "\n| {} | {} | {} | {} |",
             cell(&j.name),
             kind_name(j),
-            or_none(up.join(", ")),
+            or_none(up.join(if j.after_any { " or " } else { ", " })),
             or_none(wait.join(if j.any { " or " } else { " and " }))
         ));
     }
@@ -1182,7 +1275,7 @@ pub fn sections(s: &Schedule, old: &Document) -> Vec<Section> {
             auto: false,
             text: join_parts(&[
                 &format!("### 3.{} {} (`{}` · {})", n + 1, j.name, j.id, kind_name(j)),
-                &format!("> **After**: {} | **Before**: {}", names(&j.after), names(&down)),
+                &format!("> **After**: {} | **Before**: {}", names(&j.after, if j.after_any { " or " } else { ", " }), names(&down, ", ")),
                 &j.note,
                 &fence("job", &write_job(j, was.map_or("", |b| &b.toml))),
                 was.map_or("", |b| &b.tail),
@@ -1236,6 +1329,8 @@ last_day = "${schedule.prev_biz_date}"
 ~~~~toml job
 id = "load"
 pipeline = "a.pipe.md"
+memory_mb = 8192
+cores = 2
 params = { rate = 0.50 }
 ~~~~
 
@@ -1287,6 +1382,7 @@ require = { any = [
         let (s, doc) = parse(RAW).unwrap();
         assert_eq!((s.name.as_str(), s.jobs.len(), s.jobs[1].any), ("香港日終", 2, true));
         assert_eq!(s.jobs[0].params[0].value, "0.50");
+        assert_eq!((s.jobs[0].memory_mb, s.jobs[0].cores), (Some(8192), Some(2)));
         let from: Vec<_> = s.jobs[1].conditions.iter().map(|c| c.connection.as_deref()).collect();
         assert_eq!(from, [None, Some("bank"), None]);
         let once = render(&s, &doc);
@@ -1297,6 +1393,38 @@ require = { any = [
         let (s2, doc2) = parse(&once).unwrap();
         assert_eq!(s2, s);
         assert_eq!(render(&s2, &doc2), once);
+    }
+
+    #[test]
+    fn the_first_of_several_jobs_can_be_enough() {
+        let job = |id: &str, more: &str| format!("### {id}\n\n~~~~toml job\nid = \"{id}\"\npipeline = \"{id}.pipe.md\"\n{more}\n~~~~\n\n");
+        let file = |jobs: &[String]| format!("# x\n\n~~~~toml schedule\nid = \"x\"\nstart = \"22:00\"\n~~~~\n\n{}", jobs.concat());
+        let with = |c: &str| parse(&file(&[job("a", ""), job("b", ""), job("c", c), job("e", "after = [\"c\"]"), job("f", "after = [\"a\", \"c\"]")]));
+        let (s, doc) = with("after = { any = [\"a\", \"b\"] }").unwrap();
+        assert!(s.jobs[2].after_any && !s.jobs[3].after_any);
+        let sorted = |x: HashSet<String>| {
+            let mut x: Vec<String> = x.into_iter().collect();
+            x.sort();
+            x.concat()
+        };
+        assert_eq!((sorted(s.downstream("a")), sorted(s.waits_for("a")), sorted(s.waits_for("b")), sorted(s.waits_for("c"))), ("acef".into(), "af".into(), "b".into(), "cef".into()));
+        let once = render(&s, &doc);
+        assert!(once.contains("after = { any = [\"a\", \"b\"] }") && once.contains("**After**: a (`a`) or b (`b`)"), "{once}");
+        assert_eq!(parse(&once).unwrap().0, s);
+        assert!(!with("after = { all = [\"a\", \"b\"] }").unwrap().0.jobs[2].after_any);
+        assert!(!with("after = { any = [\"a\"] }").unwrap().0.jobs[2].after_any);
+        for (wrong, says) in [
+            ("after = { some = [\"a\"] }", "write after as"),
+            ("after = { any = \"a\" }", "write after as"),
+            ("after = \"a\"", "{ any = "),
+            ("after = { any = [\"a\", \"x\"] }", "“x”"),
+            ("after = { any = [\"a\", \"e\"] }", "wait for each other"),
+            ("after = { any = [\"a\", \"b\"] }\nrun_if = \"a.rows > 0\"", "may still be running"),
+            ("after = { any = [\"a\", \"b\"] }\none_by_one = true\nparams = { r = [\"1\", \"2\"] }", "one_by_one"),
+        ] {
+            let e = with(wrong).unwrap_err().to_string();
+            assert!(e.contains(says), "{wrong}: {e}");
+        }
     }
 
     #[test]
@@ -1365,6 +1493,8 @@ require = { any = [
         assert!(err("wait = \"callback\"", "wiat = \"callback\"").contains("unknown setting “wiat”"));
         assert!(err("POST https", "SEND https").contains("write call as"));
         assert!(err("] }\n~~~~", "] }").contains("do not end with ~~~~"));
+        assert!(err("after = [\"load\"]", "after = [\"load\"]\nmemory_mb = 9").contains("only for pipelines"));
+        assert!(err("cores = 2", "cores = 0").contains("above 0"));
         assert!(err("pipeline = \"a.pipe.md\"", "pipeline = \"../a.pipe.md\"").contains("in the pipelines folder"));
     }
 }

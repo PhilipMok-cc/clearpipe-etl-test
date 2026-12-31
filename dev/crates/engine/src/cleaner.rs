@@ -164,6 +164,7 @@ pub(crate) fn data_type(t: &FieldType) -> DataType {
         FieldType::Date => DataType::Date32,
         FieldType::Timestamp => DataType::Timestamp(TimeUnit::Microsecond, None),
         FieldType::Decimal { precision, scale } => DataType::Decimal128(*precision, *scale),
+        FieldType::Double => DataType::Float64,
     }
 }
 
@@ -203,12 +204,14 @@ fn compile(ctx: &SessionContext, sql: &str, schema: &Schema) -> Result<(Arc<dyn 
     if has_aggregate(&expr) {
         bail!("'{sql}' looks at the whole file; write it into the 'check' setting at the top");
     }
-    if expr.is_volatile() {
+    // fail() never gives a value at all.
+    if expr.exists(|e| Ok(e.is_volatile_node() && !crate::stop::is_fail(e)))? {
         bail!("'{sql}' gives another value every time");
     }
     // Functions such as coalesce only exist in their simplified form.
     let context = SimplifyContext::builder().with_schema(Arc::new(df.clone())).with_config_options(ctx.state().config_options().clone()).with_current_time().build();
     let simplifier = ExprSimplifier::new(context);
+    let expr = crate::moments::dates_and_times(expr, &df)?;
     let expr = simplifier.simplify(simplifier.coerce(expr, &df)?)?;
     let expr = ctx.create_physical_expr(expr, &df)?;
     let to = expr.data_type(schema)?;
@@ -247,7 +250,7 @@ impl Kind {
                     Some(expr)
                 }
             };
-            if from.is_floating() {
+            if from.is_floating() && c.output.as_ref().is_some_and(|o| o.spec.field_type != FieldType::Double) {
                 bail!(
                     "column '{}' becomes a floating-point number, which cannot hold amounts exactly; write numbers with decimals as cast('0.01' as decimal(5, 2))",
                     c.name
@@ -307,15 +310,7 @@ impl Kind {
             }
         }
         let converted = table(&self.converted, done)?;
-        for s in &self.checks {
-            let reason = || if s.column.is_empty() { format!("CHECK: {}", s.text) } else { format!("CHECK:{}: {}", s.column, s.text) };
-            let ok = evaluate(&s.expr, &converted, &mut bad, &s.column, reason)?;
-            let ok = ok.as_boolean();
-            // As in SQL, a condition on a missing value is not broken.
-            for i in (0..rows).filter(|i| ok.is_valid(*i) && !ok.value(*i)) {
-                bad.entry(i).or_default().push(reason());
-            }
-        }
+        run_checks(&self.checks, &converted, &mut bad)?;
         let good = match bad.is_empty() {
             true => converted,
             false => filter_record_batch(&converted, &(0..rows).map(|i| Some(!bad.contains_key(&i))).collect::<BooleanArray>())?,
@@ -329,6 +324,141 @@ impl Kind {
         let valid = RecordBatch::try_new_with_options(self.out.clone(), columns.collect::<Result<_, _>>()?, &options)?;
         Ok(Stepped { valid, bad: bad.into_iter().map(|(i, why)| (i, why.join("; "))).collect() })
     }
+}
+
+/// The rules for a source whose columns have their types already: `clean`, back to the type of the
+/// column, then `check`.
+#[derive(Debug)]
+pub(crate) struct RuleStep {
+    /// The columns under the names that expressions use, before and after cleaning.
+    seen: Schema,
+    /// Position, expression, and how its result becomes a value of the column.
+    clean: Vec<(usize, Arc<dyn PhysicalExpr>, Back)>,
+    checks: Vec<Step>,
+    conditions: Vec<String>,
+    output: SchemaRef,
+}
+
+#[derive(Debug)]
+enum Back {
+    Same,
+    /// A number for a column of floating-point numbers.
+    Float,
+    To(ColumnOutput),
+}
+
+impl RuleStep {
+    /// `names` are those that expressions use for the columns of `given`; `clean` has a position and
+    /// an expression.
+    pub fn new(ctx: &SessionContext, given: &SchemaRef, names: &[String], clean: Vec<(usize, String)>) -> Result<Self> {
+        let fields = given.fields().iter().zip(names).map(|(f, n)| Field::new(n, f.data_type().clone(), true));
+        let seen = Schema::new(fields.collect::<Vec<_>>());
+        let mut out: Vec<Field> = given.fields().iter().map(|f| f.as_ref().clone()).collect();
+        let mut steps = Vec::new();
+        for (at, sql) in clean {
+            let name = &names[at];
+            let (expr, from) = compile(ctx, &sql, &seen).with_context(|| format!("column '{name}', clean"))?;
+            let own = given.field(at).data_type();
+            let zoned = |t: &DataType| matches!(t, DataType::Timestamp(_, Some(_)));
+            let back = match crate::runner::field_type_of(own) {
+                _ if from == *own && !matches!(own, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) => Back::Same,
+                _ if own.is_floating() && (from.is_numeric() || from == DataType::Null) => Back::Float,
+                own if from.is_floating() && own != Some(FieldType::Double) => bail!(
+                    "column '{name}' becomes a floating-point number, which cannot hold amounts exactly; write numbers with decimals as cast('0.01' as decimal(5, 2))"
+                ),
+                Some(field_type) if !zoned(own) => {
+                    Back::To(ColumnOutput { spec: ColumnSpec { name: name.clone(), field_type, nullable: true, pii: false }, pattern: None, keep_text: false })
+                }
+                _ => bail!("column '{name}', clean: it gives {from}, but the column is {own}"),
+            };
+            out[at] = out[at].clone().with_nullable(true);
+            steps.push((at, expr, back));
+        }
+        let output = Arc::new(Schema::new_with_metadata(out, given.metadata().clone()));
+        Ok(Self { seen, clean: steps, checks: Vec::new(), conditions: Vec::new(), output })
+    }
+
+    /// Add conditions about single rows: the column they belong to, as written, and as SQL.
+    pub fn check(&mut self, ctx: &SessionContext, checks: Vec<(String, String, String)>) -> Result<()> {
+        for (column, text, sql) in checks {
+            let place = || if column.is_empty() { format!("check \"{text}\"") } else { format!("column '{column}', check") };
+            let (expr, to) = compile(ctx, &sql, &self.seen).with_context(place)?;
+            if to != DataType::Boolean {
+                return Err(anyhow::anyhow!("it must be a condition, such as {} > 0", if column.is_empty() { "amount" } else { &column })).with_context(place);
+            }
+            self.checks.push(Step { column, text, expr });
+            self.conditions.push(sql);
+        }
+        Ok(())
+    }
+
+    pub fn seen(&self) -> &Schema {
+        &self.seen
+    }
+
+    pub fn output(&self) -> &SchemaRef {
+        &self.output
+    }
+
+    pub fn cleans(&self) -> bool {
+        !self.clean.is_empty()
+    }
+
+    pub fn has_work(&self) -> bool {
+        self.cleans() || !self.checks.is_empty()
+    }
+
+    pub fn conditions(&self) -> impl Iterator<Item = &str> {
+        self.conditions.iter().map(String::as_str)
+    }
+
+    pub fn apply(&self, batch: &RecordBatch) -> Result<Stepped> {
+        let rows = batch.num_rows();
+        let mut bad = Reasons::new();
+        let options = RecordBatchOptions::new().with_row_count(Some(rows));
+        let given = RecordBatch::try_new_with_options(Arc::new(self.seen.clone()), batch.columns().to_vec(), &options)?;
+        let mut columns = batch.columns().to_vec();
+        for (at, expr, back) in &self.clean {
+            let name = self.seen.field(*at).name();
+            let value = evaluate(expr, &given, &mut bad, name, || format!("CLEAN_FAILED:{name}"))?;
+            let own = batch.column(*at).data_type();
+            let value = match back {
+                Back::Same => value,
+                Back::Float => cast(&value, own)?,
+                Back::To(to) => {
+                    let exact = convert(&value, to, &mut bad)?;
+                    let own = cast(&exact, own)?;
+                    // Such as a number that is too large for a smaller kind of integer.
+                    for i in (0..rows).filter(|i| own.is_null(*i) && exact.is_valid(*i)) {
+                        bad.entry(i).or_default().push(format!("CLEAN_FAILED:{name}"));
+                    }
+                    own
+                }
+            };
+            columns[*at] = value;
+        }
+        let cleaned = RecordBatch::try_new_with_options(given.schema(), columns.clone(), &options)?;
+        run_checks(&self.checks, &cleaned, &mut bad)?;
+        let all = RecordBatch::try_new_with_options(self.output.clone(), columns, &options)?;
+        let valid = match bad.is_empty() {
+            true => all,
+            false => filter_record_batch(&all, &(0..rows).map(|i| Some(!bad.contains_key(&i))).collect::<BooleanArray>())?,
+        };
+        Ok(Stepped { valid, bad: bad.into_iter().map(|(i, why)| (i, why.join("; "))).collect() })
+    }
+}
+
+fn run_checks(checks: &[Step], rows: &RecordBatch, bad: &mut Reasons) -> Result<()> {
+    for s in checks {
+        let reason = || if s.column.is_empty() { format!("CHECK: {}", s.text) } else { format!("CHECK:{}: {}", s.column, s.text) };
+        let ok = evaluate(&s.expr, rows, bad, &s.column, reason)?;
+        let ok = ok.as_boolean();
+        // As in SQL, a condition on a missing value is not broken.
+        for i in (0..rows.num_rows()).filter(|i| ok.is_valid(*i) && !ok.value(*i)) {
+            bad.entry(i).or_default().push(reason());
+        }
+    }
+    Ok(())
 }
 
 /// `rows = "items"`: the rows of one kind of record with a row for each item of the list, and the
@@ -349,7 +479,7 @@ pub(crate) fn expand(format: &FormatFiles, output: usize, batch: RecordBatch) ->
                 };
                 parse_value(text.as_deref(), c, None).map_err(|m| anyhow::anyhow!("an item of '{}': {m}", batch.schema().field(rows.column).name()))
             });
-            items.push(cells.collect::<Result<_>>()?, 0);
+            items.push(cells.collect::<Result<Vec<_>>>()?, 0);
             whose.push(i as u32);
         }
     }
@@ -377,7 +507,8 @@ fn evaluate(expr: &Arc<dyn PhysicalExpr>, batch: &RecordBatch, bad: &mut Reasons
                 // Nobody knows whether the value fits, so it must not look like one that does not.
                 let slow = || e.contains(TOO_SLOW).then(|| format!("{TOO_SLOW}:{column}"));
                 let tree = || tree_get::CODES.iter().find(|c| e.contains(**c)).map(|c| format!("{c}:{column}").trim_end_matches(':').to_string());
-                bad.entry(i).or_default().push(code.or_else(slow).or_else(tree).unwrap_or_else(&reason));
+                let own = || crate::stop::message(&e).map(|m| format!("{}:{column}: {m}", crate::stop::STOPPED));
+                bad.entry(i).or_default().push(code.or_else(slow).or_else(tree).or_else(own).unwrap_or_else(&reason));
                 parts.push(missing.clone());
             }
         }
@@ -393,6 +524,8 @@ fn convert(value: &ArrayRef, to: &ColumnOutput, bad: &mut Reasons) -> Result<Arr
     let known = |bad: &Reasons, i: usize| bad.get(&i).is_some_and(|r| r.iter().any(|r| r.ends_with(&format!(":{}", spec.name))));
     let out: ArrayRef = if *value.data_type() == wanted && wanted != DataType::Utf8 {
         value.clone()
+    } else if wanted == DataType::Float64 && value.data_type().is_floating() {
+        cast(value, &wanted)?
     } else {
         let number = value.data_type().is_numeric();
         let text = match value.data_type() {
@@ -400,7 +533,8 @@ fn convert(value: &ArrayRef, to: &ColumnOutput, bad: &mut Reasons) -> Result<Arr
             _ => cast(value, &DataType::Utf8)?,
         };
         let text = text.as_string::<i32>();
-        let filled = |i: usize| (text.is_valid(i) && !text.value(i).trim().is_empty()).then(|| text.value(i));
+        let blank = |t: &str| if to.keep_text && wanted == DataType::Utf8 { t.is_empty() } else { t.trim().is_empty() };
+        let filled = |i: usize| (text.is_valid(i) && !blank(text.value(i))).then(|| text.value(i));
         if wanted == DataType::Utf8 {
             match (0..text.len()).any(|i| text.is_valid(i) && filled(i).is_none()) {
                 true => Arc::new((0..text.len()).map(filled).collect::<StringArray>()),
@@ -429,7 +563,8 @@ fn convert(value: &ArrayRef, to: &ColumnOutput, bad: &mut Reasons) -> Result<Arr
                     }
                     None => nothing(&plain[0]),
                 };
-                b.push(vec![cell], 0);
+                // An array, not a Vec: this runs for every cell, and a Vec would ask for memory each time.
+                b.push([cell], 0);
             }
             b.take_batch()?.column(0).clone()
         }

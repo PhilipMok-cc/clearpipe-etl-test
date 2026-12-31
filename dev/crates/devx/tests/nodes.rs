@@ -3071,3 +3071,260 @@ fn deleting_by_a_condition_belongs_to_merge() {
         assert!(e.contains("delete_when"), "{wrong}: {e}");
     }
 }
+
+#[test]
+fn sql_for_a_database_names_only_what_is_there() {
+    let job = |ty: &str, rest: &str| {
+        let mut j = Job::new().node("s", ty, &format!("connection = \"db\"\n{rest}"));
+        if ty == "source.db" {
+            j = j.out("o", "s");
+        }
+        fs::create_dir_all(j.path().join("params")).unwrap();
+        fs::write(j.path().join("params/db.toml"), "[dev]\nschema = \"dwh\"\nwrong = \"a b\"\n").unwrap();
+        j.sets = "param_sets = [\"db\"]\n".into();
+        j
+    };
+    let check = |ty: &str, rest: &str| -> Result<(), String> {
+        let j = job(ty, rest);
+        let (ir, _) = j.build().map_err(|e| format!("{e:#}"))?;
+        engine::check_env(j.path(), &ir, "dev").map_err(|e| format!("{e:#}"))
+    };
+    for ok in [
+        "SELECT * FROM ${env.schema}.t WHERE d = $biz_date",
+        "SELECT * FROM t_${param.biz_date:yyyyMM} -- ${env.nothing}",
+        "SELECT * FROM v$session WHERE a = '${other}'",
+        "SELECT * FROM \\\"${env.wrong}\\\".t",
+    ] {
+        check("source.db", &format!("sql = \"{ok}\"")).unwrap();
+        check("exec.db", &format!("sql = \"{ok}\"")).unwrap();
+    }
+    for (rest, wants) in [
+        ("sql = \"SELECT * FROM ${param.nope}.t\"", vec!["'sql' uses ${param.nope}", "biz_date"]),
+        ("sql = \"SELECT * FROM t WHERE a = $nope\"", vec!["'sql' uses $nope"]),
+        ("sql = \"SELECT 1\"\npost_sql = [\"SELECT 2\", \"DELETE FROM ${param.nope}\"]", vec!["'post_sql' uses ${param.nope}"]),
+        ("sql = \"SELECT * FROM ${env.nope}.t\"", vec!["stage 's', sql", "${env.nope}"]),
+        ("sql = \"SELECT * FROM ${env.wrong}.t\"", vec!["${env.wrong}", "'a b' is not a name", "$name"]),
+        ("sql = \"SELECT * FROM ${schema}.t\"", vec!["${schema}"]),
+        ("sql = \"SELECT '${secret.token}'\"", vec!["${secret.token}", "only"]),
+    ] {
+        let e = check("source.db", rest).unwrap_err();
+        assert!(wants.iter().all(|w| e.contains(w)), "{rest}: {e}");
+    }
+}
+
+#[test]
+fn an_update_of_a_table_says_what_its_settings_can_be() {
+    let check = |rest: &str| {
+        let j = Job::new().csv("s", "id = \"int\"", "id\n1\n").node("w", "sink.db", &format!("input = \"s\"\nconnection = \"db\"\ntable = \"t\"\n{rest}"));
+        j.build().map(|_| ()).map_err(|e| format!("{e:#}"))
+    };
+    check("mode = \"update\"").unwrap();
+    check("mode = \"update\"\nkeys = [\"id\"]\non_miss = \"ignore\"").unwrap();
+    for (rest, wants) in [
+        ("mode = \"merge\"\non_miss = \"ignore\"", "'on_miss' goes with mode = \"update\""),
+        ("mode = \"update\"\non_miss = \"reject\"", "fail_job"),
+        ("mode = \"update\"\ndelete_when = \"id = 1\"", "'delete_when' goes with"),
+        ("keys = [\"id\"]", "\"update\" or \"replace\""),
+    ] {
+        let e = check(rest).unwrap_err();
+        assert!(e.contains(wants), "{rest}: {e}");
+    }
+}
+
+/// `validate` prepares the SQL as a run does, so what a run would refuse is known before.
+#[tokio::test]
+async fn validate_knows_functions_and_their_types() {
+    let schema = "id = \"int\"\nCustomerID = \"string\"\namt = \"decimal(9, 2)\"\nd = \"date\"";
+    let data = "id,CustomerID,amt,d\n1,a,2.5,2020-01-01\n";
+    async fn check(j: Job) -> Result<(), String> {
+        let (ir, _) = j.build().unwrap();
+        engine::check_expressions(j.path(), &ir, "dev").await.map_err(|e| format!("{e:#}"))
+    }
+    let sql = |value: &str| {
+        Job::new().csv("s", schema, data).node("q", "transform.sql", &format!("sql = '''SELECT {value} AS v FROM x'''\n[inputs]\nx = \"s\""))
+    };
+    for (value, says) in [
+        ("nosuch(id)", "stage 'q': there is no function 'nosuch'"),
+        ("roundd(amt, 2)", "there is no function 'roundd'; did you mean 'round'?"),
+        ("upper(id)", "upper(Int64) does not fit the types that the function takes: upper(String)"),
+        ("round(d, 2)", "does not fit the types that the function takes: round(Decimal, Int32)"),
+        ("round_half_up(d, 2)", "does not support input type Date32"),
+        ("amt + d", "Cannot coerce arithmetic expression"),
+        ("CustomerID", "the column is 'CustomerID'; write \"CustomerID\" in double quotes"),
+    ] {
+        let e = check(sql(value)).await.expect_err(value);
+        assert!(e.contains(says), "{value}: {e}");
+        assert!(sql(value).run().await.is_err(), "{value} runs");
+    }
+    // Values are not looked at: this cast may never be reached.
+    for value in ["\"CustomerID\"", "CASE WHEN id = 9 THEN CAST('x' AS int) END", "date_trunc('month', d)", "count(*) OVER ()"] {
+        check(sql(value)).await.unwrap();
+    }
+    // Without [schema] the types are not known, but the functions are.
+    let without = |value: &str| {
+        let j = sql(value);
+        fs::write(j.path().join("s.csv"), data).unwrap();
+        Job { body: j.body.replace(&format!("[schema]\n{schema}"), ""), ..j }
+    };
+    check(without("round(id)")).await.unwrap();
+    assert!(check(without("nosuch(id)")).await.unwrap_err().contains("no function 'nosuch'"));
+
+    let map = |var: &str, when: &str, value: &str| {
+        Job::new().csv("s", schema, data).node("m", "transform.map", &format!(
+            "input = \"s\"\n[stage_vars]\nsv = \"{var}\"\n[outputs.main]\nwhen = \"{when}\"\nmapping = '''\n| target | type | expr |\n|---|---|---|\n| v | string? | {value} |\n'''\n[outputs.rest]\notherwise = true\nmapping = '''\n| target | type | expr |\n|---|---|---|\n| id | int | id |\n'''"
+        ))
+    };
+    check(map("amt * 2", "id > 0", "upper(CAST(sv AS string))")).await.unwrap();
+    for (var, when, value, says) in [
+        ("nosuch(id)", "id > 0", "'a'", "no function 'nosuch'"),
+        ("id", "nosuch(id) > 0", "'a'", "no function 'nosuch'"),
+        ("id", "id > 0", "nosuch(id)", "no function 'nosuch'"),
+        ("id", "id > 0", "upper(sv)", "upper(Int64) does not fit"),
+    ] {
+        let e = check(map(var, when, value)).await.expect_err(says);
+        assert!(e.contains("stage 'm'") && e.contains(says), "{e}");
+    }
+}
+
+#[tokio::test]
+async fn a_mapping_keeps_the_names_of_its_columns() {
+    let j = |sql: &str| {
+        Job::new()
+            .csv("s", "id = \"int\"\nCust_No = \"string\"", "id,Cust_No\n1,a\n")
+            .node("m", "transform.map", "input = \"s\"\n[outputs.main]\nunmapped = \"passthrough\"\nmapping = '''\n| target | type | expr |\n|---|---|---|\n| CustomerID | string | \"Cust_No\" |\n| \"OrderDate\" | date | DATE '2026-01-02' |\n| Cust_No | string | upper(\"Cust_No\") |\n| 年 | int | 2026 |\n'''")
+            .out("o", "m.main")
+            .node("q", "transform.sql", &format!("sql = '''SELECT {sql} FROM x'''\n[inputs]\nx = \"m.main\""))
+            .out("p", "q")
+    };
+    let good = j("\"CustomerID\", \"OrderDate\" AS d");
+    good.run().await.unwrap();
+    assert_eq!(good.read("o"), "CustomerID,OrderDate,Cust_No,年,id\na,2026-01-02,A,2026,1\n");
+    assert_eq!(good.read("p"), "CustomerID,d\na,2026-01-02\n");
+    let bad = j("CustomerID");
+    let e = engine::check_expressions(bad.path(), &bad.build().unwrap().0, "dev").await.unwrap_err();
+    assert!(format!("{e:#}").contains("stage 'q': SQL reads 'customerid' without quotes as small letters, but the column is 'CustomerID'"), "{e:#}");
+}
+
+#[tokio::test]
+async fn variables_may_use_each_other_in_any_number() {
+    // Each second variable uses the one before it, and the last names one in capitals.
+    let vars: String = (0..40).map(|i| if i % 2 == 0 { format!("v{i} = \"id + {i}\"\n") } else { format!("v{i} = \"v{} * 2\"\n", i - 1) }).collect();
+    let j = Job::new().csv("s", "id = \"int\"", "id\n1\n").node("m", "transform.map", &format!(
+        "input = \"s\"\n[stage_vars]\n{vars}last = \"V39 + v0 + V38\"\n[outputs.main]\nwhen = \"last > v1\"\nunmapped = \"passthrough\"\nmapping = '''\n| target | type | expr |\n|---|---|---|\n| total | int | last |\n'''"
+    )).out("o", "m.main");
+    j.run().await.unwrap();
+    // The columns stand in the order in which the variables are written.
+    let names: Vec<String> = (0..40).map(|i| format!("v{i}")).collect();
+    let values: Vec<String> = (0..40).map(|i| if i % 2 == 0 { 1 + i } else { i * 2 }.to_string()).collect();
+    assert_eq!(j.read("o"), format!("total,id,{},last\n118,1,{},118\n", names.join(","), values.join(",")));
+    // One that uses a later one is refused, whichever layer they are in.
+    let j = |a: &str, b: &str| Job::new().csv("s", "id = \"int\"", "id\n1\n").node("m", "transform.map", &format!(
+        "input = \"s\"\n[stage_vars]\n{a}\n{b}\n[outputs.main]\nmapping = '''\n| target | type | expr |\n|---|---|---|\n| b | int | b |\n'''"
+    ));
+    j("a = \"id\"", "b = \"a\"").run().await.unwrap();
+    assert!(j("b = \"a\"", "a = \"id\"").build().is_err());
+}
+
+#[tokio::test]
+async fn a_double_is_read_calculated_and_written() {
+    let schema = "id = \"int\"\nrate = \"double?\"";
+    let mut j = Job::new()
+        .csv("s", schema, "id,rate\n1,0.1\n2,1.5E-10\n3,\n4,-0\n5,0.0\n6,12345678.123456789\n")
+        .node("m", "transform.map", "input = \"s\"\n[outputs.main]\nmapping = '''\n| target | type | expr |\n|---|---|---|\n| id | int | id |\n| twice | double? | rate * 2 |\n| low | boolean? | rate < $floor |\n| third | double | 1.0 / 3 |\n| back | decimal(18, 4)? | rate |\n'''")
+        .out("o", "m.main")
+        .node("z", "transform.sql", "sql = \"SELECT rate, count(*) AS n FROM x WHERE rate = 0 GROUP BY rate\"\n[inputs]\nx = \"s\"")
+        .out("p", "z")
+        .node("b", "transform.join", "left = \"s\"\nright = \"s2\"\nkeys = [\"rate\"]\nhow = \"inner\"")
+        .csv("s2", "k = \"int\"\nrate = \"double?\"", "k,rate\n7,0\n8,\n9,1e-1\n")
+        .out("q", "b");
+    j.sets = "[params.floor]\ntype = \"double\"\ndefault = \"5e-2\"\n".to_string();
+    j.run().await.unwrap();
+    assert_eq!(
+        j.read("o"),
+        "id,twice,low,third,back\n1,0.2,false,0.3333333333333333,0.1000\n2,3e-10,true,0.3333333333333333,0.0000\n3,,,0.3333333333333333,\n\
+         4,0.0,true,0.3333333333333333,0.0000\n5,0.0,true,0.3333333333333333,0.0000\n6,24691356.24691358,false,0.3333333333333333,12345678.1235\n"
+    );
+    // -0 is 0.
+    assert_eq!(j.read("p"), "rate,n\n0.0,2\n");
+    assert_eq!(j.read("q"), "id,rate,k\n1,0.1,9\n4,0.0,7\n5,0.0,7\n");
+    for bad in ["NaN", "inf", "1,5", "abc", "1e999", "0x1"] {
+        let e = Job::new().csv("s", schema, &format!("id,rate\n1,\"{bad}\"\n")).out("o", "s").error().await;
+        assert!(e.contains("INVALID_DOUBLE:rate"), "{bad}: {e}");
+    }
+    let float = Job::new().csv("s", "id = \"int\"\nrate = \"float\"", "id,rate\n1,1\n").build();
+    assert!(format!("{:#}", float.unwrap_err()).contains("double for rates"));
+}
+
+#[test]
+fn an_amount_as_double_is_pointed_out() {
+    let hints = |c: &str| {
+        let column = &format!("\"{c}\"");
+        let j = Job::new().csv("s", &format!("{column} = \"double\""), &format!("{c}\n1\n")).out("o", "s");
+        ir::lint_pipeline(&j.build().unwrap().0).iter().filter(|d| d.code == "FS-LINT-010").count()
+    };
+    assert_eq!(["loan_amt", "Balance", "結餘"].map(hints), [1, 1, 1]);
+    assert_eq!(["pd", "amt_ratio", "alphabet", "fee_rate"].map(hints), [0, 0, 0, 0]);
+}
+
+#[tokio::test]
+async fn fail_stops_only_when_its_row_is_calculated() {
+    let data = "id,ccy,rate,day\n1,HKD,1.0,2026-01-01\n2,USD,7.8,2026-01-02\n3,,,\n";
+    let j = |sql: &str| {
+        Job::new()
+            .csv("s", "id = \"int\"\nccy = \"string?\"\nrate = \"decimal(9, 4)?\"\nday = \"date?\"", data)
+            .node("q", "transform.sql", &format!("sql = \"\"\"{sql}\"\"\"\n[inputs]\nx = \"s\""))
+            .out("o", "q")
+    };
+    // Not calculated, wherever it stands and whatever type it has to fit.
+    for sql in [
+        "SELECT id, CASE WHEN id < 9 THEN rate ELSE fail('a') END AS v FROM x",
+        "SELECT id, CASE WHEN id > 9 THEN fail('a') ELSE day END AS v FROM x",
+        "SELECT id, CASE id WHEN 9 THEN fail('a') WHEN 1 THEN true ELSE false END AS v FROM x",
+        "SELECT id, COALESCE(rate, id, fail('a')) AS v FROM x",
+        "SELECT id, NVL(id, fail('a')) AS v, ifnull(ccy || '', CASE WHEN id = 3 THEN 'x' ELSE fail('a') END) AS w FROM x",
+        "SELECT id, COALESCE(ccy, fail('a')) AS v FROM x WHERE ccy IS NOT NULL",
+        "SELECT count(*) AS n, CASE WHEN count(*) <> 3 THEN fail('a') END AS v FROM x",
+        "SELECT sum(CASE WHEN id > 9 THEN fail('a') ELSE rate END) AS v FROM x",
+        "SELECT id, CASE WHEN id > 9 THEN CAST(fail('a') AS DECIMAL(5, 2)) + 1 ELSE 2.5 END AS v FROM x ORDER BY v, id",
+        "SELECT id FROM x WHERE CASE WHEN id < 9 THEN true ELSE fail('a') END",
+        "SELECT fail('a') AS v FROM x WHERE id > 9",
+        "SELECT a.id, CASE WHEN b.id IS NULL THEN fail('a') ELSE b.rate END AS v FROM x a LEFT JOIN x b ON a.id = b.id",
+    ] {
+        j(sql).run().await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+    }
+    for sql in [
+        "SELECT id, COALESCE(rate, fail('no rate for row ' || id)) AS v FROM x",
+        "SELECT id, NVL(rate, fail('no rate for row ' || id)) AS v FROM x",
+        "SELECT id, CASE WHEN rate > 0 THEN rate ELSE fail('no rate for row ' || id) END AS v FROM x",
+        "SELECT max(CASE WHEN day IS NULL THEN fail('no rate for row 3') ELSE day END) AS v FROM x",
+        "SELECT CASE WHEN count(*) = 3 THEN fail('no rate for row 3') END AS v FROM x",
+        "SELECT fail('no rate for row 3')",
+    ] {
+        let e = j(sql).error().await;
+        assert_eq!(e, "stage 'q': STOPPED_BY_RULE: no rate for row 3", "{sql}");
+        assert!(engine::check_expressions(j(sql).path(), &j(sql).build().unwrap().0, "dev").await.is_ok(), "{sql}");
+    }
+    let e = j("SELECT CASE WHEN ccy IS NULL THEN fail(ccy) END AS v FROM x").error().await;
+    assert!(e.contains("because the text is NULL"), "{e}");
+    let wrong = j("SELECT CASE WHEN id = 9 THEN fail(1) END AS v FROM x");
+    let e = engine::check_expressions(wrong.path(), &wrong.build().unwrap().0, "dev").await.unwrap_err();
+    assert!(format!("{e:#}").contains("fail() takes one text"), "{e:#}");
+
+    // In a mapping, for a variable, a value and a condition.
+    let map = |var: &str, when: &str, value: &str| {
+        Job::new()
+            .csv("s", "id = \"int\"\nccy = \"string?\"", "id,ccy\n1,HKD\n2,\n")
+            .node("m", "transform.map", &format!("input = \"s\"\n[stage_vars]\nv = \"{var}\"\n[outputs.main]\nwhen = \"{when}\"\nmapping = '''\n| target | type | expr |\n|---|---|---|\n| id | int | id |\n| v | string? | v |\n| w | decimal(9, 2) | {value} |\n'''\n[outputs.rest]\notherwise = true\nmapping = '''\n| target | type | expr |\n|---|---|---|\n| id | int | id |\n'''"))
+            .out("o", "m.main")
+            .out("p", "m.rest")
+    };
+    let fine = map("CASE WHEN id > 9 THEN fail('a') ELSE ccy END", "ccy IS NOT NULL", "COALESCE(1.5, fail('a'))");
+    fine.run().await.unwrap();
+    assert_eq!(fine.read("o"), "id,v,w\n1,HKD,1.50\n");
+    // The other output does not calculate this value.
+    map("ccy", "ccy IS NOT NULL", "CASE WHEN ccy IS NULL THEN fail('a') ELSE 1 END").run().await.unwrap();
+    for j in [map("COALESCE(ccy, fail('no currency'))", "true", "1"), map("ccy", "true", "CASE WHEN ccy IS NULL THEN fail('no currency') ELSE 1 END")] {
+        assert_eq!(j.error().await, "stage 'm': STOPPED_BY_RULE: no currency");
+        assert!(!j.path().join("o.csv").exists());
+    }
+}

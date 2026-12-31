@@ -10,6 +10,7 @@ use engine::NodeTime;
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
+use crate::runner::Usage;
 use crate::when::Slot;
 
 const SCHEMA: &str = "
@@ -29,6 +30,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   mem_mb INTEGER, request_id TEXT, poll_url TEXT, poll_at INTEGER, released TEXT,
   PRIMARY KEY (batch_id, job_id));
 CREATE INDEX IF NOT EXISTS jobs_request ON jobs (request_id);
+CREATE INDEX IF NOT EXISTS jobs_running ON jobs (status) WHERE status = 'run';
 CREATE TABLE IF NOT EXISTS attempts (
   batch_id INTEGER NOT NULL, job_id TEXT NOT NULL, n INTEGER NOT NULL, started_at INTEGER NOT NULL,
   ended_at INTEGER, result TEXT, message TEXT, PRIMARY KEY (batch_id, job_id, n));
@@ -65,6 +67,9 @@ const VERSION_6: &str = "ALTER TABLE jobs ADD COLUMN nodes TEXT NOT NULL DEFAULT
 
 /// The package whose design a run works with; empty for the files of the project.
 const VERSION_7: &str = "ALTER TABLE batches ADD COLUMN release TEXT NOT NULL DEFAULT '';";
+
+/// What a pipeline took of its machine, as JSON; only the size of its files until it is done.
+const VERSION_8: &str = "ALTER TABLE jobs ADD COLUMN usage TEXT NOT NULL DEFAULT '{}';";
 
 /// Several runs on one date, and deadlines. `run_no` still counts all runs of a date.
 const VERSION_3: &str = "
@@ -150,6 +155,7 @@ pub struct JobRow {
     /// The machine it runs or ran on; empty for the master's.
     pub worker: String,
     pub nodes: Vec<NodeTime>,
+    pub usage: Usage,
 }
 
 /// How far a pipeline is: node `step` of `steps`, and the rows that node has produced.
@@ -180,7 +186,7 @@ pub struct Event {
 
 pub fn open(path: &Path) -> Result<Connection> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(dir).with_context(|| format!("Cannot make the folder {} for the state file", dir.display()))?;
     }
     let mut c = Connection::open(path).with_context(|| format!("Cannot open the state file {}", path.display()))?;
     c.busy_timeout(Duration::from_secs(10))?;
@@ -190,7 +196,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     // Two processes may open an old file at the same moment.
     let tx = begin(&mut c)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version > 7 {
+    if version > 8 {
         anyhow::bail!("The state file {} was made by a newer ClearPipe", path.display());
     }
     if version < 2 {
@@ -214,6 +220,10 @@ pub fn open(path: &Path) -> Result<Connection> {
     if version < 7 {
         tx.execute_batch(VERSION_7)?;
         tx.pragma_update(None, "user_version", 7)?;
+    }
+    if version < 8 {
+        tx.execute_batch(VERSION_8)?;
+        tx.pragma_update(None, "user_version", 8)?;
     }
     tx.commit()?;
     Ok(c)
@@ -293,6 +303,7 @@ fn job(r: &Row) -> rusqlite::Result<JobRow> {
         told: r.get("told")?,
         worker: r.get("worker")?,
         nodes: json(r.get("nodes")?),
+        usage: json(r.get("usage")?),
     })
 }
 
@@ -311,13 +322,47 @@ pub fn batch_by_id(c: &Connection, id: i64) -> Result<Batch> {
     c.query_row("SELECT * FROM batches WHERE id = ?1", [id], batch).optional()?.context("this run was not found")
 }
 
-/// The newest run of every start of every business date, oldest first.
+/// Of a schedule, the newest run of every start of every business date.
+const LATEST: &str = "SELECT * FROM batches b WHERE schedule_id = ?1 AND run_no =
+    (SELECT MAX(run_no) FROM batches x WHERE x.schedule_id = b.schedule_id AND x.biz_date = b.biz_date
+       AND x.slot_when = b.slot_when AND x.slot_time = b.slot_time)";
+
+/// The newest run of every start of every business date, oldest first. This is the whole history
+/// of a schedule; the pages ask for a part of it with the functions below.
 pub fn latest_batches(c: &Connection, schedule: &str) -> Result<Vec<Batch>> {
-    let sql = "SELECT * FROM batches b WHERE schedule_id = ?1 AND run_no =
-        (SELECT MAX(run_no) FROM batches x WHERE x.schedule_id = b.schedule_id AND x.biz_date = b.biz_date
-           AND x.slot_when = b.slot_when AND x.slot_time = b.slot_time)
-        ORDER BY biz_date, slot_time, id";
-    list(c, sql, [schedule], batch)
+    list(c, &[LATEST, " ORDER BY biz_date, slot_time, id"].concat(), [schedule], batch)
+}
+
+/// The same for the business dates from `from` up to, not including, `to`.
+pub fn latest_batches_between(c: &Connection, schedule: &str, from: NaiveDate, to: NaiveDate) -> Result<Vec<Batch>> {
+    let sql = [LATEST, " AND biz_date >= ?2 AND biz_date < ?3 ORDER BY biz_date, slot_time, id"].concat();
+    list(c, &sql, [schedule, &from.to_string(), &to.to_string()], batch)
+}
+
+/// The same for the runs in one of these states, whatever their date.
+pub fn latest_batches_in(c: &Connection, schedule: &str, states: &[&str]) -> Result<Vec<Batch>> {
+    let states: Vec<String> = states.iter().map(|s| format!("'{s}'")).collect();
+    let only = format!(" AND status IN ({}) ORDER BY biz_date, slot_time, id", states.join(", "));
+    list(c, &[LATEST, &only].concat(), [schedule], batch)
+}
+
+/// The last of them; with `done`, the last that is done.
+pub fn last_latest_batch(c: &Connection, schedule: &str, done: bool) -> Result<Option<Batch>> {
+    let only = if done { " AND status = 'done'" } else { "" };
+    let sql = [LATEST, only, " ORDER BY biz_date DESC, slot_time DESC, id DESC LIMIT 1"].concat();
+    Ok(c.prepare_cached(&sql)?.query_row([schedule], batch).optional()?)
+}
+
+/// The first business date a schedule ever ran for.
+pub fn first_date(c: &Connection, schedule: &str) -> Result<Option<NaiveDate>> {
+    let d: Option<String> = c.query_row("SELECT MIN(biz_date) FROM batches WHERE schedule_id = ?1", [schedule], |r| r.get(0))?;
+    d.map(|d| d.parse().context("a date in the state file cannot be read")).transpose()
+}
+
+/// Has this kind of start of a schedule ever run for a date before `d`?
+pub fn ran_before(c: &Connection, schedule: &str, when: &str, d: NaiveDate) -> Result<bool> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM batches WHERE schedule_id = ?1 AND biz_date < ?2 AND slot_when = ?3)";
+    Ok(c.query_row(sql, [schedule, &d.to_string(), when], |r| r.get(0))?)
 }
 
 pub fn latest_batch(c: &Connection, schedule: &str, d: NaiveDate, slot: &Slot) -> Result<Option<Batch>> {
@@ -400,7 +445,7 @@ pub fn save_job(c: &Connection, j: &JobRow) -> Result<()> {
         "UPDATE jobs SET status=?3, phase=?4, attempt=?5, tries=?6, ready_at=?7, retry_at=?8, started_at=?9,
          ended_at=?10, class=?11, message=?12, params=?13, rows=?14, run_id=?15, audit=?16, mem_mb=?17,
          request_id=?18, poll_url=?19, poll_at=?20, released=?21, stop=?22,
-         progress=?23, told=?24, worker=?25, nodes=?26 WHERE batch_id=?1 AND job_id=?2",
+         progress=?23, told=?24, worker=?25, nodes=?26, usage=?27 WHERE batch_id=?1 AND job_id=?2",
     )?
     .execute(params![
         j.batch_id,
@@ -428,7 +473,8 @@ pub fn save_job(c: &Connection, j: &JobRow) -> Result<()> {
         j.progress.as_ref().map(serde_json::to_string).transpose()?,
         j.told,
         j.worker,
-        serde_json::to_string(&j.nodes)?
+        serde_json::to_string(&j.nodes)?,
+        serde_json::to_string(&j.usage)?
     ])?;
     Ok(())
 }
@@ -464,6 +510,18 @@ pub fn usual_nodes(c: &Connection, b: &Batch) -> Result<HashMap<String, HashMap<
         v[v.len() / 2]
     };
     Ok(all.into_iter().map(|(job, nodes)| (job, nodes.into_iter().map(|(n, v)| (n, median(v))).collect())).collect())
+}
+
+/// What this job took the last times that it was done, in any run of the schedule.
+pub fn past_usage(c: &Connection, schedule: &str, job: &str) -> Result<Vec<Usage>> {
+    list(
+        c,
+        r#"SELECT j.usage FROM batches b CROSS JOIN jobs j ON j.batch_id = b.id
+         WHERE b.schedule_id = ?1 AND j.job_id = ?2 AND j.status = 'done' AND j.usage LIKE '%"peak_mb":%' AND j.usage NOT LIKE '%"peak_mb":0,%'
+         ORDER BY b.id DESC LIMIT 5"#,
+        [schedule, job],
+        |r| Ok(json(r.get(0)?)),
+    )
 }
 
 /// Durations of the last finished runs with this kind of start, for "usually takes".

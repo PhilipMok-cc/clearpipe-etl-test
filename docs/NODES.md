@@ -36,7 +36,7 @@ Format files define how to read a type of file in one place: filename, encoding,
 
 - **Order**: First, trim spaces and treat blanks as no value, then calculate `from` and `clean`, then convert to `type`, and finally `check`. `from` and `clean` see the original values from the file, so the order of columns does not affect the result. Columns with no value are not subject to `check` constraints; if a value is required, write `!`.
 - **Bad row**: If there is one bad row, the entire file is not loaded. The error message outputs the first three lines. All bad rows including the original text are in `.clearpipe/rejects/<pipeline>/`, and only your own account can read them. When a pipeline node reads `<id>.reject`, it loads the good rows, and you can use `[preflight]` to limit the bad row ratio as usual.
-- **Entire file conditions**: When reading multiple files at once, each is judged individually. If files are loaded despite having bad rows, the total count is not checked because the total number of missing rows is meaningless. When `warn` is used for per-line conditions, the warning will state how many rows do not match.
+- **Entire file conditions**: When reading multiple files at once, each is judged individually. If a file is loaded despite having bad rows, the conditions are calculated from the rows that were loaded. When `warn` is used for per-line conditions, the warning will state how many rows do not match.
 - **Comparison with last time**: `last.count`, `last.sum(balance)`, etc., refer to the most recent successful loading of the same type of file from an earlier date. Filenames must be identical except for the date and `{part}`, so each region compares with itself; a corrected file is also compared with the previous day, not with the file it is correcting. If there is no earlier loading, no check is performed, only a warning; therefore, comparison starts from the second loading after adding a condition. A loading that occurs despite having bad rows will not be recorded. Numbers are in the status folder `loads/<format>/`, which keeps up to 400 records for each small file loaded; after confirming changes are normal, you can delete old files to start over.
 - **Header**: Column order does not matter. Stop if columns are missing; if there are extra columns, load them as usual and issue a warning.
 - **Filename**: `name` must match the entire filename, including case sensitivity. The `.gz` suffix added after compression does not need to be written; both formats are accepted.
@@ -45,10 +45,22 @@ Format files define how to read a type of file in one place: filename, encoding,
 - **Common functions**: `~~~~toml fn` within `formats/common.md` can be used in all format files, regardless of which subfolder the format file is in. Changes will affect all used formats.
 - **Types of rows in CSV**: `record_type = "column 1"` uses a column to distinguish types; reads row by row using one CPU core, suitable for smaller files. Ignore trailing empty columns. The `check` in the trailer uses the original numbers from the file and can include thousand separators. Other row types can access `header.batch_date` or `trailer.total`, which are the values before `clean`; to access trailer values, the entire file must be read once first. If a row is missing, it is a bad row.
 - **Arrival time** `file.arrived_at`: The last modification time of the file, according to the project's timezone. Not available for files on S3 or SFTP because it will change with every execution.
-- **Decimals**: Floating-point numbers are not accepted. When a calculation requires decimals, use `cast('0.01' as decimal(5, 2))`.
+- **Decimals**: Only a `double` column takes floating-point numbers. When a calculation for another column requires decimals, use `cast('0.01' as decimal(5, 2))`.
 - **fixed-width file**: text columns consisting only of spaces are considered empty. If a `layout` is a `date(…)` column, `clean` will see a date instead of text.
 - **Multiple versions**: Output includes columns from all versions. If lengths or decimal places differ, the largest one is used; if types are incompatible (e.g., text to number), `validate` will stop. Dates must be written as `YYYYMMDD`.
 - **Output** only contains columns in the table, without `_source_file` and `_source_row`. If the filename is needed, add a `file.name` column.
+
+### Files of rules for other data
+
+The columns of a dataset, a database table, Excel, JSON, XML and Parquet are already known, so a file of rules has only `clean`, `check` and `warn`. It is also in `formats/`. How to write it, with an example, is in [docs/ai/rules.md](ai/rules.md); here are the details.
+
+- **How it is found**: with `dataset`, or with `connection` and `table`, every source that reads that data follows it. With `format = "excel"` and the like, the source names it in `format_file`. A source that reads a database with `sql` can also name in `format_file` the rules of a table of the same connection.
+- **Never skipped without a word**: when the same data has two files of rules, or a broken file of rules mentions it, the pipeline stops.
+- **Comparison with last time**: the day is the day that is read for a dataset, and `biz_date` for other sources. Each `part` of a dataset, each table and each file path (apart from the date) is compared with itself; with `sql`, each pipeline, node and set of parameters. The numbers are in the state folder, in `loads/<file of rules>/`.
+- **Speed**: without a column to clean and without bad rows, the data is not copied once more; of Parquet, only the columns that the checks need are read.
+- **Personal data**: cleaning does not change the `pii` mark; it stays with the column.
+- **Comparison of an old and a new system** (`compare`) does not follow the rules; it compares the data as it is.
+- **"Add check" in the data overview** writes into the file of rules when the source is a dataset or a table. Choose "Only in this pipeline" to add a step as before.
 
 ### Draft from copybook, schema file, or sample
 
@@ -96,6 +108,19 @@ mode = "merge"                        # if no keys are written, use the primary 
 - If parameters have default values, the design page and `test` display columns using the format of the default value; if no default value exists, use the first matching file.
 - `validate` checks all matching format files, including expressions. `clearpipe validate formats/` only checks format files and indicates which two would match the same filename.
 
+## Floating-point numbers (double)
+
+`double` can be used in `[schema]`, `[columns]`, format files, Mappings and `[params]`, for rates, probabilities and the results of models. **Amounts are `decimal`**: a total of `double` can be off by a cent. When a column of type `double` has the name of an amount (`amt`, `balance` and so on), `lint` shows `FS-LINT-010`; it does not stop the run.
+
+- About 15 to 17 digits are kept. A number such as `0.1` is only the nearest value inside a computer, so `0.1 + 0.2` is written as `0.30000000000000004`.
+- Text can be `0.05`, `-3` or `1.5E-7` and is read as the nearest number; `-0` is `0`. `NaN`, `inf`, `1,5` and numbers that are too large are bad rows (`INVALID_DOUBLE`).
+- Files get the fewest digits that give the same number when read again, such as `0.1`, `1.5e-10` or `3.0`. For fixed decimal places, turn it into `decimal(12, 6)` or the like in a Mapping first.
+- A division by zero and the like gives `NaN` or `inf`: a CSV file shows these words, JSON has `null`, and Excel and some databases refuse them. `NULLIF(b, 0)` avoids it.
+- The same input gives the same result again, whatever the number of threads.
+- Do not use it in `keys` or `group_by`, or with `=`. Two numbers that look the same may differ in the last digit; turn them into `decimal` first.
+- There is no `float` of single precision. Such columns of Parquet files, databases and Avro can be read as `double`. The value is the same, but more digits show: `0.1` in the file is `0.10000000149011612`.
+- **Writing into a `double` column of a database**: `decimal` and whole numbers are converted. They may have up to 15 digits together with the cents, so amounts must be below 10 trillion; larger ones go to `<id>.reject`, and without it the run stops. Columns of single precision (`real`, or `float` in MySQL) keep only 7 digits and take no `decimal`; use `TO_FLOAT` yourself.
+
 ## Read and Write by Name (dataset)
 
 Files between pipelines can use `dataset = "risk.customer"` instead of `uri`, see [DATASETS.md](DATASETS.md).
@@ -115,7 +140,7 @@ balance = "decimal(18, 2)?"
 When `[schema]` is present, perform reconciliation file by file before calculation; stop if mismatch occurs (`SCHEMA_MISMATCH`) and output the filename, column name, and the actual columns present in the file:
 
 - Every specified column must exist, with matching case. Order does not matter.
-- If types differ, only those that do not change the value are accepted: `int` read as `decimal`, or a `decimal` with fewer decimal places read as more. Text and numbers, or date and time, will not be converted. Floating point numbers are not accepted; if needed, do not write `[schema]` and use rounding in `transform.map`.
+- If types differ, only those that do not change the value are accepted: `int` read as `decimal`, or a `decimal` with fewer decimal places read as more. Text and numbers, or date and time, will not be converted. Floating-point numbers can only be read as `double`; for an amount, do not write `[schema]` and round in `transform.map`. A number of single precision (`float`) that is read as `double` shows `0.1` as `0.10000000149011612`, because that is the number in the file.
 - Columns without `?` must have values, same as CSV (the `nullable` in `clearpipe.toml` can change the default).
 - The output only contains columns specified in `[schema]`, in its order.
 - Timestamps with time zones are converted to the pipeline time zone.
@@ -183,7 +208,8 @@ Within `uri`, `table`, REST query parameters, and script parameters, dates must 
 | `txn_${param.biz_date:yyyy-MM-dd}.csv` | `txn_2026-12-22.csv` |
 | `${param.biz_date:yyyy/MM}/txn_${param.biz_date:dd}.csv` | `2026/12/txn_22.csv` |
 | `txn_${param.biz_date:yyyyMM}*.csv` | Files for the entire month |
-| `txn_${sys.prev_biz_date}.csv` | Previous business day |
+| `txn_${sys.prev_biz_date}.csv` | Previous business day, by the calendar |
+| `gl_${param.month_end}.csv` | With `default = "last_month_end_business"` for the parameter, the last business day of the month before; see [DATASETS.md](DATASETS.md#a-date-of-its-own-for-each-source) |
 
 - Applies to parameters of type `date`, as well as `sys.today_biz_date` and `sys.prev_biz_date`. `string` parameters must follow the original text and cannot include a colon.
 - In SQL, it remains a date; write `$biz_date`. The date column in the output file is determined by `date_format` and is unaffected.
@@ -463,7 +489,7 @@ connection = "partner"
 uri = "out/txn_${param.biz_date}.xlsx"
 ```
 
-`connections.toml` (passwords and keys should only be placed in environment variables; the default name is `<connection_name>_PASSWORD`, which can be changed using `password_env`):
+`connections.toml` (passwords and keys should only be placed in environment variables, or [typed on the page](SETTINGS.md#where-passwords-are-kept); the default name is `<connection_name>_PASSWORD`, which can be changed using `password_env`):
 
 ```toml
 [prod.landing]
@@ -517,7 +543,7 @@ amt = "decimal(18, 2)"
 [prod.shop]
 type = "http"
 url = "https://api.example.com/v1"
-auth = "bearer"                    # none (default), bearer, basic (with user), header (add auth_header = "X-Api-Key")
+auth = "bearer"                    # none (default), bearer, basic (with user), header (add auth_header = "X-Api-Key"), oauth2 (see below)
 # headers = { Accept-Language = "zh-HK" }
 ```
 
@@ -535,7 +561,30 @@ Choose one pagination method based on the provider:
 - Will stop if the same page repeats, if there is an infinite loop of next pages, or if the next page/redirect points to another host, to prevent reading incorrect data or exposing passwords.
 - Passwords must not be written in `connections.toml`, `headers`, or `uri`. Except for localhost, passwords will not be sent over unencrypted http; for internal networks if necessary, connections must specify `tls = false`.
 - API responses may vary each time, so a rerun may not produce the same result. To ensure reproducibility, save the response as a file before processing.
-- Not supported: OAuth2 login (you can obtain a token first and put it into environment variables). To notify or trigger external systems, use a task calling an external API within a schedule.
+- To notify or trigger external systems, use a task calling an external API within a schedule.
+
+### OAuth2: a token for a client ID
+
+Cloud services such as Salesforce and Microsoft 365 do not take a key directly. A client ID and a client secret are exchanged for a token that is good for a short time. Write the connection like this; the nodes stay the same:
+
+```toml
+# connections.toml
+[prod.crm]
+type = "http"
+url = "https://example.my.salesforce.com/services/data/v62.0"
+auth = "oauth2"
+user = "3MVG9…"                    # the client ID
+token_url = "https://example.my.salesforce.com/services/oauth2/token"
+# scope = "https://graph.microsoft.com/.default"   # only when the service asks for it; spaces between several
+```
+
+- The client secret is the password of this connection: type it on the page of the connection, or put it in `CRM_PASSWORD`. Never write it in a file.
+- The token is only kept in memory, and everything that uses the connection shares it. A new one is fetched before it runs out. When the service answers 401, a new one is fetched once and the request is made again; a second 401 stops the run.
+- There are two ways to send the ID and the secret (in the `Authorization` header or in the body), and nothing to set: the header is tried first, and the other way only when the server refuses.
+- When the server refuses, the error is `TOKEN_REFUSED` with its reason; when it cannot be reached for now, it is `NO_TOKEN`, and a schedule tries again as it is set. A row that `sink.file` was about to send then counts as not sent, so nobody has to ask whether it arrived.
+- "Try the connection" always fetches a new token, so it shows whether the secret still works.
+- Only client credentials are supported, an ID that stands for a system. Not supported: a person who signs in on a web page (authorization code), signing with a certificate or JWT, and services that insist on `audience` or `resource`.
+- Tried only with test servers, not with the real Salesforce or Microsoft.
 
 ### Submit Query Content: REST and SOAP
 
@@ -652,6 +701,9 @@ d    = "date at Date"
 note = "string? at Remark"
 ```
 
+- **Several worksheets of one kind**: `sheet = ["Jan", "Feb"]`, or `sheet = "2026-*"`, or `sheet = "*"` (`*` stands for any text; only visible worksheets count). They become one table with one more column, `_source_sheet`, that has the name of the worksheet. The order is that of the list, or of the worksheets in the file, so a rerun gives the same result. Each one must have the columns that are listed, in any order. With `*`, a blank worksheet is left out with a warning.
+- **A table on its side** (the names are in the first column, and each further column is a record): write `header = "left"`. `at` is still the name, and `range = "A2:9"` starts at A2, ends at row 9 and goes on to the last column on the right. `_source_row` is the number of the column. Such a table is read into memory as a whole.
+- A table with months or years as column names is not on its side: read it as usual, then use `transform.unpivot`.
 - If there is no header, write `has_header = false` and use column letters, for example `amt = "decimal(18, 2) at C"`; if no `at` is written, it reads from left to right.
 - Reads the cell value, not the displayed appearance. Numbers are read with 15 significant figures, same as Excel display; for example 0.1+0.2 is 0.3.
 - Bad row: formulas never calculated, error values like `#N/A`, numbers placed in date columns (or vice versa), or too many decimal places. Processing is the same as CSV (`on_parse_error`), and indicates the row number of the worksheet.
@@ -1059,6 +1111,28 @@ after = ["prep"]                                                       # Optiona
 - Rows added between reading and writing may also satisfy the `post_sql` condition. To mark as "processed", please first record this batch in `pre_sql`, then read only this batch.
 - Databases do not have a fixed row order; add `ORDER BY` in `sql` when necessary.
 
+### Parameters in SQL {#sql-parameters}
+
+The same for `sql` of `source.db` and `exec.db`, and for `pre_sql` and `post_sql` everywhere:
+
+```toml
+sql = "SELECT * FROM ${env.dwh_schema}.account WHERE biz_date = $biz_date"
+```
+
+| Written as | For | How |
+| --- | --- | --- |
+| `$biz_date` | A value | Given to the database apart from the SQL, with the type of the parameter |
+| `${param.name}`, `${env.name}`, `${sys.name}` | The name of a schema, table or column, or a part of it, such as `acct_${param.region}` | Becomes text of the SQL, so it can only be a name |
+
+When the schemas of `dev` and `prod` differ, write each once in a file in `params/` and read it with `${env.…}`; see [SETTINGS.md](SETTINGS.md).
+
+- A name can have letters, digits, `_`, `$` and `.` between its parts, such as `dwh.account`; with SQL Server, Oracle and Db2 also `#`. With a space, quote, semicolon or bracket the run stops before it starts, so the value of a parameter cannot change what the SQL does. An empty value stops it too.
+- Capitals are treated as if the name were written in the SQL: without quotes PostgreSQL takes it as small letters, Oracle and Db2 as capitals.
+- For a name where capitals matter, or with spaces or `-`, put the whole `${…}` alone in quotes: `"${env.dwh_schema}".account`. MySQL and MariaDB use `` `…` ``, SQL Server `[…]` or `"…"`.
+- Dates are written as `20261222`; `${param.biz_date:yyyyMM}` asks for another form.
+- `${…}` in a comment is left alone. `${secret.…}` cannot be used.
+- `clearpipe validate` names parameters that are not declared, `${env.…}` that the environment does not have, and values that cannot be a name. Values that are only given when it runs are checked then.
+
 ## sink.db
 
 ```toml
@@ -1067,7 +1141,7 @@ type = "sink.db"
 input = "tr_join"
 connection = "dwh"
 table = "public.fact_txn"
-mode = "merge"                    # insert (default), truncate, replace, merge
+mode = "merge"                    # insert (default), truncate, replace, merge, update
 keys = ["txn_id"]                 # merge can omit this to use the table primary key; replace must include it
 delete_when = "change_type = 'delete'"   # optional, only for merge; matching rows will be deleted from the table
 pre_sql = "CALL public.before_load()"
@@ -1082,6 +1156,10 @@ post_sql = ["ANALYZE public.fact_txn"]
   - Issues that only the database knows will still cause the entire write to roll back: foreign keys, `CHECK`, triggers, existing primary keys for `insert`, and keys deemed identical by the database (e.g., case-insensitive).
   - In the contract, `count(snk)` is the number of written rows, and `count(snk.reject)` is the number of split rows. `max_reject_rate` includes the split rows.
 - Rerunning `insert` will cause duplicate additions; to enable rerun, please use `merge` or `replace`.
+- `mode = "update"` only changes rows that the table already has, and adds none. `keys` follow the same rules as for `merge`: without them the primary key is used, and with them the table needs a unique index on exactly these columns. Only the columns of the input are written, so the input can have just the key and the columns to change:
+  - When the table does not have a row, the run stops by default (`ROWS_NOT_FOUND`), says how many there are and the key of one, and undoes everything, so nothing is changed.
+  - `on_miss = "ignore"` leaves these rows out, updates the others and warns how many were left out. `on_miss` cannot be used with another `mode`.
+  - A row with the same content counts as found. PostgreSQL, MySQL, MariaDB and SQL Server do not write such rows; Oracle and Db2 write the same content again, so an `UPDATE` trigger of the table runs too.
 - `mode = "replace"` deletes the range covered by the input first, then inserts; both must succeed together or both roll back. `keys` defines the range, not the primary key:
   - If one file per day, write `["biz_date"]`; if one file per region is sent, write `["region", "biz_date"]`, otherwise data from other regions will be deleted.
   - The range is determined by the input values, so if there is no data in the input, nothing will be deleted, and a warning will be issued.
@@ -1094,7 +1172,7 @@ post_sql = ["ANALYZE public.fact_txn"]
   - Deletion, merge, `pre_sql`, and `post_sql` are part of the same transaction: delete first, then merge; if any step fails, everything is rolled back.
   - Rows to be deleted are checked only by `keys`; if `keys` contain null values, it will stop (`NULL_KEYS`). If the same key needs to be both deleted and written, it will stop (`DUPLICATE_KEYS`).
   - `count(snk)` includes the rows to be deleted. After execution, it displays the actual number of rows deleted from the table, e.g., `5 rows deleted, COPY + merge`.
-- `table` can use `${param.name}`, such as `public.${param.format}`. The `table` in `source.db` works the same way.
+- `table` can use `${param.name}` and `${env.name}`, such as `${env.dwh_schema}.${param.format}`. The `table` in `source.db` works the same way. For `pre_sql` and `post_sql` see [Parameters in SQL](#sql-parameters).
 
 ## exec.db
 
@@ -1192,7 +1270,7 @@ When setting `source.db` or `sink.db` on the page, "Select from Database" will l
 
 - Only queries the database catalog, does not read any row of data, and does not modify the database. Requires Builder role.
 - Filled types all have `?` (can be null). For non-nullable columns, change to `!`. Add `pii` manually for personal data.
-- Types that cannot be written in `[schema]`, such as `double`, will not be filled, but they will still be read, and the page will list which columns they are.
+- Types that cannot be written in `[schema]`, such as a time without a date, will not be filled, but they will still be read, and the page will list which columns they are.
 - When connecting to your own schema (MySQL is database), do not write the table name because `dev` and `prod` names may differ. For PostgreSQL and SQL Server, the schema must be specified.
 
 MySQL differences:
@@ -1234,4 +1312,4 @@ Db2 differences:
 
 - Please use UTF-8 databases for both Oracle and Db2. Characters that cannot be stored in other character sets may be replaced by the database with different characters without error. Binary columns like `BLOB` or `RAW` must be converted within the SQL first, such as `RAWTOHEX(column)` or `HEX(column)`.
 
-Passwords are read only from environment variables; an error will occur if `password` appears in the configuration file.
+Passwords are read only from environment variables or from those that this machine keeps encrypted (see [SETTINGS.md](SETTINGS.md#where-passwords-are-kept)); an error will occur if `password` appears in the configuration file.
