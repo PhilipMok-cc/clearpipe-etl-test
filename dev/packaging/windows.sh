@@ -61,6 +61,11 @@ fi
 # Anything that Windows does not have itself would be missing on the machine of the user.
 extra="$($tool-objdump -p "$program" | awk '/DLL Name/ {print tolower($3)}' | grep -E '^(lib|vcruntime|msvcp|zlib|ssleay)' || true)"
 if [ -n "$extra" ]; then echo "needs other files: $extra" >&2; exit 1; fi
+# Windows moves the program in memory; an old linker then breaks every variable of a thread, and the program
+# stops before it begins. Rust 1.101 and newer need binutils 2.44 (rust-lang/rust#168322). Wine does not show it.
+if $tool-objdump -p "$program" | grep HIGHLOW > /dev/null; then
+    echo "the program would not start on Windows: use Rust 1.100.1, or binutils 2.44 and newer" >&2; exit 1
+fi
 $tool-windres -J coff -O rc "$program" | grep ICON > /dev/null || { echo "the icon is not in the program" >&2; exit 1; }
 mkdir -p "${1:-$built/packages}"
 out="$(cd "${1:-$built/packages}" && pwd)"
