@@ -34,6 +34,7 @@ jobs:
     env:
       # The usual 1 MB of Microsoft's linker is too little for a debug build; the download, made with another
       # linker, has more. The other systems give 8 MB, too.
+      RUST_MIN_STACK: 8388608
       RUSTFLAGS: ${{ matrix.os == 'windows-2025' && '-C link-arg=/STACK:8388608' || '' }}
     steps:
       # Windows would change the ends of lines, also in test data and in files that become part of the program.
