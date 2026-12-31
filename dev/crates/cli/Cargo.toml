@@ -1,0 +1,37 @@
+[package]
+name = "cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "clearpipe"
+path = "src/main.rs"
+
+[dependencies]
+accounts.workspace = true
+pipemd.workspace = true
+ir.workspace = true
+operators.workspace = true
+connectors.workspace = true
+engine.workspace = true
+scheduler.workspace = true
+service.workspace = true
+devx.workspace = true
+ui.workspace = true
+versions.workspace = true
+clap.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+regex.workspace = true
+toml_edit.workspace = true
+rpassword = "8.0.0"
+tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+ureq.workspace = true

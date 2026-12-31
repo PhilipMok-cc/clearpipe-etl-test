@@ -1,0 +1,5 @@
+log_id,kind,body
+1,json,"{""customer"": {""name"": ""陳大文""}, ""total"": 1250.50}"
+2,json,"{""customer"": null, ""total"": 80}"
+3,xml,"<order id=""A3""><customer><name>Chan &amp; Co</name></customer><total>7.00</total></order>"
+4,json,

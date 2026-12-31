@@ -1,0 +1,2 @@
+# Test data must arrive byte for byte, on Windows too.
+/dev/crates/devx/tests/data/** -text

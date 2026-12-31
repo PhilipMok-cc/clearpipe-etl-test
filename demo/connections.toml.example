@@ -1,0 +1,81 @@
+# Copy as connections.toml for use. Format is [<environment>.<connection_name>].
+# Write common parts for different environments only once: inside [prod] write extends = "dev", then write the differences; see docs/SETTINGS.md.
+# Do not put passwords here: passwords are placed in environment variables, default name is <connection_name>_PASSWORD, e.g., DWH_PASSWORD.
+
+[dev.dwh]
+type = "postgres"
+host = "localhost"
+port = 5432
+database = "dwh"
+user = "etl"
+
+# For MySQL and MariaDB, only change type (default port 3306).
+[dev.crm]
+type = "mysql"
+host = "localhost"
+database = "crm"
+user = "etl"
+
+# SQL Server (default port 1433).
+[dev.sales]
+type = "sqlserver"
+host = "localhost"
+database = "sales"
+user = "etl"
+
+# Oracle (default port 1521). Fill service name in database. No need to install Oracle client.
+[dev.core]
+type = "oracle"
+host = "localhost"
+database = "FREEPDB1"
+user = "etl"
+
+# Db2 (default port 50000). Requires IBM free clidriver, see docs/NODES.md.
+[dev.ledger]
+type = "db2"
+host = "localhost"
+database = "TESTDB"
+user = "etl"
+
+# S3, or compatible services (e.g., MinIO, add endpoint). user is access key id, secret goes in environment variables.
+# If user is not filled, use AWS_* environment variables or the host's own role.
+[dev.landing]
+type = "s3"
+bucket = "landing"
+region = "ap-east-1"
+user = "AKIAEXAMPLE"
+# endpoint = "http://localhost:9000"
+
+# SFTP. host_key is the server fingerprint; if not filled, refers to ~/.ssh/known_hosts.
+[dev.partner]
+type = "sftp"
+host = "sftp.example.com"
+user = "clearpipe"
+host_key = "SHA256:please fill the fingerprint provided by the other party"
+# key_file = "/etc/clearpipe/id_ed25519"
+
+# REST API or SOAP service. auth can be none, bearer, basic (add user), or header (add auth_header).
+[dev.shop]
+type = "http"
+url = "https://api.example.com/v1"
+auth = "bearer"
+
+# Kafka, used by services in services/. Password goes in environment variable BANK_KAFKA_PASSWORD.
+# auth can be scram-sha-512 (default), scram-sha-256, or plain.
+[dev.bank_kafka]
+type = "kafka"
+brokers = "localhost:9092"
+# user = "clearpipe"
+# ca_file = "/etc/ssl/bank-ca.pem"
+# Schema Registry when using Avro for messages. Put the password in environment variable BANK_KAFKA_REGISTRY_PASSWORD.
+# registry = "https://schema.example.internal:8081"
+# registry_user = "clearpipe"
+
+[prod.dwh]
+type = "postgres"
+host = "dwh.example.internal"
+database = "dwh"
+user = "etl"
+password_env = "DWH_PROD_PASSWORD"
+# In addition to local, TLS is used by default. Self-signed certificates can specify ca_file.
+# ca_file = "/etc/ssl/dwh-ca.pem"

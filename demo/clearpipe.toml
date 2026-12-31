@@ -1,0 +1,6 @@
+[defaults]
+timezone = "Asia/Hong_Kong"
+calendar = "daily"
+nullable = false
+unmapped = "drop"
+pii_propagation = true

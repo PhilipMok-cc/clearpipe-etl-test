@@ -1,0 +1,89 @@
+/* A form with settings: of a node, a pipeline, a format or a service. See settings.js. */
+.set-row { display: flex; align-items: center; gap: 5px; }
+.set-row input { flex: 1 1 60px; min-width: 0; }
+.set-row select { flex: 0 1 92px; min-width: 0; }
+.set-row input, .set-row select, .set-form .form-field > select, .set-form .form-field > input {
+  background: #070b14;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 11px;
+  padding: 5px 6px;
+}
+.set-form textarea.set-area { min-height: 62px; }
+textarea.set-sql, .set-form textarea.set-sql { font: 12.5px/1.55 var(--mono, ui-monospace, Menlo, monospace); white-space: pre; overflow: auto; resize: vertical; tab-size: 2; }
+dialog.cp-large { width: min(1200px, calc(100vw - 48px)); max-width: none; }
+.cp-large textarea { width: 100%; height: calc(100vh - 210px); background: #070b14; color: #e6edf7; border: 1px solid #33445f; border-radius: 6px; padding: 12px 14px; font-size: 14px; }
+.set-form .btn-sm { align-self: flex-start; }
+.set-check { display: flex; align-items: center; gap: 7px; font-size: 12px; margin-bottom: 9px; cursor: pointer; }
+.set-check input { margin: 0; }
+.set-input b { flex: 0 0 34px; font-size: 11px; }
+.set-input code { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.set-part { border-top: 1px solid var(--border); padding-top: 8px; margin-top: 10px; }
+.set-part h5 { margin: 0 0 8px; font-size: 12px; overflow-wrap: anywhere; }
+.set-group { border-left: 2px solid var(--violet); padding-left: 9px; margin-bottom: 10px; }
+.set-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.set-chip {
+  background: #070b14;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+.set-chip.on { border-color: var(--accent); color: var(--text); background: #0c2a3d; }
+.set-note { margin-bottom: 9px; line-height: 1.5; }
+
+.set-tables { border: 0; margin: 0 0 12px; padding: 0; min-width: 0; }
+.set-tables legend { font-size: 12px; color: var(--muted); padding: 0; margin-bottom: 4px; }
+.set-tables .set-group { margin: 8px 0; }
+.set-more { margin: 4px 0 12px; }
+.set-more summary { cursor: pointer; color: #8ccaff; font-size: 12px; margin-bottom: 8px; }
+
+/* On pages other than the pipeline page, which has these of its own. */
+.cp-form { --border: #33445f; --text: #e6edf7; --muted: #a9b8ce; --accent: #6cb8f5; --violet: #7c6fd6; max-width: 760px; font-size: 13px; }
+.cp-form h4 { display: none; }
+.cp-form .form-field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 14px; }
+.cp-form .form-field > span, .cp-form legend { font-size: 13px; font-weight: 600; color: var(--text); }
+.cp-form small, .cp-form .muted { color: var(--muted); font-size: 12.5px; }
+.cp-form input:not([type=checkbox]), .cp-form select, .cp-form textarea { background: #070b14; border: 1px solid var(--border) !important; border-radius: 6px !important; color: var(--text); font: 13px/1.5 var(--mono) !important; padding: 7px 9px !important; }
+.cp-form .set-check { font-size: 13px; }
+.cp-form .btn-icon { width: 30px; height: 30px; padding: 0; }
+.cp-form [data-save] { margin-top: 6px; background: #1c5f8d; border-color: #1c5f8d; color: #fff; }
+
+/* The dialog for something new. */
+.cp-ask { width: min(520px, calc(100vw - 32px)); background: #131d30; color: #e6edf7; border: 1px solid #33445f; border-radius: 12px; padding: 20px 22px; font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", var(--cjk), sans-serif; }
+.cp-ask::backdrop { background: #050811b8; }
+.cp-ask h2 { font-size: 18px; margin: 0 0 4px; }
+.cp-ask p { margin: 0 0 14px; color: #a9b8ce; }
+.cp-ask label { display: block; margin-bottom: 14px; font-weight: 600; font-size: 13px; }
+.cp-ask label small { display: block; margin-top: 4px; font-weight: 400; color: #a9b8ce; font-size: 12.5px; }
+.cp-ask input, .cp-ask select { display: block; width: 100%; box-sizing: border-box; margin-top: 5px; background: #070b14; color: #e6edf7; border: 1px solid #33445f; border-radius: 7px; padding: 8px 10px; font: 13.5px var(--mono, monospace); }
+.cp-ask :focus-visible { outline: 2px solid #6cb8f5; outline-offset: 1px; }
+.cp-ask .err { color: #ffb0b0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.cp-ask .err:empty { display: none; }
+.cp-ask .acts { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+.cp-ask button { padding: 8px 16px; border-radius: 8px; border: 1px solid #33445f; background: #18243a; color: #e6edf7; font: inherit; cursor: pointer; }
+.cp-ask button[type=submit] { background: #1c5f8d; border-color: #1c5f8d; font-weight: 600; }
+
+/* The columns of a format. */
+.grid-edit input { width: 100%; min-width: 90px; box-sizing: border-box; background: #070b14; color: var(--ink); border: 1px solid var(--line); border-radius: 5px; padding: 5px 7px; font: 12.5px var(--mono); }
+.page .grid-edit td { padding: 3px 6px 3px 0; }
+.page .grid-edit td:first-child input { min-width: 130px; }
+.file-edit { width: 100%; min-height: 420px; box-sizing: border-box; background: #070b14; color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 12px; font: 13px/1.55 var(--mono); resize: vertical; }
+.cp-acts { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.notes { white-space: pre-wrap; margin-bottom: 14px; padding: 9px 13px; border-radius: 8px; background: #3a2c17; color: #f7c778; }
+.page .err:empty { display: none; }
+.cp-form input[type=checkbox] { flex: none; width: 16px; height: 16px; }
+.cp-form textarea.set-area { min-height: 74px; }
+.page .grid-edit td { border: 0; vertical-align: middle; }
+.grid-edit td button { width: 30px; height: 30px; padding: 0; margin: 0; }
+
+/* The tables of a database. */
+.set-found { max-height: 46vh; min-height: 120px; overflow: auto; margin: 10px 0; }
+.set-found button { display: block; width: 100%; padding: 6px 10px; border: 0; background: none; text-align: start; font: 13px var(--mono, monospace); overflow-wrap: anywhere; }
+.set-found button:hover, .set-found button:focus-visible { background: #1c2a44; }
+.set-found small { color: #a9b8ce; }
+.set-found p { margin: 8px 10px; }

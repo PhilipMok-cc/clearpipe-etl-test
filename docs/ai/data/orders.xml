@@ -1,0 +1,4 @@
+<orders>
+  <order id="A1"><item sku="x"><amt ccy="HKD">1.50</amt></item><item sku="y"><amt ccy="USD">2.00</amt></item></order>
+  <order id="A2"><item sku="x"><amt ccy="HKD">3.25</amt></item></order>
+</orders>

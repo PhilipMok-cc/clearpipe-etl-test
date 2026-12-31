@@ -1,0 +1,12 @@
+# Rust build files
+/dev/target/
+# What the example project writes. Its state/ holds key maps and other data that must be
+# backed up, not versioned.
+/demo/data/out/
+/demo/data/bench/
+/demo/datasets/
+/demo/.clearpipe/
+/demo/state/
+__pycache__/
+.DS_Store
+*.local

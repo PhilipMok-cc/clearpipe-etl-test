@@ -1,0 +1,9 @@
+[package]
+name = "pipemd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+toml_edit.workspace = true
+thiserror.workspace = true

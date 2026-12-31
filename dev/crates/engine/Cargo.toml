@@ -1,0 +1,31 @@
+[package]
+name = "engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+getrandom.workspace = true
+hex.workspace = true
+sha2.workspace = true
+csv.workspace = true
+libc.workspace = true
+libm = "0.2"
+serde.workspace = true
+sysinfo.workspace = true
+pipemd.workspace = true
+ir.workspace = true
+operators.workspace = true
+connectors.workspace = true
+datafusion.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+regex.workspace = true
+fancy-regex.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+

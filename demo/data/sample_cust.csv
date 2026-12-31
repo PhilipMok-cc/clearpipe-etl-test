@@ -1,0 +1,3 @@
+cust_id,cust_tier,risk_flag
+C100,PREMIER,false
+C200,RETAIL,true

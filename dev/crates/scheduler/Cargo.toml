@@ -1,0 +1,28 @@
+[package]
+name = "scheduler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pipemd.workspace = true
+ir.workspace = true
+engine.workspace = true
+versions.workspace = true
+connectors.workspace = true
+libc.workspace = true
+tempfile.workspace = true
+sysinfo.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs"] }
+tokio.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml_edit.workspace = true
+chrono = { workspace = true, features = ["serde"] }
+chrono-tz.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+ureq.workspace = true
+lettre.workspace = true

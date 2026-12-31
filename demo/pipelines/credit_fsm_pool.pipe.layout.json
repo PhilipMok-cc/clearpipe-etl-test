@@ -1,0 +1,32 @@
+{
+  "positions": {
+    "snk_approved": {
+      "x": 930.0,
+      "y": 235.0
+    },
+    "src_apps": {
+      "x": 60.0,
+      "y": 70.0
+    },
+    "snk_review": {
+      "x": 930.0,
+      "y": 400.0
+    },
+    "fsm_credit_pool": {
+      "x": 350.0,
+      "y": 70.0
+    },
+    "snk_decline": {
+      "x": 930.0,
+      "y": 565.0
+    },
+    "tr_route_pool": {
+      "x": 640.0,
+      "y": 235.0
+    },
+    "snk_audit_trace": {
+      "x": 638.0,
+      "y": 70.0
+    }
+  }
+}

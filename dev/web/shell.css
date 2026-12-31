@@ -1,0 +1,124 @@
+/* The frame around every page: see shell.js. */
+.cp-in { --cp-side: 244px; --cp-head: 88px; box-sizing: border-box; padding: var(--cp-head) 0 0 var(--cp-side); }
+.cp-in.cp-narrow { --cp-side: 52px; }
+.cp-gone { height: 0 !important; min-height: 0; padding: 0 !important; border: 0 !important; overflow: hidden !important; visibility: hidden; }
+/* The same character is drawn differently in Chinese and Japanese. */
+:root { --cjk: "PingFang TC", "Noto Sans TC", "Microsoft JhengHei"; }
+:root:lang(ja) { --cjk: "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI"; }
+.cp { position: fixed; z-index: 40; background: #111a2b; color: #e6edf7; font: 13.5px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", var(--cjk), sans-serif; }
+.cp *, .cp { box-sizing: border-box; min-width: 0; }
+.cp svg { flex: none; }
+.cp a { color: inherit; text-decoration: none; }
+/* Not the controls of the page itself, which stand in the bar too. */
+.cp [data-cp] { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: start; }
+.cp :focus-visible { outline: 2px solid #6cb8f5; outline-offset: -2px; }
+
+.cp-side { left: 0; top: 0; bottom: 0; width: var(--cp-side); display: flex; flex-direction: column; border-right: 1px solid #24324a; }
+.cp-top { display: flex; align-items: center; justify-content: space-between; height: 44px; padding: 0 10px 0 14px; flex: none; }
+.cp-top b { font-size: 16px; letter-spacing: -.01em; }
+.cp-top button { width: 32px; height: 32px; display: grid; place-items: center; border-radius: 8px; color: #a9b8ce; }
+.cp-top button:hover { background: #22314c; }
+.cp-modes { display: flex; gap: 2px; margin: 0 10px 8px; padding: 3px; border-radius: 10px; background: #0b1220; flex: none; }
+.cp-modes a { flex: 1; display: flex; align-items: center; justify-content: center; gap: 7px; height: 30px; padding: 0 6px; border-radius: 8px; color: #b4c2d6; font-weight: 500; }
+.cp-modes a:hover { color: #fff; }
+.cp-modes a[aria-current] { background: #1f3f61; color: #fff; }
+.cp-find { display: flex; align-items: center; gap: 8px; height: 32px; margin: 0 10px 6px; padding: 0 10px; border-radius: 8px; border: 1px solid #33445f; background: #0b1220; color: #a9b8ce; flex: none; }
+.cp-find input { flex: 1; width: 100%; padding: 0; border: 0; outline: 0; background: none; color: #e6edf7; font: inherit; }
+.cp-find:focus-within { border-color: #6cb8f5; }
+.cp-list { flex: 1; overflow: auto; padding-bottom: 12px; }
+.cp .cp-gh { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 34px; padding: 4px 14px; font-weight: 600; }
+.cp-gh em { margin-inline-start: auto; font-style: normal; font-weight: 500; color: #a9b8ce; font-variant-numeric: tabular-nums; }
+.cp .cp-gh:hover, .cp .cp-it:hover { background: #1a2740; }
+.cp .cp-it { display: flex; align-items: center; gap: 8px; min-height: 30px; padding: 3px 14px 3px 41px; color: #c6d2e3; }
+.cp-it span, .cp-tab span, .cp-rel span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cp .cp-it[aria-current], .cp .cp-gh[aria-current] { background: #1f3f61; color: #fff; }
+.cp-it i { margin-inline-start: auto; font-style: normal; font-size: 11.5px; padding: 1px 7px; border-radius: 9px; background: #46202a; color: #ffb0b0; }
+.cp-err { margin: 0; padding: 3px 14px 6px 41px; color: #93a4bd; font-size: 12.5px; }
+.cp-err { padding: 8px 14px; color: #ffb0b0; overflow-wrap: anywhere; }
+.cp-foot { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 7px 14px; border-top: 1px solid #24324a; }
+.cp-env { flex: 1 1 auto; min-width: min-content; color: #a9b8ce; font-size: 12.5px; white-space: nowrap; }
+.cp-me { flex: 1 0 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.cp .cp-me button { flex: none; color: #8ccaff; min-height: 24px; }
+.cp-narrow .cp-me { display: none; }
+.cp-lang { background: transparent; color: #a9b8ce; border: 1px solid #33445f; border-radius: 6px; padding: 3px 4px; font: inherit; font-size: 12.5px; }
+.cp-lang option { background: #101a2c; color: #e6edf7; }
+.cp-env:empty { display: none; }
+.cp-env b { color: #e6edf7; }
+
+.cp-narrow .cp-top { padding: 0; justify-content: center; }
+.cp-narrow .cp-top b, .cp-narrow .cp-find, .cp-narrow .cp-it, .cp-narrow .cp-new, .cp-narrow .cp-gh span, .cp-narrow .cp-gh em, .cp-narrow .cp-modes span, .cp-narrow .cp-foot { display: none; }
+.cp-narrow .cp-kind { padding: 0; }
+.cp-narrow .cp-modes { flex-direction: column; margin: 0 6px 8px; }
+.cp-narrow .cp-modes a { flex: none; }
+.cp-narrow .cp .cp-gh, .cp-narrow .cp-side .cp-gh { justify-content: center; padding: 4px 0; min-height: 38px; }
+
+.cp-head { left: var(--cp-side); right: 0; top: 0; border-bottom: 1px solid #24324a; }
+.cp-tabs { display: flex; height: 38px; overflow-x: auto; background: #0e1626; border-bottom: 1px solid #24324a; scrollbar-width: thin; }
+.cp-tab { flex: none; display: flex; align-items: center; max-width: 230px; border-right: 1px solid #24324a; color: #b4c2d6; }
+.cp-tab a { display: flex; align-items: center; gap: 7px; height: 100%; padding: 0 4px 0 12px; }
+.cp .cp-tab button { flex: none; width: 24px; height: 24px; margin-right: 5px; display: grid; place-items: center; border-radius: 6px; color: #93a4bd; }
+.cp .cp-tab button:hover { background: #2a3b58; color: #fff; }
+.cp-tab[aria-current] { background: #111a2b; color: #fff; box-shadow: inset 0 2px #6cb8f5; }
+.cp-tab:only-child button { visibility: hidden; }
+.cp-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding: 7px 14px; min-height: 49px; }
+.cp-about { flex: 1 1 340px; display: flex; flex-wrap: wrap; align-items: center; gap: 5px 14px; }
+.cp-name { display: flex; align-items: center; gap: 8px; font-size: 16px; letter-spacing: -.01em; overflow-wrap: anywhere; }
+.cp-title { color: #a9b8ce; }
+.cp-rel { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.cp-rel small { font-size: 12.5px; color: #a9b8ce; }
+.cp-rel a { display: flex; align-items: center; gap: 5px; max-width: 200px; height: 25px; padding: 0 9px; border-radius: 13px; background: #1c2a44; color: #dcecff; font-size: 12.5px; }
+.cp-rel a:hover { background: #2a3f63; }
+.cp .cp-rel button { height: 25px; padding: 0 9px; border-radius: 13px; border: 1px solid #33445f; color: #b4c2d6; font-size: 12.5px; }
+.cp .cp-rel button:hover { background: #22314c; color: #fff; }
+.cp .cp-go { display: flex; align-items: center; gap: 7px; height: 30px; padding: 0 11px; border-radius: 8px; border: 1px solid #33445f; background: #18243a; font-weight: 500; }
+.cp .cp-go:hover { background: #22314c; }
+.cp-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.cp-tools:empty { display: none; }
+.cp-kind { display: flex; align-items: center; padding-inline-end: 8px; }
+.cp-kind .cp-gh { flex: 1; }
+.cp .cp-new { flex: none; width: 28px; height: 28px; min-height: 0; padding: 0; display: grid; place-items: center; border: 0; border-radius: 7px; background: none; font: 500 19px/1 inherit; font-family: inherit; font-size: 19px; color: #8ccaff; cursor: pointer; }
+.cp .cp-new:hover { background: #22314c; }
+.cp-in.cp-narrow .cp .cp-new { display: none; }
+.cp-lost .cp-tools, .cp-lost .cp-go { display: none; }
+@media (max-width: 700px) { .cp-rel { display: none; } }
+.no-build :is(.set-chips, .seg):not(:has(> :not(.cp-off))) { display: none; }
+#body:empty::after, #body > #about:empty::after, #sum:empty:has(+ #tiles:empty)::after { content: var(--cp-wait); color: #a9b8ce; font-size: 14px; opacity: 0; animation: cp-wait 0s .5s forwards; }
+@keyframes cp-wait { to { opacity: 1; } }
+.cp-off { display: none !important; }
+.cp-missing { position: fixed; inset: var(--cp-head) 0 0 var(--cp-side); z-index: 30; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 24px; background: #0b1220; color: #e6edf7; font: 14.5px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", var(--cjk), sans-serif; text-align: center; }
+.cp-missing b { font-size: 18px; }
+.cp-missing a { color: #8ccaff; }
+
+/* Rename and delete */
+.cp-more { position: relative; }
+.cp-more > button { width: 30px; height: 28px; padding: 0; border: 1px solid #33445f; border-radius: 7px; background: #18243a; color: #e6edf7; cursor: pointer; font-weight: 700; letter-spacing: 1px; }
+.cp-menu { position: absolute; inset-inline-start: 0; top: 33px; z-index: 60; min-width: 150px; padding: 5px; border: 1px solid #33445f; border-radius: 9px; background: #18243a; box-shadow: 0 10px 28px #0009; }
+.cp-menu button, .cp-menu a { display: block; box-sizing: border-box; width: 100%; padding: 7px 11px; border: 0; border-radius: 6px; background: none; color: #e6edf7; font: inherit; font-size: 13.5px; text-align: start; white-space: nowrap; cursor: pointer; }
+.cp-menu button:hover, .cp-menu a:hover, .cp-menu :focus-visible { background: #24395c; }
+.cp-ask .plan { max-height: 46vh; overflow: auto; margin: 0 0 6px; }
+.cp-ask .plan h3 { margin: 14px 0 4px; font: 600 13px var(--mono, monospace); overflow-wrap: anywhere; }
+.cp-ask .plan pre { margin: 0; padding: 7px 10px; border-radius: 7px; background: #070b14; font: 12.5px/1.6 var(--mono, monospace); white-space: pre-wrap; overflow-wrap: anywhere; }
+.cp-ask .plan del { color: #ffb0b0; text-decoration: none; }
+.cp-ask .plan ins { color: #6fe0b6; text-decoration: none; }
+.cp-ask .plan li { margin: 4px 0; }
+.cp-ask .plan a { color: #8ccaff; }
+.cp-ask.wide { width: min(760px, calc(100vw - 32px)); }
+.cp-ask button.bad[type=submit] { background: #9b3040; border-color: #9b3040; }
+.cp .cp-fixed { padding: 3px 10px; border-radius: 7px; background: #3a2c17; color: #f7c778; font-size: 13px; }
+.cp-env a { color: #f7c778; }
+.cp-parts { display: flex; gap: 2px; padding: 3px; border: 1px solid #33445f; border-radius: 9px; }
+.cp-parts a { padding: 4px 12px; border-radius: 7px; color: #b4c2d6; font-size: 13px; font-weight: 600; }
+.cp-parts a:hover { background: #22314c; color: #fff; }
+.cp-parts a[aria-current] { background: #0369a1; color: #fff; }
+.no-build .rel :is(.make, .made, a[href^="/api/baseline/"]), .no-admin .rel :is(.adm, .pick, [data-use]) { display: none; }
+.cp-me a { color: #8ccaff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cp-me a:hover { text-decoration: underline; }
+/* What the server would refuse to this account. */
+.no-operate :is([data-a=start], [data-a=startwith], [data-a=pause], [data-a=resume], [data-a=halt], [data-a=redo], [data-a=fill], [data-a=fillfrom], [data-a=skip], [data-a=release], [data-a=stopjob], [data-a=from], [data-a=accept], [data-a=testalert], [data-a=auto], [data-settle], [data-switch], [data-load]) { display: none !important; }
+.no-build :is(#runPipelineBtn, #runTestBtn, #autoLayoutBtn, .cp-new, .cp-more, .cp-acts, .palette, .preview-mini-btn, [data-a=add], [data-a=addapi], [data-a=addcmd], [data-a=tidy], [data-a=undo], [data-a=new], [data-a=del], [data-ed]) { display: none !important; }
+.no-look .cp-modes, .no-look .cp-rel, .no-look .cp-go { display: none; }
+.no-build .workspace { grid-template-columns: minmax(0, 1fr) 6px var(--right-pane-w) !important; }
+.no-build .workspace.pane-away { grid-template-columns: minmax(0, 1fr) !important; }
+/* After Quit: nothing below it works any more. */
+.cp-end { position: fixed; inset: 0; z-index: 1000; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 24px; background: #0f172a; color: #e6edf7; font-size: 15px; text-align: center; }
+.cp-end b { font-size: 20px; }

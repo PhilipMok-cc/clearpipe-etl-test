@@ -1,0 +1,26 @@
+BEGIN DSRECORD
+   Identifier "JOB_LEGACY_EOD"
+   OLEType "CJobDefn"
+   Name "legacy_hk_eod"
+END DSRECORD
+BEGIN DSRECORD
+   Identifier "V0S1"
+   OLEType "CCustomStage"
+   Name "SrcTxn"
+   StageType "PxSequentialFile"
+   ShortDescription "Mainframe extract note with ~~~~ legacy separator"
+END DSRECORD
+BEGIN DSRECORD
+   Identifier "V0S2"
+   OLEType "CTransformerStage"
+   Name "TrEnrich"
+   StageType "CTransformerStage"
+   ShortDescription "Calls Call DSRoutineNormalize"
+END DSRECORD
+BEGIN DSRECORD
+   Identifier "V0S3"
+   OLEType "CCustomStage"
+   Name "SnkValid"
+   StageType "PxDataSet"
+   ShortDescription "Final EOD dataset"
+END DSRECORD

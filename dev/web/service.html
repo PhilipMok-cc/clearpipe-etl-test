@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ClearPipe</title>
+  <link rel="stylesheet" href="/schedule.css" />
+  <link rel="stylesheet" href="/shell.css" />
+  <link rel="stylesheet" href="/page.css" />
+  <link rel="stylesheet" href="/form.css" />
+  <style>
+    main{grid-template-columns:minmax(0,1fr)}
+    .dim{color:var(--dim);font-size:12.5px}
+    #body{overflow:auto;padding:16px 22px 40px}
+    #body h2{font-size:19px;margin:0 0 4px}
+    #body h3{font-size:14.5px;margin:26px 0 8px}
+    .st{display:inline-flex;align-items:center;gap:7px;font-size:13px}
+    .st::before{content:"";width:9px;height:9px;border-radius:50%;background:#53637f}
+    .st.ready::before{background:var(--ok)}
+    .st.stale::before,.st.part::before,.st.waiting::before,.st.loading::before{background:none;border:2px solid var(--warn)}
+    .st.failed::before,.st.lost::before,.st.stuck::before{background:var(--bad);border-radius:2px}
+    .top{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;margin-bottom:6px}
+    .nums{display:flex;flex-wrap:wrap;gap:10px 34px;margin:16px 0 4px}
+    .nums div{font-size:12.5px;color:var(--dim)}
+    .nums b{display:block;font:600 21px/1.35 var(--mono);color:var(--ink)}
+    #chart{display:block;width:100%;height:120px}
+    table{border-collapse:collapse;font-size:13px}
+    th,td{border-bottom:1px solid var(--line);padding:5px 14px 5px 0;text-align:start;vertical-align:top}
+    th{color:var(--dim);font-weight:600}
+    td code,#body code{font:12px var(--mono)}
+    .wide{overflow-x:auto}
+    pre{background:#070b14;border:1px solid var(--line);border-radius:7px;padding:10px 12px;font:12px/1.55 var(--mono);overflow-x:auto;margin:6px 0}
+    .err{white-space:pre-wrap;overflow-wrap:anywhere;max-width:80ch}
+    .key{display:inline-flex;gap:6px;align-items:center;margin-inline-end:16px;font-size:12.5px;color:var(--dim)}
+    .key i{width:10px;height:10px;border-radius:2px}
+    @media(max-width:760px){body{overflow:auto}main{display:block}}
+    #map{margin-top:26px;padding-top:20px;border-top:1px solid var(--line)}
+    #map:empty{display:none}
+    #map h2{margin:0}
+    #map h3{margin:16px 0 6px}
+    #map h4{margin:8px 0 2px;font-size:13.5px}
+    #map .row{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center}
+    #map .two{display:grid;grid-template-columns:minmax(280px,2fr) minmax(0,3fr);gap:0 34px;align-items:start}
+    #map .save{margin-top:14px}
+    #map textarea{width:100%;background:#070b14;color:var(--ink);border:1px solid var(--line);border-radius:7px;padding:10px 12px;font:12.5px/1.55 var(--mono);resize:vertical}
+    #map select{width:auto;min-width:200px;max-width:100%;padding:4px 8px;font:12.5px var(--mono)}
+    #map td{vertical-align:middle}
+    #map label.rows{display:flex;gap:8px;align-items:center;color:var(--dim);font-size:13px}
+    #map dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 18px;font-size:13px}
+    #map dt{color:var(--dim)}
+    #map dd{margin:0}
+    #map .reply{margin-top:26px;padding-top:20px;border-top:1px solid var(--line)}
+    #map .reply a{color:#7dd3fc}
+    #map .warn{color:var(--warn)}
+    #map .err{color:var(--bad)}
+    @media(max-width:1000px){#map .two{grid-template-columns:minmax(0,1fr)}}
+  </style>
+</head>
+<body>
+  <header>
+    <h1><i>CP</i>ClearPipe</h1>
+    <span class="sp"></span>
+    <span data-keep id="env" class="dim"></span>
+  </header>
+  <main>
+    <section id="body"><div id="about"></div><div id="edit" class="page" style="padding:0;overflow:visible"></div><div id="map"></div><div id="how"></div></section>
+  </main>
+  <div id="toast" role="status"></div>
+  <script src="/lang.js"></script>
+  <script src="/text.js"></script>
+  <script src="/icons.js"></script>
+  <script src="/settings.js"></script>
+  <script src="/source.js"></script>
+  <script src="/shell.js"></script>
+  <script src="/map.js"></script>
+  <script src="/service.js"></script>
+</body>
+</html>

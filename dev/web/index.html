@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ClearPipe</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/shell.css" />
+  <link rel="stylesheet" href="/form.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo" aria-hidden="true">CP</div>
+      <div>
+        <div class="brand-name">ClearPipe</div>
+        <div class="brand-sub" id="pipelineMeta">Loading…</div>
+      </div>
+    </div>
+
+    <div class="toolbar-group">
+      <label class="field-inline">
+        <select id="pipelineSelect" hidden title="Choose a pipeline"></select>
+      </label>
+    </div>
+
+    <div class="toolbar-group" data-keep>
+      <label class="field-inline env-input">
+        <span>env</span>
+        <input id="envInput" type="text" value="dev" />
+      </label>
+      <label class="field-inline compact">
+        <span>biz_date</span>
+        <input id="bizDateInput" type="text" />
+      </label>
+      <button id="piiToggleBtn" class="btn btn-ghost" title="Show where PII goes">PII</button>
+      <button id="autoLayoutBtn" class="btn btn-ghost" title="Lay the steps out again">Auto layout</button>
+      <button id="runTestBtn" class="btn btn-secondary">Tests</button>
+      <button id="runPipelineBtn" class="btn btn-primary">Run</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Palette -->
+    <aside class="palette" id="palette">
+      <div class="panel-header"><span id="paletteTitle"></span><button id="paletteFold" type="button" class="btn-icon"></button></div>
+      <div class="palette-scroll" id="paletteList"></div>
+    </aside>
+
+    <!-- Center Canvas -->
+    <section class="canvas-pane" id="canvasPane">
+      <div class="canvas-hud">
+        <span id="statusPill" class="status-pill ok">Ready</span>
+        <div class="canvas-controls">
+          <button id="zoomOutBtn" class="btn-icon" title="Zoom out">-</button>
+          <span id="zoomLabel" class="zoom-label">100%</span>
+          <button id="zoomInBtn" class="btn-icon" title="Zoom in">+</button>
+          <button id="fitBtn" class="btn-icon" title="Fit graph">Fit</button>
+          <label class="fsm-focus-toggle" title="Fade what is not connected to the chosen step">
+            <input type="checkbox" id="mainFocusToggle" checked />
+            <span>Focus</span>
+          </label>
+          <button id="paneBtn" type="button" class="btn-icon"></button>
+        </div>
+      </div>
+      <div id="parseBanner" class="parse-banner hidden"></div>
+      <p id="canvasHint" class="canvas-hint" hidden>Drop a file here to read it, or choose a step on the left.</p>
+      <div class="canvas-viewport" id="canvasViewport">
+        <div class="canvas-world" id="canvasWorld">
+          <div id="framesLayer"></div>
+          <svg class="edges-svg" id="edgesSvg" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b" />
+              </marker>
+              <marker id="arrow-pii" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 0 L 10 5 L 0 10 z" fill="#f43f5e" />
+              </marker>
+              <marker id="arrow-wire" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 0 L 10 5 L 0 10 z" fill="#38bdf8" />
+              </marker>
+            </defs>
+          </svg>
+          <div id="nodesLayer" class="nodes-layer"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Horizontal Resizer + Right Panel (Edit | Preview MD) -->
+    <div id="rightPaneResizer" class="right-pane-resizer" title="Drag to change the width"></div>
+    <aside class="right-pane" id="rightPane">
+      <div class="right-pane-header">
+        <div class="segmented" role="tablist" aria-label="Right Panel Mode">
+          <button class="seg-btn active" data-rtab="edit">Edit</button>
+          <button class="seg-btn" data-rtab="preview">Preview MD</button>
+        </div>
+        <div class="toolbar-group" style="min-width:0">
+          <span class="file-badge" id="filePathBadge">-</span>
+          <button id="rightPaneExpandBtn" class="btn btn-ghost btn-sm" title="Change the width">Expand</button>
+        </div>
+      </div>
+      <div class="rtab-body active" id="rtab-edit">
+        <div id="inspectorContent" class="inspector-scroll">
+          <div class="empty-state">Click a step on the canvas to see and change it.</div>
+        </div>
+      </div>
+      <div class="rtab-body" id="rtab-preview">
+        <div class="preview-subbar">
+          <span class="muted">Click a step to go to its part. Double-click or press “✎ Edit” to change it</span>
+          <button id="previewEditAllBtn" class="btn btn-ghost btn-sm">✎ Edit all</button>
+        </div>
+        <div id="docPreview" class="doc-preview"></div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Bottom Execution Drawer -->
+  <section class="drawer collapsed" id="drawer">
+    <div id="drawerResizer" class="drawer-resizer" title="Drag to change the height"></div>
+    <div class="drawer-header">
+      <div class="tabbar compact">
+        <button class="dtab-btn active" data-dtab="peek">View Data (Peek)</button>
+        <button class="dtab-btn" data-dtab="tests">Tests &amp; checks</button>
+        <button class="dtab-btn" data-dtab="run">Run &amp; checks</button>
+        <button class="dtab-btn" data-dtab="lint">Lint &amp; PII <span id="lintTabBadge" class="badge badge-warn hidden">0</span></button>
+      </div>
+      <div class="toolbar-group">
+        <button id="drawerMaxBtn" class="btn btn-ghost btn-sm">Enlarge</button>
+        <button id="drawerToggleBtn" class="btn btn-ghost btn-sm">Expand</button>
+      </div>
+    </div>
+    <div class="drawer-body" id="drawerBody">
+      <div class="dtab-content active" id="dtab-peek">
+        <div class="empty-state" data-t>Press <strong>Peek</strong> on a step to see its data. Columns with PII are always masked.</div>
+      </div>
+      <div class="dtab-content" id="dtab-tests">
+      </div>
+      <div class="dtab-content" id="dtab-run">
+        <div class="empty-state" data-t>Press <strong>Run</strong> at the top right to run the pipeline and see its checks.</div>
+      </div>
+      <div class="dtab-content" id="dtab-lint"></div>
+    </div>
+  </section>
+
+  <!-- 3-Column DataStage Transformer Modal -->
+  <div class="modal-backdrop hidden" id="mapperModal">
+    <div class="modal mapper-modal">
+      <div class="modal-header">
+        <div>
+          <h2 id="mapperTitle">Mapper</h2>
+          <small class="muted" data-t>Saved in the table under <code>#### Mapping:</code> in the .pipe.md file</small>
+        </div>
+        <div class="toolbar-group">
+          <button id="mapperAddRowBtn" class="btn btn-secondary btn-sm">+ Add column</button>
+          <button id="mapperSaveBtn" class="btn btn-primary btn-sm">Save mapping</button>
+          <button id="mapperCloseBtn" class="btn btn-ghost btn-sm">Close</button>
+        </div>
+      </div>
+      <div class="mapper-grid">
+        <div class="mapper-col">
+          <div class="mapper-col-title">1. Input columns (click to insert)</div>
+          <div id="mapperUpstream" class="mapper-list"></div>
+        </div>
+        <div class="mapper-col">
+          <div class="mapper-col-title">2. Stage variables</div>
+          <div id="mapperVars" class="mapper-list"></div>
+        </div>
+        <div class="mapper-col wide">
+          <div class="mapper-col-title">
+            <span>3. Output columns</span>
+            <div id="mapperPortTabs" class="port-tabs"></div>
+          </div>
+          <div id="mapperPortMeta" class="port-meta"></div>
+          <div class="mapper-table-wrap">
+            <table class="stm-table">
+              <thead>
+                <tr>
+                  <th style="width:16%">target</th>
+                  <th style="width:16%">type</th>
+                  <th style="width:42%">expr</th>
+                  <th style="width:20%">note</th>
+                  <th style="width:6%"></th>
+                </tr>
+              </thead>
+              <tbody id="mapperTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Dual-View Decision FSM Modal (Flow View <-> Table View) -->
+  <div class="modal-backdrop hidden" id="fsmModal">
+    <div class="modal fsm-modal">
+      <div class="modal-header">
+        <div class="fsm-header-meta">
+          <h2 id="fsmTitle">Decision FSM Editor</h2>
+          <small class="muted" data-t>Click a card to rename it and set its rules on the right. Unlock Table View to change many at once</small>
+        </div>
+        <div class="toolbar-group">
+          <div class="segmented">
+            <button class="seg-btn active" id="fsmTabFlow">Flow View</button>
+            <button class="seg-btn" id="fsmTabTable">Table View</button>
+          </div>
+          <button id="fsmAddStateBtn" class="btn btn-ghost btn-sm">+ State</button>
+          <button id="fsmAddPoolBtn" class="btn btn-ghost btn-sm">+ Pool</button>
+          <button id="fsmAddRuleBtn" class="btn btn-secondary btn-sm">+ Rule</button>
+          <button id="fsmSaveBtn" class="btn btn-primary btn-sm">Save rules</button>
+          <button id="fsmCloseBtn" class="btn btn-ghost btn-sm">Close</button>
+        </div>
+      </div>
+
+      <div class="fsm-flow-wrap" id="fsmFlowView">
+        <div class="fsm-canvas" id="fsmCanvas">
+          <div class="fsm-zoom-hud">
+            <button id="fsmZoomOutBtn" class="btn-icon" title="Zoom out">-</button>
+            <span id="fsmZoomLabel" class="zoom-label">100%</span>
+            <button id="fsmZoomInBtn" class="btn-icon" title="Zoom in">+</button>
+            <button id="fsmFitBtn" class="btn-icon" title="Fit diagram">Fit</button>
+            <span class="fsm-hud-sep"></span>
+            <label class="fsm-focus-toggle" title="Fade what is not connected to the chosen card">
+              <input id="fsmFocusToggle" type="checkbox" checked />
+              <span>Focus</span>
+            </label>
+          </div>
+          <div class="fsm-world" id="fsmWorld">
+            <svg class="fsm-svg" id="fsmSvg" xmlns="http://www.w3.org/2000/svg">
+              <defs>
+                <marker id="fsm-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 0 L 10 5 L 0 10 z" fill="#818cf8" />
+                </marker>
+                <marker id="fsm-arrow-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 0 L 10 5 L 0 10 z" fill="#10b981" />
+                </marker>
+                <marker id="fsm-arrow-review" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 0 L 10 5 L 0 10 z" fill="#f59e0b" />
+                </marker>
+                <marker id="fsm-arrow-decline" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 0 L 10 5 L 0 10 z" fill="#f43f5e" />
+                </marker>
+                <marker id="fsm-arrow-other" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 0 L 10 5 L 0 10 z" fill="#14b8a6" />
+                </marker>
+                <marker id="fsm-arrow-sel" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 0 L 10 5 L 0 10 z" fill="#fbbf24" />
+                </marker>
+                <marker id="fsm-arrow-wire" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 0 L 10 5 L 0 10 z" fill="#38bdf8" />
+                </marker>
+              </defs>
+            </svg>
+            <div id="fsmNodesLayer" class="fsm-nodes-layer"></div>
+          </div>
+        </div>
+        <aside class="fsm-side-panel" id="fsmSidePanel"></aside>
+      </div>
+
+      <div class="fsm-table-wrap hidden" id="fsmTableView">
+        <div class="fsm-ro-banner" id="fsmTableBanner">
+          <span id="fsmTableLockHint"></span>
+          <button id="fsmTableLockBtn" class="btn btn-ghost btn-sm">🔓 Unlock</button>
+        </div>
+        <table class="stm-table fsm-ro-table locked" id="fsmTableEl">
+          <thead>
+            <tr>
+              <th style="width:18%">state</th>
+              <th style="width:40%">when</th>
+              <th style="width:24%">target</th>
+              <th style="width:12%;text-align:right">score_delta</th>
+              <th id="fsmTableDelCol" style="width:6%" class="hidden"></th>
+            </tr>
+          </thead>
+          <tbody id="fsmTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- Add Node Modal -->
+  <div class="modal-backdrop hidden" id="addStageModal">
+    <div class="modal small-modal">
+      <div class="modal-header">
+        <h2 id="addStageTitle"></h2>
+        <button id="addStageCancelBtn" class="btn btn-ghost btn-sm">×</button>
+      </div>
+      <div class="modal-body">
+        <label class="form-field">
+          <span id="addStageIdLabel"></span>
+          <input id="addStageId" type="text" spellcheck="false" autocomplete="off" />
+        </label>
+        <label class="form-field" id="addStageFromBox">
+          <span id="addStageFromLabel"></span>
+          <select id="addStageFrom"></select>
+        </label>
+        <label class="form-field" id="addStageFileBox">
+          <span id="addStageFileLabel"></span>
+          <input id="addStageFile" type="file" accept=".csv,.tsv,.txt,.dat,.gz,.xlsx,.json,.xml,.parquet" />
+        </label>
+        <div class="modal-actions">
+          <button id="addStageConfirmBtn" class="btn btn-primary"></button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Parameters for a run -->
+  <div class="modal-backdrop hidden" id="paramsModal">
+    <form class="modal small-modal" id="paramsForm">
+      <div class="modal-header">
+        <h2>Parameters of this run</h2>
+        <button id="paramsCancelBtn" type="button" class="btn btn-ghost btn-sm">Cancel</button>
+      </div>
+      <div class="modal-body">
+        <div id="paramsFields"></div>
+        <div class="modal-actions">
+          <button type="submit" class="btn btn-primary">Run</button>
+        </div>
+      </div>
+    </form>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/lang.js"></script>
+  <script src="/text.js"></script>
+  <script src="/icons.js"></script>
+  <script src="/shell.js"></script>
+  <script src="/settings.js"></script>
+  <script src="/tests.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

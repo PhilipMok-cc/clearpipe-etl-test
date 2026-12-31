@@ -1,0 +1,18 @@
+[package]
+name = "ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pipemd.workspace = true
+toml_edit.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+fancy-regex.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+sqlparser.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

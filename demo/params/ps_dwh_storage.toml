@@ -1,0 +1,15 @@
+[dev]
+raw_dir = "data"
+out_dir = "data/out"
+max_threads = 4    # thread limit; if not specified, determined by the system based on data volume, CPU, and memory
+timeout_sec = 600
+
+[prod]
+raw_dir = "s3://bank-prod-raw"
+out_dir = "s3://bank-prod-dwh"
+max_threads = 16
+timeout_sec = 3600
+
+[uat]
+extends = "prod"
+raw_dir = "s3://bank-uat-raw"

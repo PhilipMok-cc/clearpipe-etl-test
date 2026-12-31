@@ -1,0 +1,5 @@
+{"batch_date": "20261222",
+ "orders": [
+  {"id": "A1", "customer": {"name": "Chan"}, "items": [{"sku": "x", "amt": 1.50}, {"sku": "y", "amt": 2}]},
+  {"id": "A2", "customer": {"name": "Lee"}, "items": [{"sku": "x", "amt": 3.25}]}
+ ]}

@@ -1,0 +1,7 @@
+col_id,exp_id,lien_rank,rw_saving,maturity_days,efficiency,link_cap,weight
+COL_CASH,L001,1,100,180,0.8000,50000.00,
+COL_CASH,L002,1,50,90,1.0000,,
+COL_PROP,L001,2,20,180,1.0000,,1.0000
+COL_PROP,L002,2,20,90,1.0000,,1.0000
+COL_PROP,L003,2,20,365,1.0000,,1.0000
+COL_SME,L900,1,100,120,1.0000,,

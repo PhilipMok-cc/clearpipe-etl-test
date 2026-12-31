@@ -1,0 +1,84 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/accounts",
+    "crates/pipemd",
+    "crates/ir",
+    "crates/operators",
+    "crates/connectors",
+    "crates/engine",
+    "crates/devx",
+    "crates/scheduler",
+    "crates/service",
+    "crates/versions",
+    "crates/ui",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+# The version that DataFusion uses.
+sqlparser = { version = "0.62.0", features = ["visitor"] }
+datafusion = "55"
+async-trait = "0.1"
+tokio = { version = "1", features = ["full"] }
+toml_edit = "0.25"
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+hashbrown = "0.17"
+thiserror = "2"
+regex = "1"
+fancy-regex = "0.22"
+chrono = "0.4"
+csv = "1"
+csv-core = "0.1"
+libc = "0.2"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+encoding_rs = "0.8"
+flate2 = "1.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
+hex = "0.4"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# Passwords of the accounts; the SFTP client uses the same one.
+argon2 = "0.6"
+getrandom = "0.4"
+tempfile = "3"
+futures = "0.3"
+chrono-tz = "0.10"
+rusqlite = { version = "0.44", features = ["bundled"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+# Built in, so that versions are kept on a machine without git. Nothing of it goes over the network.
+git2 = { version = "0.22", default-features = false, features = ["vendored-libgit2"] }
+lettre = { version = "0.11.26", default-features = false, features = ["smtp-transport", "builder", "hostname", "rustls", "rustls-native-certs", "ring"] }
+
+accounts = { path = "crates/accounts" }
+pipemd = { path = "crates/pipemd" }
+ir = { path = "crates/ir" }
+operators = { path = "crates/operators" }
+connectors = { path = "crates/connectors" }
+engine = { path = "crates/engine" }
+devx = { path = "crates/devx" }
+scheduler = { path = "crates/scheduler" }
+service = { path = "crates/service" }
+versions = { path = "crates/versions" }
+ui = { path = "crates/ui" }
+
+# Keep target/ small: line numbers for our own crates, no debug info for dependencies.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# One file to deploy: leave out the symbol table. Optimising across crates makes the program a
+# third smaller (194 MB to 132 MB on a Mac) and a little faster, for about the same build time.
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1

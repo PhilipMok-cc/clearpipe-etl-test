@@ -1,0 +1,4 @@
+order_id,cust_id,currency,amount
+O1,C1,HKD,100.00
+O2,C1,HKD,20.50
+O3,C2,USD,7.25

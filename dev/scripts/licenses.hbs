@@ -1,0 +1,69 @@
+# Third-party licences
+
+ClearPipe is licensed under Apache-2.0. The program contains the software below. This file is
+written by `dev/scripts/licenses.sh`; do not edit it by hand.
+
+## Libraries in C that are built into the program
+
+These come inside the crates listed further down, which only wrap them. Licences and versions were
+read from the source that each crate carries, on 2026-12-28; check them again when one of these
+crates is updated.
+
+| Library | Version | Licence | Comes in | Used for |
+| --- | --- | --- | --- | --- |
+| libgit2 | 2.0.0 | GPL-2.0-only with linking exception | `libgit2-sys` 0.19.0 | the history of a design |
+| xdiff, inside libgit2 | | LGPL-2.1-or-later | `libgit2-sys` 0.19.0 | comparing versions |
+| PCRE2, inside libgit2 | | BSD-3-Clause | `libgit2-sys` 0.19.0 | |
+| reftable, inside libgit2 | | BSD-3-Clause | `libgit2-sys` 0.19.0 | |
+| llhttp, ntlmclient and SHA-1 collision detection, inside libgit2 | | MIT | `libgit2-sys` 0.19.0 | |
+| librdkafka | 2.16.0 | BSD-2-Clause | `rdkafka-sys` 4.11.1 | Kafka |
+| OpenSSL | 4.1.0 | Apache-2.0 | `openssl-src` 400.1.0 | encryption for Kafka |
+| SQLite | 3.55.0 | public domain | `libsqlite3-sys` 0.41.0 | accounts and the state of schedules |
+| Zstandard | 1.6.0 | BSD-3-Clause | `zstd-sys` 2.2.1 | compression |
+| zlib | 1.4 | Zlib | `libz-sys` 1.1.33 | compression |
+| liblzma (XZ Utils) | 5.8.5 | 0BSD | `liblzma-sys` 0.4.11 | compression |
+| AWS-LC | 5.16.0 | Apache-2.0 or ISC for its own files; parts from BoringSSL and OpenSSL under ISC and Apache-2.0; small parts under MIT and BSD-3-Clause | `aws-lc-sys` 0.48.0 | encryption (TLS) |
+| code from BoringSSL | | Apache-2.0 and ISC | `ring` 0.17.14 | encryption (TLS) |
+
+- libgit2 is under the GNU General Public License, version 2 only, with this exception: "In
+  addition to the permissions in the GNU General Public License, the authors give you unlimited
+  permission to link the compiled version of this library into combinations with other programs,
+  and to distribute those combinations without any restriction coming from the use of this file."
+  Its full text is in `libgit2/COPYING` of the crate `libgit2-sys`; its source is at
+  https://github.com/libgit2/libgit2.
+- xdiff is under the GNU Lesser General Public License, version 2.1 or later, and is linked into
+  the program. That licence asks that whoever receives the program can change this library and
+  link the program again. The source of ClearPipe and of every crate is public, and building it
+  from source does that.
+- librdkafka has small parts of its own under other licences (lz4 and snappy: BSD; cJSON,
+  MurmurHash2 and pycrc: MIT; crc32c, nanopb and tinycthread: zlib; OpenTelemetry definitions:
+  Apache-2.0; FNV-1a and regexp: public domain). They are listed in `librdkafka/LICENSES.txt` of
+  the crate `rdkafka-sys`.
+- Zstandard is offered under BSD-3-Clause or GPL-2.0; it is used under BSD-3-Clause.
+- bzip2 is not in this table: the program uses the crate `libbz2-rs-sys`, written in Rust, which is
+  listed below under the bzip2 licence.
+- The client libraries of Oracle and Db2 are not part of the program; whoever uses these databases
+  installs them.
+
+## Overview
+
+{{#each overview}}
+- {{{name}}} ({{id}}): {{count}}
+{{/each}}
+
+## Licences and the crates under them
+
+{{#each licenses}}
+### {{{name}}}
+
+Used by:
+
+{{#each used_by}}
+- {{crate.name}} {{crate.version}}{{#if crate.repository}} ({{crate.repository}}){{/if}}
+{{/each}}
+
+```text
+{{{text}}}
+```
+
+{{/each}}

@@ -1,0 +1,32 @@
+{
+  "positions": {
+    "snk_allocations": {
+      "x": 640.0,
+      "y": 235.0
+    },
+    "src_pledges": {
+      "x": 60.0,
+      "y": 400.0
+    },
+    "wf_collateral": {
+      "x": 350.0,
+      "y": 235.0
+    },
+    "src_exposures": {
+      "x": 60.0,
+      "y": 235.0
+    },
+    "src_collaterals": {
+      "x": 60.0,
+      "y": 70.0
+    },
+    "snk_unsecured_exp": {
+      "x": 640.0,
+      "y": 400.0
+    },
+    "snk_unused_col": {
+      "x": 640.0,
+      "y": 565.0
+    }
+  }
+}
