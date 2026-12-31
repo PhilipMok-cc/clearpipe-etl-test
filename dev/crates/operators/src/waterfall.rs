@@ -2166,96 +2166,8 @@ fn build_demand_residuals_batch(
     supply_keys: &[Key<'_>],
     cfg: &WaterfallConfig,
 ) -> Result<RecordBatch> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("group_id", DataType::Utf8, false),
-        Field::new(&cfg.demand_key, DataType::Utf8, false),
-        Field::new("orig_amt", DataType::Decimal128(18, cfg.scale), false),
-        Field::new("covered_amt", DataType::Decimal128(18, cfg.scale), false),
-        Field::new("remaining_amt", DataType::Decimal128(18, cfg.scale), false),
-    ]));
-
-    let n = demand_keys.len();
-    let num_groups = group_key_refs.len();
-
-    let mut gid_bytes = 0usize;
-    for g in 0..num_groups {
-        let cnt = d_off[g + 1] - d_off[g];
-        if cnt > 0 {
-            gid_bytes += cnt * (4 + group_key_refs[g].as_str(demand_keys, supply_keys).len());
-        }
-    }
-    let key_bytes: usize = demand_keys.iter().map(|s| s.len()).sum();
-
-    let mut gid_builder = StringBuilder::with_capacity(n, gid_bytes);
-    let mut key_builder = StringBuilder::with_capacity(n, key_bytes);
-    let mut origs: Vec<i128> = Vec::with_capacity(n);
-    let mut covs: Vec<i128> = Vec::with_capacity(n);
-    let mut rems: Vec<i128> = Vec::with_capacity(n);
-
-    let mut gid_buf = String::with_capacity(64);
-    gid_buf.push_str("GRP_");
-    let mut group_pos: Vec<usize> = Vec::with_capacity(16);
-
-    for g in 0..num_groups {
-        let lo = d_off[g];
-        let hi = d_off[g + 1];
-        if lo == hi {
-            continue;
-        }
-        gid_buf.truncate(4);
-        gid_buf.push_str(group_key_refs[g].as_str(demand_keys, supply_keys));
-
-        if hi - lo == 1 {
-            let idx = d_flat_to_global[lo] as usize;
-            let orig = demand_orig[idx];
-            let rem = d_rem_flat[lo];
-            gid_builder.append_value(&gid_buf);
-            key_builder.append_value(&demand_keys[idx]);
-            origs.push(orig);
-            covs.push(orig - rem);
-            rems.push(rem);
-        } else {
-            group_pos.clear();
-            group_pos.extend(lo..hi);
-            group_pos.sort_unstable_by(|&a, &b| {
-                demand_keys[d_flat_to_global[a] as usize]
-                    .cmp(&demand_keys[d_flat_to_global[b] as usize])
-            });
-            for &pos in &group_pos {
-                let idx = d_flat_to_global[pos] as usize;
-                let orig = demand_orig[idx];
-                let rem = d_rem_flat[pos];
-                gid_builder.append_value(&gid_buf);
-                key_builder.append_value(&demand_keys[idx]);
-                origs.push(orig);
-                covs.push(orig - rem);
-                rems.push(rem);
-            }
-        }
-    }
-
-    Ok(RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(gid_builder.finish()),
-            Arc::new(key_builder.finish()),
-            Arc::new(
-                Decimal128Array::from(origs)
-                    .with_precision_and_scale(18, cfg.scale)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?,
-            ),
-            Arc::new(
-                Decimal128Array::from(covs)
-                    .with_precision_and_scale(18, cfg.scale)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?,
-            ),
-            Arc::new(
-                Decimal128Array::from(rems)
-                    .with_precision_and_scale(18, cfg.scale)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?,
-            ),
-        ],
-    )?)
+    let names = (cfg.demand_key.as_str(), "covered_amt");
+    build_residuals_batch(names, demand_keys, demand_orig, d_rem_flat, d_off, d_flat_to_global, group_key_refs, (demand_keys, supply_keys), cfg.scale)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2269,30 +2181,48 @@ fn build_supply_residuals_batch(
     demand_keys: &[Key<'_>],
     cfg: &WaterfallConfig,
 ) -> Result<RecordBatch> {
+    let names = (cfg.supply_key.as_str(), "used_amt");
+    build_residuals_batch(names, supply_keys, supply_orig, s_rem_flat, s_off, s_flat_to_global, group_key_refs, (demand_keys, supply_keys), cfg.scale)
+}
+
+/// What is left of each row of one side, in the order of the groups and of the keys in a group.
+/// `names`: the column of the key, and the one of the amount that was taken.
+#[allow(clippy::too_many_arguments)]
+fn build_residuals_batch(
+    names: (&str, &str),
+    keys: &[Key<'_>],
+    orig_amts: &[i128],
+    rem_flat: &[i128],
+    off: &[usize],
+    flat_to_global: &[u32],
+    group_key_refs: &[GroupKeyRef],
+    (demand_keys, supply_keys): (&[Key<'_>], &[Key<'_>]),
+    scale: i8,
+) -> Result<RecordBatch> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("group_id", DataType::Utf8, false),
-        Field::new(&cfg.supply_key, DataType::Utf8, false),
-        Field::new("orig_amt", DataType::Decimal128(18, cfg.scale), false),
-        Field::new("used_amt", DataType::Decimal128(18, cfg.scale), false),
-        Field::new("remaining_amt", DataType::Decimal128(18, cfg.scale), false),
+        Field::new(names.0, DataType::Utf8, false),
+        Field::new("orig_amt", DataType::Decimal128(18, scale), false),
+        Field::new(names.1, DataType::Decimal128(18, scale), false),
+        Field::new("remaining_amt", DataType::Decimal128(18, scale), false),
     ]));
 
-    let n = supply_keys.len();
+    let n = keys.len();
     let num_groups = group_key_refs.len();
 
     let mut gid_bytes = 0usize;
     for g in 0..num_groups {
-        let cnt = s_off[g + 1] - s_off[g];
+        let cnt = off[g + 1] - off[g];
         if cnt > 0 {
             gid_bytes += cnt * (4 + group_key_refs[g].as_str(demand_keys, supply_keys).len());
         }
     }
-    let key_bytes: usize = supply_keys.iter().map(|s| s.len()).sum();
+    let key_bytes: usize = keys.iter().map(|s| s.len()).sum();
 
     let mut gid_builder = StringBuilder::with_capacity(n, gid_bytes);
     let mut key_builder = StringBuilder::with_capacity(n, key_bytes);
     let mut origs: Vec<i128> = Vec::with_capacity(n);
-    let mut useds: Vec<i128> = Vec::with_capacity(n);
+    let mut taken: Vec<i128> = Vec::with_capacity(n);
     let mut rems: Vec<i128> = Vec::with_capacity(n);
 
     let mut gid_buf = String::with_capacity(64);
@@ -2300,65 +2230,33 @@ fn build_supply_residuals_batch(
     let mut group_pos: Vec<usize> = Vec::with_capacity(16);
 
     for g in 0..num_groups {
-        let lo = s_off[g];
-        let hi = s_off[g + 1];
+        let lo = off[g];
+        let hi = off[g + 1];
         if lo == hi {
             continue;
         }
         gid_buf.truncate(4);
         gid_buf.push_str(group_key_refs[g].as_str(demand_keys, supply_keys));
 
-        if hi - lo == 1 {
-            let idx = s_flat_to_global[lo] as usize;
-            let orig = supply_orig[idx];
-            let rem = s_rem_flat[lo];
+        group_pos.clear();
+        group_pos.extend(lo..hi);
+        if hi - lo > 1 {
+            group_pos.sort_unstable_by(|&a, &b| keys[flat_to_global[a] as usize].cmp(&keys[flat_to_global[b] as usize]));
+        }
+        for &pos in &group_pos {
+            let idx = flat_to_global[pos] as usize;
+            let orig = orig_amts[idx];
+            let rem = rem_flat[pos];
             gid_builder.append_value(&gid_buf);
-            key_builder.append_value(&supply_keys[idx]);
+            key_builder.append_value(&keys[idx]);
             origs.push(orig);
-            useds.push(orig - rem);
+            taken.push(orig - rem);
             rems.push(rem);
-        } else {
-            group_pos.clear();
-            group_pos.extend(lo..hi);
-            group_pos.sort_unstable_by(|&a, &b| {
-                supply_keys[s_flat_to_global[a] as usize]
-                    .cmp(&supply_keys[s_flat_to_global[b] as usize])
-            });
-            for &pos in &group_pos {
-                let idx = s_flat_to_global[pos] as usize;
-                let orig = supply_orig[idx];
-                let rem = s_rem_flat[pos];
-                gid_builder.append_value(&gid_buf);
-                key_builder.append_value(&supply_keys[idx]);
-                origs.push(orig);
-                useds.push(orig - rem);
-                rems.push(rem);
-            }
         }
     }
 
-    Ok(RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(gid_builder.finish()),
-            Arc::new(key_builder.finish()),
-            Arc::new(
-                Decimal128Array::from(origs)
-                    .with_precision_and_scale(18, cfg.scale)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?,
-            ),
-            Arc::new(
-                Decimal128Array::from(useds)
-                    .with_precision_and_scale(18, cfg.scale)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?,
-            ),
-            Arc::new(
-                Decimal128Array::from(rems)
-                    .with_precision_and_scale(18, cfg.scale)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?,
-            ),
-        ],
-    )?)
+    let amounts = |v: Vec<i128>| -> Result<ArrayRef> { Ok(Arc::new(Decimal128Array::from(v).with_precision_and_scale(18, scale).map_err(|e| anyhow::anyhow!("{e}"))?)) };
+    Ok(RecordBatch::try_new(schema, vec![Arc::new(gid_builder.finish()), Arc::new(key_builder.finish()), amounts(origs)?, amounts(taken)?, amounts(rems)?])?)
 }
 
 fn read_string_cell(col: &ArrayRef, row: usize) -> Option<String> {

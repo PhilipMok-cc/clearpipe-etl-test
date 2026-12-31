@@ -80,9 +80,36 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
-# One file to deploy: leave out the symbol table. Optimising across crates makes the program a
-# third smaller (194 MB to 132 MB on a Mac) and a little faster, for about the same build time.
+# One file to deploy: leave out the symbol table. Optimising across crates as one whole ("fat") keeps
+# one copy of what several crates use: 156 MB became 138 MB on a Mac, for a build of ten minutes
+# in place of five. With the sizes below it is 124 MB. The speed of a run is the same.
 [profile.release]
 strip = true
-lto = "thin"
+lto = "fat"
 codegen-units = 1
+
+# These do not work on rows: they read the design and the SQL, and serve pages and commands.
+# Optimised for size they also share one copy of what several of them use. What reads, calculates
+# and writes rows stays as it is: engine, operators, connectors, compare, service, and the libraries.
+[profile.release.package.cli]
+opt-level = "s"
+[profile.release.package.ui]
+opt-level = "s"
+[profile.release.package.devx]
+opt-level = "s"
+[profile.release.package.versions]
+opt-level = "s"
+[profile.release.package.housekeeping]
+opt-level = "s"
+[profile.release.package.accounts]
+opt-level = "s"
+[profile.release.package.pipemd]
+opt-level = "s"
+[profile.release.package.scheduler]
+opt-level = "s"
+[profile.release.package.ir]
+opt-level = "s"
+[profile.release.package.sqlparser]
+opt-level = "s"
+[profile.release.package.clap_builder]
+opt-level = "s"

@@ -179,7 +179,7 @@ pub struct RowBuilder<'a> {
 impl<'a> RowBuilder<'a> {
     pub fn new(schema: &'a [ColumnSpec], file: Option<&'a str>) -> Self {
         let mut fields: Vec<Field> =
-            schema.iter().map(|c| Field::new(&c.name, field_type_to_dt(&c.field_type), c.nullable)).collect();
+            schema.iter().map(|c| Field::new(&c.name, field_type_to_arrow(&c.field_type), c.nullable)).collect();
         if file.is_some() {
             fields.push(Field::new("_source_file", DataType::Utf8, false));
             fields.push(Field::new("_source_row", DataType::Int64, false));
@@ -1124,7 +1124,8 @@ fn parse_long_dec(s: &str, scale: i8) -> Result<i128, ()> {
     Ok(if neg { -val } else { val })
 }
 
-fn field_type_to_dt(ft: &FieldType) -> DataType {
+/// The Arrow type of a column type.
+pub fn field_type_to_arrow(ft: &FieldType) -> DataType {
     match ft {
         FieldType::String => DataType::Utf8,
         FieldType::Int64 => DataType::Int64,

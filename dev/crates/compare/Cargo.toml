@@ -9,7 +9,6 @@ pipemd.workspace = true
 ir.workspace = true
 operators.workspace = true
 engine.workspace = true
-connectors.workspace = true
 chrono = { workspace = true, features = ["serde"] }
 datafusion.workspace = true
 csv.workspace = true

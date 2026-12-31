@@ -18,6 +18,7 @@ case "$file" in
     *windows*) powershell -NoProfile -Command "Expand-Archive -LiteralPath '$(cygpath -w "$file")' -DestinationPath '$(cygpath -w "$work")'"; program="$work/ClearPipe ETL.exe" ;;
     *) echo "what is $file?" >&2; exit 1 ;;
 esac
+echo "download $(wc -c < "$file") bytes, program $(wc -c < "$program") bytes"
 for text in LICENSE NOTICE THIRD_PARTY_LICENSES.md; do
     [ -n "$(find "$work" -name "$text")" ] || { echo "$text is missing" >&2; exit 1; }
 done

@@ -14,8 +14,8 @@ use devx::{
     capture_fixture_markdown, run_lsp_stdio, run_mcp_stdio,
 };
 use engine::{
-    peek_pipeline_stage, run_fsm_vs_longtable_benchmark, run_pipeline_tests,
-    run_pipeline_until, run_synthetic_benchmark, run_waterfall_benchmark, EngineConfig,
+    peek_pipeline_stage, run_pipeline_tests,
+    run_pipeline_until, EngineConfig,
     TestStatus,
 };
 use pipemd::parse_pipe_md;
@@ -366,33 +366,6 @@ enum Commands {
     Service {
         #[command(subcommand)]
         command: service::Command,
-    },
-    /// Speed test: scoring rules (transform.fsm)
-    BenchFsm {
-        /// Rows of test data
-        #[arg(long, default_value_t = 2_000_000, value_name = "ROWS")]
-        rows: usize,
-        /// Memory limit for the data (MB)
-        #[arg(long, default_value_t = 512, value_name = "MB")]
-        mem_mb: usize,
-    },
-    /// Speed test: collateral allocation (transform.waterfall)
-    BenchWaterfall {
-        /// Groups of test data
-        #[arg(long, default_value_t = 200_000, value_name = "GROUPS")]
-        groups: usize,
-    },
-    /// Speed test: read, join, range lookup, split and write
-    Bench {
-        /// Rows of test data
-        #[arg(long, default_value_t = 1_000_000, value_name = "ROWS")]
-        rows: usize,
-        /// Memory limit for the data (MB)
-        #[arg(long, default_value_t = 512, value_name = "MB")]
-        mem_mb: usize,
-        /// Where to put the test data
-        #[arg(long, default_value = "data/bench", value_name = "FOLDER")]
-        dir: PathBuf,
     },
 }
 
@@ -1181,50 +1154,6 @@ async fn start() -> Result<()> {
             if !service::run(&project_root, command).await? {
                 std::process::exit(1);
             }
-        }
-        Commands::BenchFsm { rows, mem_mb } => {
-            println!("=== ClearPipe Decision FSM vs Long-Table Benchmark (rows={rows}, mem_limit={mem_mb} MB) ===");
-            let rep = run_fsm_vs_longtable_benchmark(rows, mem_mb).await?;
-            println!(
-                "  Native DecisionFsmExec : {} ms  ({:.0} rows/sec)",
-                rep.fsm_elapsed_ms, rep.fsm_rows_per_sec
-            );
-            println!(
-                "  Long-Table Unpivot+Lkp : {} ms  ({:.0} rows/sec)",
-                rep.longtable_elapsed_ms, rep.longtable_rows_per_sec
-            );
-            println!("  Speedup                : {:.2}x faster", rep.speedup);
-            let mut pools: Vec<_> = rep.fsm_pools.iter().collect();
-            pools.sort_by_key(|(k, _)| *k);
-            println!("  FSM Pools              : {pools:?}");
-        }
-        Commands::BenchWaterfall { groups } => {
-            println!("=== ClearPipe Multi-Pass Collateral Waterfall Benchmark (groups={groups}) ===");
-            let rep = run_waterfall_benchmark(groups)?;
-            println!(
-                "  Dataset                : {} groups ({} supplies x {} demands x {} pledge links)",
-                rep.groups, rep.supplies, rep.demands, rep.links
-            );
-            println!("  Allocations emitted    : {} rows", rep.alloc_rows);
-            println!("  Elapsed                : {} ms", rep.elapsed_ms);
-            println!(
-                "  Throughput             : {:.0} links/sec  ({:.0} groups/sec)",
-                rep.links_per_sec, rep.groups_per_sec
-            );
-            println!("  Exact Cent Conserved   : {}", rep.conserved);
-        }
-        Commands::Bench { rows, mem_mb, dir } => {
-            println!("=== ClearPipe Phase 1 Benchmark (rows={rows}, mem_limit={mem_mb} MB) ===");
-            let report = run_synthetic_benchmark(&at(dir), rows, mem_mb).await?;
-            println!("  Input Parquet size : {:.2} MB", report.input_mb);
-            println!("  Elapsed            : {} ms", report.elapsed_ms);
-            println!(
-                "  Throughput         : {:.0} rows/sec  ({:.2} MB/sec)",
-                report.rows_per_sec, report.mb_per_sec
-            );
-            println!("  AQE Join Strategy  : {:?}", report.join_strategy);
-            println!("  Valid / Reject     : {} / {}", report.valid_rows, report.reject_rows);
-            println!("  Reconciled         : {}", report.reconciled);
         }
     }
 

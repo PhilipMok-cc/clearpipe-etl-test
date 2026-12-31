@@ -15,7 +15,6 @@ chrono.workspace = true
 encoding_rs.workspace = true
 datafusion.workspace = true
 csv.workspace = true
-futures.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
 regex.workspace = true

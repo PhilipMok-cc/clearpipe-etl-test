@@ -155,18 +155,7 @@ pub(crate) fn output_schema(columns: &[ColumnSpec]) -> SchemaRef {
     Arc::new(Schema::new(columns.iter().map(|c| Field::new(&c.name, data_type(&c.field_type), c.nullable)).collect::<Vec<_>>()))
 }
 
-pub(crate) fn data_type(t: &FieldType) -> DataType {
-    use datafusion::arrow::datatypes::TimeUnit;
-    match t {
-        FieldType::String => DataType::Utf8,
-        FieldType::Int64 => DataType::Int64,
-        FieldType::Boolean => DataType::Boolean,
-        FieldType::Date => DataType::Date32,
-        FieldType::Timestamp => DataType::Timestamp(TimeUnit::Microsecond, None),
-        FieldType::Decimal { precision, scale } => DataType::Decimal128(*precision, *scale),
-        FieldType::Double => DataType::Float64,
-    }
-}
+pub(crate) use crate::convert::field_type_to_arrow as data_type;
 
 /// `file.x` becomes its value, a column of the record itself its plain name, and one of another
 /// record a name with a dot in it.

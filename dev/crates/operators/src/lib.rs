@@ -20,9 +20,7 @@ pub use audit::{
     collect_audit_stats, evaluate_contract, parse_contract, verify_contracts, ContractCheck,
     Contract, ContractMetric, ContractOutcome, ContractTerm, StageAuditStats,
 };
-pub use cardinality::{
-    prepare_build_side, AdaptiveJoinStrategy, BuildPrepResult, Cardinality, ViolationPolicy,
-};
+pub use cardinality::{Cardinality, ViolationPolicy};
 pub use commit::{
     discard_staging, prepare_staging_path, publish_staging_barrier, release_staging,
     staging_folder, sweep_staging, write_signed_audit_bundle, AuditBundleContract,
@@ -168,42 +166,6 @@ mod tests {
         )
         .unwrap();
         assert!(execute_range_lookup(&[main_single], &[bad_ref], &cfg).is_err());
-    }
-
-    #[test]
-    fn cardinality_detects_duplicates_and_take_first() {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("cust_id", DataType::Utf8, false),
-            Field::new("tier", DataType::Utf8, false),
-        ]));
-        let batch = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(StringArray::from(vec!["C1", "C1", "C2"])),
-                Arc::new(StringArray::from(vec!["GOLD", "SILVER", "PLAT"])),
-            ],
-        )
-        .unwrap();
-        assert!(prepare_build_side(
-            &[batch.clone()],
-            &["cust_id".to_string()],
-            Cardinality::ManyToOne,
-            ViolationPolicy::FailJob,
-            1024 * 1024,
-        )
-        .is_err());
-
-        let deduped = prepare_build_side(
-            &[batch],
-            &["cust_id".to_string()],
-            Cardinality::ManyToOne,
-            ViolationPolicy::TakeFirst,
-            1024 * 1024,
-        )
-        .unwrap();
-        assert_eq!(deduped.duplicates_found, 1);
-        assert_eq!(deduped.rows, 2);
-        assert_eq!(deduped.strategy, AdaptiveJoinStrategy::Broadcast);
     }
 
     #[test]

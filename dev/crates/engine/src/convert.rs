@@ -18,18 +18,7 @@ fn epoch_date() -> NaiveDate {
     NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid epoch")
 }
 
-/// Convert ClearPipe `FieldType` to Arrow `DataType`.
-pub fn field_type_to_arrow(ft: &FieldType) -> DataType {
-    match ft {
-        FieldType::String => DataType::Utf8,
-        FieldType::Int64 => DataType::Int64,
-        FieldType::Boolean => DataType::Boolean,
-        FieldType::Date => DataType::Date32,
-        FieldType::Timestamp => DataType::Timestamp(TimeUnit::Microsecond, None),
-        FieldType::Decimal { precision, scale } => DataType::Decimal128(*precision, *scale),
-        FieldType::Double => DataType::Float64,
-    }
-}
+pub use operators::source_reject::field_type_to_arrow;
 
 /// Convert a resolved `ParamValue` into a strongly-typed DataFusion `ScalarValue`.
 pub fn param_to_scalar(param: &ParamValue) -> Result<ScalarValue> {

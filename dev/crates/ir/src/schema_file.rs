@@ -394,10 +394,6 @@ impl<'a> Settings<'a> {
 }
 
 impl SchemaFile {
-    pub fn column_names(&self) -> Vec<String> {
-        self.fields.iter().map(|f| f.name.clone()).collect()
-    }
-
     /// Read the file as fixed-width records.
     pub fn fixed(&self) -> Result<FixedFromSchema, String> {
         let r = Settings::new(&[], &self.record);

@@ -12,7 +12,7 @@ use rusqlite::{params, Connection};
 use scheduler::{state, Project};
 use zip::ZipArchive;
 
-use crate::backup::{check, copy, read_about, About, Outside};
+use crate::backup::{check, copy, read_about, About};
 use crate::plain;
 
 /// Where files lie until all of them are there.
@@ -51,7 +51,7 @@ pub fn restore(file: &Path, to: &Path, home: &Path) -> Result<Restored> {
     let about = read_about(file)?;
     ensure!(!newer(&about.version, env!("CARGO_PKG_VERSION")), "'{}' was made by ClearPipe {}, which is newer than this one ({}); update this one first", file.display(), about.version, env!("CARGO_PKG_VERSION"));
     for name in about.files.keys() {
-        fits(name, &about.outside).with_context(|| format!("'{}' was changed: {name}", file.display()))?;
+        fits(name, &about).with_context(|| format!("'{}' was changed: {name}", file.display()))?;
     }
     check(file, &about)?;
 
@@ -164,8 +164,10 @@ fn newer(made: &str, this: &str) -> bool {
 }
 
 /// A name in a backup only leads to where a backup puts something.
-fn fits(name: &str, outside: &[Outside]) -> Result<()> {
-    let normal = |p: &str| !p.is_empty() && !p.contains('\\') && Path::new(p).components().all(|c| matches!(c, Component::Normal(_))) && p.split('/').all(|x| !x.is_empty() && x != "." && x != "..");
+fn fits(name: &str, about: &About) -> Result<()> {
+    let outside = &about.outside;
+    // On Windows `a/C:/b` would lead to the disk C, and `a:b` to a part of a file that nobody sees.
+    let normal = |p: &str| !p.is_empty() && !p.contains('\\') && !(cfg!(windows) && p.contains(':')) && Path::new(p).components().all(|c| matches!(c, Component::Normal(_))) && p.split('/').all(|x| !x.is_empty() && x != "." && x != "..");
     let good = normal(name)
         && match name.split_once('/') {
             Some(("project", _)) => true,
@@ -175,7 +177,8 @@ fn fits(name: &str, outside: &[Outside]) -> Result<()> {
                 let place = n.parse::<usize>().ok().and_then(|n| outside.get(n));
                 let end = |p: &Path| p.extension().and_then(|e| e.to_str()).is_some_and(|e| DATA.contains(&e));
                 match (place, below) {
-                    (Some(o), None) => o.file,
+                    // The only single file is the record of the schedules, which is checked to be one.
+                    (Some(o), None) => o.file && about.state_file.as_deref() == Some(name),
                     (Some(o), Some(b)) => !o.file && end(Path::new(b)),
                     _ => false,
                 }
@@ -313,14 +316,37 @@ fn due(p: &Project, about: &About) -> Vec<(String, Result<Vec<NaiveDate>, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backup::Outside;
 
     #[test]
     fn a_name_cannot_lead_anywhere_else() {
-        let outside = [Outside { path: "/data/dim".into(), file: false }, Outside { path: "/var/state.db".into(), file: true }];
-        let ok = |n: &str| fits(n, &outside).is_ok();
+        let outside = vec![Outside { path: "/data/dim".into(), file: false }, Outside { path: "/var/state.db".into(), file: true }, Outside { path: "/home/me/.profile".into(), file: true }];
+        let about = About { outside, state_file: Some("outside/1".into()), ..about() };
+        let ok = |n: &str| fits(n, &about).is_ok();
         assert!(ok("project/pipelines/a.pipe.md") && ok("home/accounts.db") && ok("outside/0/active.parquet") && ok("outside/1"));
-        for bad in ["project/../x", "/etc/passwd", "project//x", "project/a\\..\\b", "home/passwords.key", "outside/2/a.parquet", "outside/0/run.sh", "outside/0", "outside/1/a.db", "outside/0/../a.db", "x", "other/a"] {
+        for bad in ["project/../x", "/etc/passwd", "project//x", "project/a\\..\\b", "home/passwords.key", "outside/2", "outside/3", "outside/2/a.parquet", "outside/0/run.sh", "outside/0", "outside/1/a.db", "outside/0/../a.db", "x", "other/a"] {
             assert!(!ok(bad), "{bad}");
+        }
+        assert_eq!(ok("project/C:/Windows/x.dll") || ok("project/a.md:hidden"), !cfg!(windows));
+    }
+
+    fn about() -> About {
+        About {
+            format: 1,
+            version: "0.2.0".into(),
+            made_at: DateTime::parse_from_rfc3339("2026-12-31T07:00:00+08:00").unwrap(),
+            project: "p".into(),
+            id: "1".into(),
+            root: "/p".into(),
+            env: "dev".into(),
+            automatic: false,
+            all: false,
+            outside: Vec::new(),
+            state_file: None,
+            schedules_on: Vec::new(),
+            services_on: Vec::new(),
+            left_out: Vec::new(),
+            files: Default::default(),
         }
     }
 

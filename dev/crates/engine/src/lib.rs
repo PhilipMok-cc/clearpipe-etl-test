@@ -5,7 +5,6 @@ mod key_index;
 mod memory;
 mod moments;
 mod order;
-pub mod bench;
 pub mod convert;
 pub mod dictionary;
 pub mod log;
@@ -21,10 +20,6 @@ pub mod testing;
 mod testing_types;
 pub mod udf;
 
-pub use bench::{
-    run_fsm_vs_longtable_benchmark, run_synthetic_benchmark, run_waterfall_benchmark, BenchReport,
-    FsmBenchReport, WaterfallBenchReport,
-};
 pub use runner::{
     checked_days, checked_runs, Checked, CheckedDay, CheckedRun, NodeTime,
     check_expressions, observed, output_types, resolve_stand_ins, run_records, RunRecord, Used, dataset_days, DatasetDay, DatasetPlaces, find_key, list_key_maps, KeyMapInfo, list_sent, sent_from, settle_sent, SentAs, SentRow, SentTo,
