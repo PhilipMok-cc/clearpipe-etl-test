@@ -46,6 +46,12 @@ for f in flow nodes windows nodes-more waterfall formats subflow; do
   step run "docs/ai/$f.md" -p biz_date=2026-12-22
 done
 
+# The pipeline with its tests in tests.md.
+awk '/^````markdown$/ {on=1; next} /^````$/ {on=0} on' docs/ai/tests.md > pipelines/guide_tests.pipe.md
+for c in validate lint test; do step $c pipelines/guide_tests.pipe.md; done
+grep -qF '3 passed, 0 failed, 0 skipped' <<< "$("$bin" test pipelines/guide_tests.pipe.md 2>&1)" || { echo 'FAIL  the three tests in tests.md did not all run'; exit 1; }
+step run pipelines/guide_tests.pipe.md -p biz_date=2026-12-22
+
 # The two pipelines in datasets.md: one writes the dataset that the other reads.
 awk '/^````markdown$/ {on=1; next} /^````$/ {on=0} on' docs/ai/datasets.md > pipelines/guide_ds_load.pipe.md
 awk '/^`````markdown$/ {on=1; next} /^`````$/ {on=0} on' docs/ai/datasets.md > pipelines/guide_ds_count.pipe.md

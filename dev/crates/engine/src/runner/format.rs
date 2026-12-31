@@ -100,7 +100,16 @@ pub(crate) fn clean_tables(
             let from_other = || {
                 let (record, column) = c.split_once('.')?;
                 let t = inputs.get(record)?;
-                t.rows.first()?[t.headers.iter().position(|h| h.eq_ignore_ascii_case(column))?].clone()
+                let text = t.rows.first()?[t.headers.iter().position(|h| h.eq_ignore_ascii_case(column))?].clone()?;
+                if r.layout.is_some() {
+                    return Some(text);
+                }
+                // As in the file, so it is read here with its pattern, as the reader does it.
+                let (spec, pattern) = version.carried_column(record, column);
+                match pattern {
+                    Some(p) => p.parse(text.trim()).map(|t| if spec.field_type == FieldType::Date { t.date().to_string() } else { t.to_string() }),
+                    None => Some(text),
+                }
             };
             own.unwrap_or_else(from_other).filter(|v| !v.trim().is_empty())
         };

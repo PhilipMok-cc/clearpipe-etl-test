@@ -197,7 +197,7 @@ timeout = "30m"
 
 There are four types of conditions, `file` has two ways to write:
 
-- `{ file = "${env.raw_dir}/a_${param.biz_date}.csv" }`: If a file with the same name plus `.done` exists, it is considered complete; otherwise, if the file has no changes for 30 seconds, it is considered complete. If the upstream transmission pauses, please use `.done`.
+- `{ file = "${env.raw_dir}/a_${param.biz_date}.csv" }`: If a file with the same name plus `.done` exists, it is considered complete; otherwise, if the file has no changes for 30 seconds, it is considered complete. If the upstream transmission pauses, please use `.done`. Write the whole name of the file; `*` cannot be used. A job without a condition does not wait for files: when one is not there, the job fails at once and is not tried again by itself.
 - `{ file = "in/a_${param.biz_date}.csv", connection = "bank" }`: Files are sent to S3 or SFTP. `connection` is the name in `connections.toml`, and `file` is the path there, see below.
 - `{ schedule = "fx" }`: Another schedule has finished for that day. If it is off that day, follow `when_off`: defaults to stop, notify `alert` list, and wait for someone to press "Do not wait, proceed".
 - `{ time = "22:30" }`: If earlier than the start time, treated as the next morning.

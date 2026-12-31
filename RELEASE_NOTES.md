@@ -177,6 +177,20 @@ The four largest: **a data overview, all rows with SQL, a comparison of an old a
 - **Pages open with less to load:** the browser keeps the scripts and only asks whether they changed.
 - **Fixed, for format files that compare with the load before:** a load whose bad rows were left out was kept as the one to
   compare with, so the next day was measured against too small a number. Such a load is not kept any more.
+- **Fixed, on Windows:** a pipeline with `transform.scd2`, with a key map that several pipelines share, or that sends its rows to a
+  service one by one, stopped with "cannot lock … Access is denied". **Version 0.1.0 has this
+  error too.**
+- **Changed: a source with `*` that finds no file fails at once in a schedule.** Until now it was tried once more after a
+  minute, while a missing file with its whole name failed at once. Both now do, on this machine, S3 and SFTP. To wait
+  for a file, write `require = { all = [{ file = "in/a_${param.biz_date}.csv" }] }` in the job, with the whole name of the
+  file and no `*`; it waits for up to 12 hours, or as long as `wait_limit` says.
+- **Changed: a `*` in the name of a local file under `require` is refused.** Such a job waited until `wait_limit` and then
+  failed, even when the file was there. Now `clearpipe schedule check` says so, and the schedule does not start until the
+  whole name is written.
+- **The three commands for speed tests are gone:** `bench`, `bench-fsm` and `bench-waterfall`. No pipeline or schedule uses them.
+- **The program is smaller**, on a Mac about 120 MB.
+- **Fixed, for tests of format files:** a CSV file whose rows take a date from its header line could not be tested, however the
+  date was written. Reading such files was always right.
 - **You can see which version you use**, at the bottom left of the page. When you open a new version while another one still
   runs, a message says so.
 - **Fixed, for schedules on several machines:** a Worker that lost the network between two files of a result could delete
@@ -196,6 +210,7 @@ behave differently; each is explained above:
 - `validate` refuses more: wrong column names, functions that do not exist, values of the wrong type, and parameters
   that are not declared. Such pipelines failed before too, but only when they ran.
 - Names with capital letters in a mapping keep them, so SQL further on needs `"CustomerID"` in double quotes.
+- A schedule does not try again by itself when no file fits a `*`, and does not start when `require` names a local file with a `*`.
 - Outside `dev`, a running service takes a changed design only when somebody chooses it.
 - A pipeline that runs on its own takes the business day before from the calendar of the project.
 - `CEIL` and `FLOOR` of a `decimal` have no decimal places, `PERCENTILE_CONT` keeps those of its input, and `NVL` and
@@ -205,19 +220,31 @@ behave differently; each is explained above:
 
 ## What it is
 
-**One executable file, about 150 to 190 MB, and nothing else to install.** The designer, the scheduler, the engine and
+**One executable file, about 120 to 150 MB, and nothing else to install.** The designer, the scheduler, the engine and
 the API server are all inside. One exception: to connect to Db2, you add IBM's own client.
 
 ## Downloads
 
+Or install it with one line, for your own user and without administrator rights. macOS and Linux:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/PhilipMok-cc/clearpipe-etl/main/install.sh | sh
+```
+
+Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/PhilipMok-cc/clearpipe-etl/main/install.ps1 | iex
+```
+
 | System | File | Tried |
 | --- | --- | --- |
 | macOS, Apple silicon | `clearpipe-etl-0.2.0-macos-arm64.zip` | on one Mac, macOS 27 |
-| Windows 10 and 11, 64-bit | `clearpipe-etl-0.2.0-windows-x64.zip` | with Wine; 0.1.0 also on one Windows computer, 0.2.0 not yet |
-| Linux x64, glibc 2.28 or newer | `clearpipe-etl-0.2.0-linux-x64.tar.gz` | **only in containers of AlmaLinux 8 and Ubuntu 20.04, not on a real server** |
+| Windows 10 and 11, 64-bit | `clearpipe-etl-0.2.0-windows-x64.zip` | most tests and a first start on Windows Server 2025, on a machine of GitHub; the tests of schedules, services and Workers only run on macOS and Linux; 0.1.0 also by hand on one Windows computer |
+| Linux x64, glibc 2.28 or newer | `clearpipe-etl-0.2.0-linux-x64.tar.gz` | the tests and a first start on Ubuntu 24.04, on a machine of GitHub, and in a container of AlmaLinux 8; **not on a server in use** |
 
 Linux means RHEL or AlmaLinux 8, Debian 10, Ubuntu 20.04, or newer; not ARM and not Alpine.
-[How to use it on a server](https://github.com/PhilipMok-cc/clearpipe-etl/blob/main/docs/LINUX.md). For Intel Macs, build it from source. The SHA-256 of each file is beside it.
+[How to use it on a server](https://github.com/PhilipMok-cc/clearpipe-etl/blob/main/docs/LINUX.md). For Intel Macs, build it from source. This page shows the SHA-256 of each file under **Assets**.
 
 The downloads are not signed, so your system warns the first time;
 [how to open them](https://github.com/PhilipMok-cc/clearpipe-etl-demo#the-first-time-you-open-it).

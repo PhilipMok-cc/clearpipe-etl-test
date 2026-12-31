@@ -2624,7 +2624,7 @@ impl<'a> Executor<'a> {
             .collect();
         files.sort();
         if files.is_empty() {
-            bail!("no source files match '{expanded}'");
+            bail!("no source files match '{expanded}'; a schedule only waits for files with 'require', which takes the whole name of a file");
         }
         Ok(files)
     }

@@ -55,6 +55,7 @@ First look at the last few lines of "Caused by", then search for the English wor
 | Error message | Reason | Fix |
 | --- | --- | --- |
 | `source file '…' does not exist` | Incorrect path. Paths within a pipeline start from the project root | Run `ls` on that file in the project root |
+| `no source files match '…'` | No file fits the `*` in `uri`: it has not come yet, or its name or date is different | Look at the names with `ls`. For a schedule that has to wait for the file, write `require`, see [schedule.md](schedule.md) |
 | `as input 'x' of subflow 'y' has no column …` | The connected node is missing a column required by the subflow | Change the node connected to `[inputs]`, or use `transform.map` to add the column first |
 | `…, but the subflow asks for …` | The connected column types are different | Use `transform.map` to convert the type first |
 | `has no column 'x' (header: …)` | Column name and file are different | Use the name listed in `header` |

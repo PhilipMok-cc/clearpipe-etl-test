@@ -36,6 +36,122 @@ Rules:
 6. If the type is not apparent (e.g., all null values), the header can include the type, such as `| amount decimal(18, 2) |`.
 7. To specify parameters, add `[params]` at the end of the configuration section, for example `min_amount = "0.01"`. Nodes using `$biz_date` must specify the date here.
 
+## A complete example
+
+The header of the payment file has the date `20261222`. This is a pipeline that runs, with three kinds of tests. Note how dates and decimals are written.
+
+````markdown
+# Example: large payments
+
+~~~~toml pipeline
+id = "guide_tests"
+[params]
+biz_date = { type = "date", required = true }
+~~~~
+
+~~~~toml node
+id = "src_pay"
+type = "source.file"
+uri = "docs/ai/data/payment_${param.biz_date}.csv"
+format_file = "docs/ai/data/guide_payment.format.md"
+~~~~
+
+~~~~toml node
+id = "tr_fee"
+type = "transform.sql"
+sql = """
+  SELECT pay_id, batch_date, amount,
+         CAST(ROUND_HALF_UP(amount * CAST(0.0125 AS decimal(4, 4)), 2) AS decimal(18, 2)) AS fee,
+         $biz_date - batch_date AS days_late
+  FROM p WHERE amount >= 100
+"""
+[inputs]
+p = "src_pay.detail"
+~~~~
+
+~~~~toml node
+id = "snk_fee"
+type = "sink.file"
+input = "tr_fee"
+uri = "data/out/guide_fee_${param.biz_date}.csv"
+~~~~
+
+## Test of the source file
+
+~~~~toml test
+id = "tc_file"
+target = "src_pay"
+file = "payment_20261222.csv"
+~~~~
+
+#### Input: `tc_file.header`
+
+| batch_date |
+| --- |
+| 20261222 |
+
+#### Input: `tc_file.detail`
+
+| pay_id | amount |
+| --- | ---: |
+| P1 | 100.00 |
+
+#### Expect: `tc_file.detail`
+
+| pay_id | amount | batch_date |
+| --- | ---: | --- |
+| P1 | 100.00 | 2026-12-22 |
+
+## Test of one node
+
+~~~~toml test
+id = "tc_fee"
+target = "tr_fee"
+[params]
+biz_date = "2026-12-24"
+~~~~
+
+#### Input: `tc_fee.p`
+
+| pay_id | amount decimal(18, 2) | batch_date date |
+| --- | ---: | --- |
+| P1 | 100.40 | 2026-12-22 |
+| P2 | 99.99 | 2026-12-22 |
+| P3 | 200.00 | NULL |
+
+#### Expect: `tc_fee.out`
+
+| pay_id | batch_date | amount | fee | days_late |
+| --- | --- | ---: | ---: | ---: |
+| P1 | 2026-12-22 | 100.40 | 1.26 | 2 |
+| P3 | NULL | 200.00 | 2.50 | NULL |
+
+## Test of the whole pipeline
+
+~~~~toml test
+id = "tc_flow"
+type = "flow"
+[params]
+biz_date = "2026-12-22"
+~~~~
+
+#### Input: `tc_flow.src_pay.detail`
+
+| pay_id | amount | batch_date |
+| --- | ---: | --- |
+| P1 | 120.50 | 2026-12-22 |
+
+#### Expect: `tc_flow.snk_fee`
+
+| pay_id | batch_date | amount | fee | days_late |
+| --- | --- | ---: | ---: | ---: |
+| P1 | 2026-12-22 | 120.50 | 1.51 | 0 |
+````
+
+- **Always write a date as `2026-12-22`, with one exception**: for a CSV with `format_file`, `Input` has the text as it is in the file, so the header above has `20261222`. For a fixed-width file, `Input` has the value that was read, so the date is `2026-12-22`. `Expect` always has values.
+- Write all decimal places: `100.40`, `2.50`. In SQL, `ROUND_HALF_UP(…, 2)` rounds but keeps the number of decimal places, which gives `1.260000`, so put `CAST(… AS decimal(18, 2))` around it. Numbers of days and of rows are integers. An empty value is `NULL`.
+- Where the types are not known, write them only in the header of `Input` (`| batch_date date |`), never in `Expect`.
+
 ## Test Custom Functions
 
 `target = "fn:<function_name>"`, the table title is `` #### Cases: `<test id>` ``, and columns are the function parameters plus `expect`. Example: `pipelines/demo_txn_enrich.pipe.md`. Functions are written in a `~~~~toml fn` block; see [formats.md](formats.md) for syntax. They can also be written within the pipeline file for use by the pipeline's `expr` and SQL.

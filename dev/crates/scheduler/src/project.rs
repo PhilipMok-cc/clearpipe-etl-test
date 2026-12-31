@@ -542,7 +542,13 @@ impl Project {
                 }
             }
             for c in &j.conditions {
-                let Some(name) = &c.connection else { continue };
+                let Some(name) = &c.connection else {
+                    // It would wait for a file with a star in its name, and nobody would know why.
+                    if c.kind == "file" && c.value.contains('*') {
+                        add(Some(j), format!("the file to wait for must be the full name of one file, without *: {}", c.value));
+                    }
+                    continue;
+                };
                 if let Err(e) = self.file_server(name) {
                     add(Some(j), format!("{e:#}"));
                 } else if c.value.contains('*') || c.value.ends_with('/') {

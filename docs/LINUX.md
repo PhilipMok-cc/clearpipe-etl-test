@@ -6,16 +6,26 @@ One program for 64-bit Intel and AMD. It needs no desktop and nothing else to in
 | --- | --- |
 | glibc 2.28 and newer: RHEL, AlmaLinux, Rocky 8 and newer; Debian 10 and newer; Ubuntu 20.04 and newer; Amazon Linux 2023 | RHEL and CentOS 7, Amazon Linux 2, Alpine (no glibc), ARM |
 
-Tried in clean containers of AlmaLinux 8 and Ubuntu 20.04, not on a real server.
+Tested on Ubuntu 24.04, on a machine of GitHub, and in a clean container of AlmaLinux 8; not on a server in use.
 
 ## Install
 
+For your own user, with one line, which also compares the SHA-256:
+
 ```bash
-sha256sum -c clearpipe-etl-0.2.0-linux-x64.tar.gz.sha256
+curl -fsSL https://raw.githubusercontent.com/PhilipMok-cc/clearpipe-etl/main/install.sh | sh
+```
+
+Or by hand:
+
+```bash
+sha256sum clearpipe-etl-0.2.0-linux-x64.tar.gz
 tar xzf clearpipe-etl-0.2.0-linux-x64.tar.gz
 cd clearpipe-etl-0.2.0-linux-x64
 ./clearpipe ui
 ```
+
+The first line prints the SHA-256 of the file. Compare it with the one that the [Releases page](https://github.com/PhilipMok-cc/clearpipe-etl/releases) shows for it before you go on.
 
 The first start makes a home folder with a project and says where: `clearpipe` in your own home folder. Root uses `/var/lib/clearpipe`. When that folder is set up, or an administrator lets you write to it, it is the home folder of the machine and everybody uses it. To choose another one, set `CLEARPIPE_HOME` or use `--home`.
 

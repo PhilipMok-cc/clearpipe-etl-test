@@ -363,3 +363,39 @@ fn a_failure_does_not_keep_days_that_do_not_need_it_from_running() {
     let (good, said) = days(t.path(), "backfill", "2026-12-07", "2026-12-18", &[]);
     assert!(!good && written(t.path(), "20261218") && !said.contains("waits for the day before"), "{said}");
 }
+
+/// Every kind of file goes the same way: missing with a star is missing, now, and not tried again.
+/// `days` waits half a minute, and another try would come after a whole one.
+#[test]
+fn a_file_that_is_missing_fails_at_once_with_a_star_too() {
+    let sources = [
+        "uri = \"data/in_${param.biz_date}.csv\"",
+        "uri = \"data/in_*${param.biz_date}.csv\"",
+        "uri = \"data/in_*${param.biz_date}.parquet\"",
+        "uri = \"data/in_*${param.biz_date}.xlsx\"",
+        "uri = \"data/in_*${param.biz_date}.json\"\nrows = \"items\"",
+    ];
+    for source in sources {
+        let t = project(1);
+        fs::write(t.path().join("pipelines/big.pipe.md"), PIPE.replace("uri = \"data/big.csv\"", source).replace("[schema]", if source.contains(".xlsx") || source.contains(".json") { "[columns]" } else { "[schema]" })).unwrap();
+        let (good, said) = days(t.path(), "start", "2026-12-22", "", &[]);
+        assert!(!good && said.contains("Problem in the data") && !said.contains("Tries again"), "{source}: {said}");
+        assert_eq!(said.contains("only waits for files with 'require'"), source.contains('*'), "{source}: {said}");
+    }
+}
+
+#[test]
+fn a_schedule_does_not_wait_for_a_star() {
+    let t = project(1);
+    let f = t.path().join("schedules/s.sched.md");
+    let text = fs::read_to_string(&f).unwrap();
+    let wait = |file: &str| {
+        fs::write(&f, text.replacen("pipeline = \"big.pipe.md\"", &format!("pipeline = \"big.pipe.md\"\nrequire = {{ all = [ {{ file = \"{file}\" }} ] }}\nwait_limit = \"1m\""), 1)).unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_clearpipe")).args(["schedule", "check"]).current_dir(t.path()).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr)
+    };
+    let said = wait("data/in_*.csv");
+    assert!(said.contains("must be the full name of one file, without *: data/in_*.csv"), "{said}");
+    let said = wait("data/in_${param.biz_date}.csv");
+    assert!(!said.contains("full name of one file"), "{said}");
+}

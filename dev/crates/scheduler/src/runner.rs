@@ -459,7 +459,7 @@ pub fn classify(e: &anyhow::Error) -> Class {
     if let Some(class) = database_error(&text) {
         return class;
     }
-    if has(&["does not exist", "has no column '"]) {
+    if has(&["does not exist", "has no column '", "files match '"]) {
         return Class::Data;
     }
     for c in e.chain() {
@@ -688,6 +688,10 @@ mod tests {
         assert_eq!(c("REPLACE_TOO_WIDE: keys"), Class::Config);
         assert_eq!(c("RECONCILIATION_CONTRACT_FAILED [x]: 1 != 2"), Class::Data);
         assert_eq!(c("CSV '/a.csv' has no column 'id' (header: x)"), Class::Data);
+        // A file that is not there is the same with its whole name and with `*`, here and on a server.
+        for t in ["source file 'in/a.csv' does not exist", "no source files match 'in/a*.csv'; a schedule", "reading bank:in/a*.csv: no files match 'in/a*.csv'", "reading bank:in/a.csv: 'in/a.csv' does not exist"] {
+            assert_eq!(c(t), Class::Data, "{t}");
+        }
         assert_eq!(c("Resources exhausted: Failed to allocate"), Class::Resource);
         assert_eq!(c("KEY_TYPE_MISMATCH: 'a'"), Class::Config);
         assert_eq!(c("PARTIAL_PUBLISH: committing connection 'x' failed"), Class::Unsure);

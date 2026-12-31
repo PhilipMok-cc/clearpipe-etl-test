@@ -92,6 +92,8 @@ jobs:
 
   macos:
     name: Mac download
+    # An hour and a half on GitHub's Mac; `NO_MAC=1 push.sh` leaves it out, for a round between two releases.
+    if: ${{ !contains(github.event.head_commit.message, '[no Mac download]') }}
     runs-on: macos-15
     timeout-minutes: 150
     steps:

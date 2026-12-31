@@ -2,6 +2,8 @@
 
 ClearPipe defines data pipelines (`pipelines/*.pipe.md`), schedules (`schedules/*.sched.md`) and services (`services/*.svc.md`) in text files. One program, `clearpipe`, checks and runs them.
 
+To use the program without compiling it: `curl -fsSL https://raw.githubusercontent.com/PhilipMok-cc/clearpipe-etl/main/install.sh | sh`, or on Windows `irm https://raw.githubusercontent.com/PhilipMok-cc/clearpipe-etl/main/install.ps1 | iex`. Then `clearpipe guide` prints the guide for writing pipelines.
+
 ## Folders
 
 | Folder | Content |

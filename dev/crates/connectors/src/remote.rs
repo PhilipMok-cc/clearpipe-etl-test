@@ -190,7 +190,7 @@ impl Remote {
         let mut names: Vec<String> = names.into_iter().filter(|n| wanted(n)).collect();
         names.sort();
         if names.is_empty() {
-            bail!("no files match '{}'", below(folder, &pattern));
+            bail!("no files match '{}'; a schedule only waits for files with 'require', which takes the whole name of a file", below(folder, &pattern));
         }
         // They become names of local files.
         if let Some(n) = names.iter().find(|n| n.contains(['/', '\\', '\0']) || *n == "..") {

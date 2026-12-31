@@ -1,0 +1,34 @@
+# The one-line installation, on real Windows and Linux: it takes the published release, and changes nothing there.
+name: Install
+
+on:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    name: Windows, ${{ matrix.shell }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install, update, refuse and remove
+        run: ${{ matrix.shell }} -NoProfile -ExecutionPolicy Bypass -File .github/try-install.ps1
+
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/try-install.sh

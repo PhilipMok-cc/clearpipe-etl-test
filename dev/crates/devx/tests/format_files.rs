@@ -447,6 +447,19 @@ async fn a_test_gives_raw_rows_and_expects_clean_ones() {
         + &table("Input: `t.detail`", "| id | amt | day |\n|---|---|---|\n| AB1 | 1.50 | 1261225 |")
         + &table("Expect: `t.detail`", "| id | amt | day | account_date |\n|---|---|---|---|\n| AB1 | 1.50 | 2026-12-25 | 2026-12-26 |");
     assert_eq!(tested(&mut j, "file = \"pay_20261226.dat\"", tables).await, "Passed");
+
+    // A CSV file with a header line, whose date goes to the rows: both tables have the text of the file.
+    let format = "~~~~toml format\nname = \"p_{biz_date}.csv\"\nrecord_type = \"column 1\"\n[records.header]\nwhen = \"H\"\n[records.detail]\nwhen = \"D\"\n~~~~\n\n\
+        #### Columns: `header`\n\n| column | type |\n|---|---|\n| kind | skip |\n| day | date(ddMMyyyy)! |\n| at | timestamp(yyyyMMddHHmmss)? |\n\n\
+        #### Columns: `detail`\n\n| column | type | from |\n|---|---|---|\n| kind | skip | |\n| id | string! | |\n| day | date! | header.day |\n| at | timestamp? | header.at |\n";
+    let mut j = pay_job(format, Vec::new());
+    let tables = |day: &str| {
+        table("Input: `t.header`", &format!("| day | at |\n|---|---|\n| {day} | 20261226093000 |"))
+            + &table("Input: `t.detail`", "| id |\n|---|\n| A |")
+            + &table("Expect: `t.detail`", "| id | day | at |\n|---|---|---|\n| A | 2026-12-26 | 2026-12-26 09:30:00 |")
+    };
+    assert_eq!(tested(&mut j, "file = \"p_20261226.csv\"", tables("26122026")).await, "Passed");
+    assert!(tested(&mut j, "file = \"p_20261226.csv\"", tables("20261226")).await.contains("INVALID_DATE:day"));
 }
 
 #[tokio::test]
