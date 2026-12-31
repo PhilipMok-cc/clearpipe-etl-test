@@ -76,7 +76,7 @@ fn the_first_start_makes_the_home_folder_and_the_next_ones_keep_it() {
         std::thread::sleep(Duration::from_millis(50));
     }
     drop(first);
-    for f in ["config.toml", "projects/default/clearpipe.toml", "projects/default/.gitignore", "projects/default/AGENTS.md", "projects/default/calendars/hkg.toml"] {
+    for f in ["config.toml", "projects/default/clearpipe.toml", "projects/default/.gitignore", "projects/default/AGENTS.md", "projects/default/CLAUDE.md", "projects/default/calendars/hkg.toml"] {
         assert!(home.join(f).is_file(), "{f}");
     }
     let project = home.join("projects/default");

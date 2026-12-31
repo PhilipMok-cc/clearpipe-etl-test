@@ -57,9 +57,9 @@ In other cases, running without parameters will still only print the help descri
 
 ## Let an AI assistant work in the project
 
-- A new project has an `AGENTS.md` with the rules and the page to read for each task. The guide is inside the program: `clearpipe guide` reads it without the internet.
+- A new project has an `AGENTS.md` with the rules and the page to read for each task, and a `CLAUDE.md` of one line, `@AGENTS.md`, so that Claude Code reads it by itself. The guide is inside the program: `clearpipe guide` reads it without the internet.
 - Who starts ClearPipe with a double-click has no command `clearpipe`. So each time the pages are opened, `.clearpipe/clearpipe` is written (`clearpipe.cmd` on Windows); it runs every command.
-- Older projects are not changed. Run `clearpipe guide > AGENTS.md` in the project to add it; not when you have an `AGENTS.md` of your own, because that would be overwritten.
+- Older projects are not changed. Run `clearpipe guide > AGENTS.md` in the project to add it; not when you have an `AGENTS.md` of your own, because that would be overwritten. For Claude Code, add a `CLAUDE.md` with the line `@AGENTS.md`; when you have one, add the line to it.
 
 ## Start from a file of your own or a database
 

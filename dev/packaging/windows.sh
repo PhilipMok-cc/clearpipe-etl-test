@@ -55,6 +55,8 @@ RC
 find "$built/$target/release/build" -type d -path '*rdkafka-sys*/out/build' -prune -exec rm -rf {} + 2>/dev/null || true
 cargo rustc --locked --release -p cli --bin clearpipe --target $target -- -C link-arg="$work/icon.o"
 program="$built/$target/release/clearpipe.exe"
+# With lto = "fat" the linker leaves 40 MB of symbols in, whatever Cargo.toml says about strip.
+$tool-strip --strip-all "$program"
 if strings -a "$program" | grep -F -e "$HOME/" -e "$cargo" -e "$PWD" -e "$built" -e "$work" | cut -c1-200 | head -5 | grep .; then
     echo "the program still names folders of this machine" >&2; exit 1
 fi

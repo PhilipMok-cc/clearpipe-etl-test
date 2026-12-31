@@ -21,7 +21,7 @@ The result of this row must use the **calculated result** of the previous row (n
 3. For cumulative totals, you must write `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`.
 4. Input must include all days required for calculation. If you only read today's file, there is no "previous". You can use `acct_*.csv` in the `uri` to read multiple days at once.
 5. Add `ORDER BY` at the end of the query to ensure the output is sorted according to the user's requirements.
-6. If there are multiple currencies for the amount, add the currency column to `PARTITION BY`. The `FS-LINT-004` warning in `lint` is a reminder of this; if you are sure there is only one currency or it is just a number of days, you can ignore it.
+6. If there are multiple currencies for the amount, add the currency column to `PARTITION BY`. The `FS-LINT-004` warning in `lint` is a reminder of this. It does not come when all sources are CSV files without a currency column in their first line, nor for a name that says one currency, such as `amount_hkd`; if you are sure there is only one currency or it is just a number of days, you can ignore it.
 7. Only use `CAST(… AS DECIMAL(18, 2))` for amounts. Days and sequence numbers are integers; do not `CAST`, otherwise they will be written as `1.00`.
 8. The result of `OVER` cannot be used in a `WHERE` clause within the same statement. Use the next node to filter.
 

@@ -30,7 +30,7 @@ const MOST_WAIT: Duration = Duration::from_secs(3600);
 /// The inputs of a dimension that every backup has.
 const NEWEST_INPUTS: usize = 3;
 /// Files next to the design that are not part of it.
-const BESIDE: [&str; 3] = [".gitignore", "AGENTS.md", "README.md"];
+const BESIDE: [&str; 4] = [".gitignore", "AGENTS.md", "CLAUDE.md", "README.md"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct About {

@@ -392,6 +392,48 @@ uri = "out/x.parquet"
         assert!(codes.contains(&"FS-LINT-005"), "missing 005: {diags:?}");
     }
 
+    /// FS-LINT-004 of `data/a_<date>.csv` with these files, declared columns and one step that adds up.
+    fn warns_of_currencies(headers: &[&str], columns: &str, step: &str) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("data")).unwrap();
+        for (i, h) in headers.iter().enumerate() {
+            std::fs::write(dir.path().join(format!("data/a_2026122{i}.csv")), format!("{h}\n")).unwrap();
+        }
+        let md = format!(
+            "~~~~toml pipeline\nid = \"t\"\n~~~~\n\n~~~~toml node\nid = \"src\"\ntype = \"source.file\"\nformat = \"csv\"\nuri = \"data/a_${{param.biz_date}}.csv\"\n[schema]\nk = \"string!\"\n{columns}\n~~~~\n\n\
+             ~~~~toml node\nid = \"cut\"\ntype = \"transform.sql\"\nsql = \"SELECT * FROM s\"\n[inputs]\ns = \"src\"\n~~~~\n\n\
+             ~~~~toml node\nid = \"add\"\n{step}\n~~~~\n\n~~~~toml node\nid = \"snk\"\ntype = \"sink.file\"\ninput = \"add\"\nuri = \"b.csv\"\n~~~~\n"
+        );
+        let defaults = ProjectDefaults { root: dir.path().to_path_buf(), ..ProjectDefaults::default() };
+        let ir = compile_pipeline(&parse_pipe_md(&md).unwrap(), &defaults).unwrap();
+        lint_pipeline(&ir).iter().any(|d| d.code == "FS-LINT-004")
+    }
+
+    #[test]
+    fn adding_up_amounts_warns_unless_no_currency_can_be_mixed() {
+        let sql = |what: &str| format!("type = \"transform.sql\"\nsql = \"SELECT k, SUM({what}) AS total FROM s GROUP BY k\"\n[inputs]\ns = \"cut\"");
+        let agg = |what: &str| format!("type = \"transform.aggregate\"\ninput = \"cut\"\ngroup_by = [\"k\"]\n[results]\ntotal = \"sum({what})\"");
+        let amount = "amount = \"decimal(18, 2)!\"";
+        for step in [sql("amount"), agg("amount")] {
+            assert!(!warns_of_currencies(&["k,amount", "k,amount"], amount, &step), "no file has a currency: {step}");
+            assert!(warns_of_currencies(&[], amount, &step), "no file to look at: {step}");
+            for c in ["currency", "CCY", "txn_ccy", "cur", "\u{8ca8}\u{5e63}"] {
+                assert!(warns_of_currencies(&["k,amount", &format!("k,amount,{c}")], amount, &step), "{c} only in one file: {step}");
+            }
+            assert!(warns_of_currencies(&["k,amount"], &format!("{amount}\ncurrency = \"string?\""), &step), "declared: {step}");
+        }
+        let both = "amount = \"decimal(18, 2)!\"\namount_hkd = \"decimal(18, 2)!\"\ncurrency = \"string!\"";
+        let file = ["k,amount,amount_hkd,currency"];
+        for (what, warns) in [("amount_hkd", false), ("amount", true)] {
+            assert_eq!(warns_of_currencies(&file, both, &sql(what)), warns, "{what}");
+            assert_eq!(warns_of_currencies(&file, both, &agg(what)), warns, "{what}");
+        }
+        assert!(warns_of_currencies(&file, both, &sql("amount_hkd + amount")));
+        // A name that only looks like a currency does not keep the amounts apart.
+        let other = agg("amount").replace("[\"k\"]", "[\"current_state\"]");
+        assert!(warns_of_currencies(&["k,amount,currency,current_state"], &format!("{both}\ncurrent_state = \"string!\""), &other));
+    }
+
     #[test]
     fn pii_lineage_propagates_and_clears_on_mask() {
         let md = r#"~~~~toml pipeline

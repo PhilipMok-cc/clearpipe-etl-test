@@ -282,3 +282,84 @@ fn a_job_can_be_stopped() {
     assert!(!t.path().join("data/out/big_20261222.csv").exists());
     assert_eq!(left_over(t.path()), [String::new(); 0]);
 }
+
+/// Three days that each need the one before; the file of the second is not there.
+fn stopped_halfway() -> tempfile::TempDir {
+    let t = project(1);
+    let root = t.path();
+    fs::write(root.join("pipelines/big.pipe.md"), PIPE.replace("data/big.csv", "data/in_${param.biz_date}.csv")).unwrap();
+    let f = root.join("schedules/s.sched.md");
+    let text = fs::read_to_string(&f).unwrap();
+    fs::write(&f, text.replace("calendar = \"hkg\"", "calendar = \"hkg\"\nprevious = \"required\"")).unwrap();
+    arrives(root, "20261221");
+    arrives(root, "20261223");
+    let (good, said) = days(root, "backfill", "2026-12-21", "2026-12-23", &[]);
+    assert!(!good && said.contains("2026-12-22 did not finish (failed)") && said.contains("2026-12-23 did not finish (waits for the day before)"), "{said}");
+    t
+}
+
+fn arrives(root: &Path, day: &str) {
+    fs::write(root.join(format!("data/in_{day}.csv")), "id,amount\n1,1.00\n").unwrap();
+}
+
+fn written(root: &Path, day: &str) -> bool {
+    root.join(format!("data/out/big_{day}.csv")).is_file()
+}
+
+/// What the command says, and whether it ended well. It may not wait for ever.
+fn days(root: &Path, what: &str, from: &str, to: &str, more: &[&str]) -> (bool, String) {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_clearpipe"));
+    c.args(["schedule", what, "s"]);
+    if what == "backfill" { c.args(["--from", from, "--to", to]) } else { c.args(["--date", from]) };
+    let mut child = c.args(more).current_dir(root).env("TMPDIR", root.join("tmp")).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > end {
+            child.kill().unwrap();
+            panic!("{what} {from} {to} does not end");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
+    (out.status.success(), String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr))
+}
+
+#[test]
+fn a_backfill_after_a_failure_does_the_days_that_waited() {
+    for more in [&[][..], &["--redo"]] {
+        let t = stopped_halfway();
+        // Still broken: says so, and does not end well.
+        let (good, said) = days(t.path(), "backfill", "2026-12-23", "2026-12-23", more);
+        assert!(!good && said.contains("2026-12-22"), "{said}");
+        arrives(t.path(), "20261222");
+        let (good, said) = days(t.path(), "backfill", "2026-12-22", "2026-12-23", &["--redo"]);
+        assert!(good && written(t.path(), "20261222") && written(t.path(), "20261223"), "{said}");
+    }
+}
+
+#[test]
+fn a_day_that_goes_on_takes_the_days_that_waited_for_it_with_it() {
+    let t = stopped_halfway();
+    let (good, said) = days(t.path(), "resume", "2026-12-23", "", &[]);
+    assert!(!good && said.contains("waits for the day before"), "{said}");
+    arrives(t.path(), "20261222");
+    let (good, said) = days(t.path(), "resume", "2026-12-22", "", &[]);
+    assert!(good && written(t.path(), "20261222") && written(t.path(), "20261223"), "{said}");
+    // Nothing is left that looks as if it still ran.
+    let (_, said) = days(t.path(), "status", "2026-12-23", "", &[]);
+    assert!(said.starts_with("S") && said.lines().next().unwrap().ends_with("done"), "{said}");
+}
+
+#[test]
+fn a_failure_does_not_keep_days_that_do_not_need_it_from_running() {
+    let t = stopped_halfway();
+    let f = t.path().join("schedules/s.sched.md");
+    fs::write(&f, fs::read_to_string(&f).unwrap().replace("\nprevious = \"required\"", "")).unwrap();
+    for d in ["20261207", "20261208", "20261209", "20261210", "20261211", "20261214", "20261215", "20261216", "20261217", "20261218"] {
+        if d != "20261210" && d != "20261208" {
+            arrives(t.path(), d);
+        }
+    }
+    let (good, said) = days(t.path(), "backfill", "2026-12-07", "2026-12-18", &[]);
+    assert!(!good && written(t.path(), "20261218") && !said.contains("waits for the day before"), "{said}");
+}

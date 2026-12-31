@@ -1,4 +1,6 @@
 use std::collections::HashSet;
+use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -61,6 +63,85 @@ fn amount_as_double(stage: String, c: &str, t: &FieldType) -> Option<LintDiagnos
     })
 }
 
+/// Does the name say that the column tells the currency?
+fn names_currency(c: &str) -> bool {
+    let c = c.to_lowercase();
+    ["currency", "ccy", "crncy", "\u{5e63}", "\u{5e01}", "\u{901a}\u{8ca8}"].iter().any(|w| c.contains(w)) || c.split('_').any(|w| w == "cur" || w == "curr")
+}
+
+/// An amount whose name says that it is in one currency, such as `amount_hkd`.
+fn in_one_currency(c: &str) -> bool {
+    const CODES: [&str; 23] = [
+        "hkd", "cny", "cnh", "rmb", "mop", "twd", "usd", "eur", "gbp", "jpy", "sgd", "aud", "nzd", "cad", "chf", "krw", "inr", "thb", "myr",
+        "idr", "php", "vnd", "lcy",
+    ];
+    c.to_lowercase().split('_').any(|w| CODES.contains(&w))
+}
+
+/// Does no CSV file that this source reads have a column for the currency? The columns in the pipeline do
+/// not tell: one that is only in the file is left out without a word. `false` when it cannot be seen.
+fn files_without_currency(ir: &PipelineIR, uri: &str) -> bool {
+    /// The newest by name are enough; `lint` also runs while somebody types.
+    const FILES: usize = 20;
+    let (dir, name) = uri.rsplit_once('/').unwrap_or(("", uri));
+    if dir.contains(['$', '*', '?', '[', ':']) || name.contains(['?', '[']) || !name.to_lowercase().ends_with(".csv") {
+        return false;
+    }
+    let mut pattern = String::from("^");
+    let mut rest = name;
+    while let Some(i) = rest.find(['$', '*']) {
+        pattern += &regex::escape(&rest[..i]);
+        pattern += ".*";
+        rest = match (rest[i..].starts_with('*'), rest[i..].find('}')) {
+            (true, _) => &rest[i + 1..],
+            (false, Some(end)) => &rest[i + end + 1..],
+            (false, None) => return false,
+        };
+    }
+    pattern += &regex::escape(rest);
+    pattern += "$";
+    let Ok(pattern) = Regex::new(&pattern) else { return false };
+    let folder = ir.defaults.root.join(dir);
+    let mut found: Vec<_> = fs::read_dir(folder).into_iter().flatten().flatten().filter(|e| pattern.is_match(&e.file_name().to_string_lossy())).collect();
+    found.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
+    found.truncate(FILES);
+    !found.is_empty()
+        && found.iter().all(|e| {
+            let mut line = Vec::new();
+            let read = fs::File::open(e.path()).and_then(|f| BufReader::new(f.take(1 << 16)).read_until(b'\n', &mut line));
+            let whole = read.is_ok() && line.ends_with(b"\n");
+            whole && String::from_utf8(line).is_ok_and(|l| !l.split(|c: char| !c.is_alphanumeric() && c != '_').any(names_currency))
+        })
+}
+
+/// Can the rows of this stage have more than one currency? Only `false` when every source before it is
+/// a CSV file whose header has no currency: then there is nothing to group by either.
+fn may_mix_currencies(ir: &PipelineIR, stage: &str) -> bool {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut open: Vec<&str> = vec![stage];
+    while let Some(id) = open.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(node) = ir.stages.get(id) else { return true };
+        let made = match &node.kind {
+            StageKind::Subflow { .. } => true,
+            StageKind::TransformMap { outputs, .. } => outputs.iter().flat_map(|o| &o.mapping).any(|r| names_currency(&r.target)),
+            StageKind::TransformSql { compiled_sql, .. } => ["currency", "ccy"].iter().any(|w| compiled_sql.to_lowercase().contains(w)),
+            StageKind::SourceCsv { uri, has_header: true, schema, .. } => {
+                schema.iter().any(|c| names_currency(&c.name)) || !files_without_currency(ir, uri)
+            }
+            k if k.is_source() => true,
+            _ => false,
+        };
+        if made {
+            return true;
+        }
+        open.extend(node.kind.inputs().into_iter().map(|(_, r)| r.split('.').next().unwrap_or(r)));
+    }
+    false
+}
+
 /// Run static banking compliance checks across a compiled `PipelineIR`.
 pub fn lint_pipeline(ir: &PipelineIR) -> Vec<LintDiagnostic> {
     let mut diags = Vec::new();
@@ -104,6 +185,9 @@ pub fn lint_pipeline(ir: &PipelineIR) -> Vec<LintDiagnostic> {
     let sum_amt_re = SUM_AMT_RE.get_or_init(|| {
         Regex::new(r"(?i)\bSUM\s*\(\s*[^)]*(?:amount|amt)[^)]*\)").expect("valid sum amt regex")
     });
+
+    static AMT_NAME_RE: OnceLock<Regex> = OnceLock::new();
+    let amt_name_re = AMT_NAME_RE.get_or_init(|| Regex::new(r"(?i)\w*(?:amount|amt)\w*").expect("valid amount name regex"));
 
     static GROUP_BY_CCY_RE: OnceLock<Regex> = OnceLock::new();
     let group_by_ccy_re = GROUP_BY_CCY_RE.get_or_init(|| {
@@ -216,7 +300,8 @@ pub fn lint_pipeline(ir: &PipelineIR) -> Vec<LintDiagnostic> {
                         suggestion: "bind $biz_date parameter instead of wall-clock SQL functions".to_string(),
                     });
                 }
-                if sum_amt_re.is_match(compiled_sql) && !group_by_ccy_re.is_match(compiled_sql) {
+                let sums = sum_amt_re.find_iter(compiled_sql).any(|m| amt_name_re.find_iter(m.as_str()).any(|n| !in_one_currency(n.as_str())));
+                if sums && !group_by_ccy_re.is_match(compiled_sql) && may_mix_currencies(ir, stage_id) {
                     diags.push(LintDiagnostic {
                         code: "FS-LINT-004".to_string(),
                         severity: LintSeverity::Warning,
@@ -316,9 +401,9 @@ pub fn lint_pipeline(ir: &PipelineIR) -> Vec<LintDiagnostic> {
                     words.iter().any(|w| c.contains(w))
                 };
                 let sums_amount = results.iter().any(|r| {
-                    r.function == "sum" && r.column.as_deref().is_some_and(|c| has(c, ["amount", "amt"]))
+                    r.function == "sum" && r.column.as_deref().is_some_and(|c| has(c, ["amount", "amt"]) && !in_one_currency(c))
                 });
-                if sums_amount && !group_by.iter().any(|g| has(g, ["currency", "ccy"])) {
+                if sums_amount && !group_by.iter().any(|g| names_currency(g)) && may_mix_currencies(ir, stage_id) {
                     diags.push(LintDiagnostic {
                         code: "FS-LINT-004".to_string(),
                         severity: LintSeverity::Warning,

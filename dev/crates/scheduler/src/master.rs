@@ -1647,6 +1647,7 @@ impl Scheduler {
     }
 
     /// Queue every business date in a range that is not finished; with `redo`, finished ones too.
+    /// A date that waits in line or runs already is part of the answer, and is not queued twice.
     /// `at` keeps to one kind of start or one time.
     pub fn backfill(
         &self,
@@ -1684,12 +1685,23 @@ impl Scheduler {
                 let one = s.at(&r.slot).context("this run was not found")?;
                 self.check_manual(&one, manual)?;
                 let (one, raw) = self.project().settle(&s, &r.slot, &raw)?;
-                let st = state::latest_batch(c, id, d, &r.slot)?.map(|b| b.status).unwrap_or_default();
-                let busy = ["queued", "running", "paused"].contains(&st.as_str());
-                if busy || (!redo && ["done", "skipped"].contains(&st.as_str())) {
+                let last = state::latest_batch(c, id, d, &r.slot)?;
+                let st = last.as_ref().map(|b| b.status.clone()).unwrap_or_default();
+                if !redo && ["done", "skipped"].contains(&st.as_str()) {
                     continue;
                 }
-                self.insert_batch(c, &one, &raw, d, manual, "Backfill", now)?;
+                if let Some(b) = last.filter(|_| ["queued", "running", "paused"].contains(&st.as_str())) {
+                    if !manual.is_empty() && b.manual != manual {
+                        bail!("{d} is running or in the queue; stop it first");
+                    }
+                    // It has not begun, so corrections made to the schedule since then count.
+                    if st == "queued" && b.def_md != raw && !state::jobs(c, b.id)?.iter().any(|j| j.attempt > 0) {
+                        remove_queued(c, b.id)?;
+                        self.insert_batch(c, &one, &raw, d, &b.manual, &b.started_by, now)?;
+                    }
+                } else {
+                    self.insert_batch(c, &one, &raw, d, manual, "Backfill", now)?;
+                }
                 out.push(r);
             }
             // Say now, not later, that the first date will never get its turn.
@@ -1814,10 +1826,7 @@ impl Scheduler {
                     if state::jobs(c, b.id)?.iter().any(|r| r.attempt > 0) {
                         bail!("the backup jobs have started, so this run cannot be cancelled");
                     }
-                    c.execute("DELETE FROM jobs WHERE batch_id = ?1", [b.id])?;
-                    c.execute("DELETE FROM conditions WHERE batch_id = ?1", [b.id])?;
-                    c.execute("DELETE FROM batches WHERE id = ?1", [b.id])?;
-                    Ok(())
+                    remove_queued(c, b.id)
                 }
                 _ => bail!("this run is not running now"),
             }
@@ -2014,6 +2023,60 @@ impl Scheduler {
         Ok(busy.iter().any(|j| ids.contains(&j.batch_id) && at_work(j)))
     }
 
+    /// Can none of these batches move, because those that are left wait for a date that has stopped?
+    pub fn stuck(&self, ids: &[i64]) -> Result<bool> {
+        let c = self.db();
+        for id in ids {
+            let b = state::batch_by_id(&c, *id)?;
+            if b.status == "running" || (b.status == "queued" && self.may_start(&c, b)?) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Will a batch in the queue get its turn, when nobody does anything?
+    fn may_start(&self, c: &Connection, mut b: Batch) -> Result<bool> {
+        loop {
+            let s = plan(&b)?;
+            // Without the calendar it starts, and then says what is wrong.
+            let Ok(Some((d, slot))) = self.blocked_by(c, &s, b.biz_date) else { return Ok(true) };
+            match state::latest_batch(c, &b.schedule_id, d, &slot)? {
+                Some(p) if p.status == "running" => return Ok(true),
+                Some(p) if p.status == "queued" && p.biz_date <= b.biz_date && p.id != b.id => b = p,
+                _ => return Ok(false),
+            }
+        }
+    }
+
+    /// The runs of the same schedules that go on when these are done: dates that waited for them, and
+    /// those that have begun meanwhile. Who leaves before them would cut them off. One that waits for
+    /// an answer of another system is left out: it goes on without anybody here.
+    pub fn next_in_line(&self, ids: &[i64]) -> Result<Vec<i64>> {
+        let c = self.db();
+        let mut of = HashSet::new();
+        for id in ids {
+            of.insert(state::batch_by_id(&c, *id)?.schedule_id);
+        }
+        let mut out = Vec::new();
+        for status in ["running", "queued"] {
+            for b in state::batches_with(&c, status)? {
+                if ids.contains(&b.id) || !of.contains(&b.schedule_id) {
+                    continue;
+                }
+                let id = b.id;
+                let goes_on = match status {
+                    "running" => !state::jobs(&c, id)?.iter().any(|j| j.status == "run" && !at_work(j)),
+                    _ => self.may_start(&c, b)?,
+                };
+                if goes_on {
+                    out.push(id);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Is anything still able to move among these batches?
     pub fn active(&self, ids: &[i64]) -> Result<bool> {
         let db = self.db();
@@ -2024,6 +2087,14 @@ impl Scheduler {
         }
         Ok(false)
     }
+}
+
+/// Take a run out of the line that has not begun.
+fn remove_queued(c: &Connection, id: i64) -> Result<()> {
+    c.execute("DELETE FROM jobs WHERE batch_id = ?1", [id])?;
+    c.execute("DELETE FROM conditions WHERE batch_id = ?1", [id])?;
+    c.execute("DELETE FROM batches WHERE id = ?1", [id])?;
+    Ok(())
 }
 
 /// The number of jobs on each machine.

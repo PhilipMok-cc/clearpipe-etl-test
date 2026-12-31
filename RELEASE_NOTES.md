@@ -102,6 +102,8 @@ The four largest: **a data overview, all rows with SQL, a comparison of an old a
   `clearpipe --help` says so. The MCP server offers it as well.
 - **A new project has an `AGENTS.md`**, so that an assistant knows the rules and what to read. For an older project, run
   `clearpipe guide > AGENTS.md` in its folder.
+  A new project also has a `CLAUDE.md` of one line, so that Claude Code reads the rules by itself; an existing project gets
+  it when you make one with the line `@AGENTS.md`.
 - **An assistant finds the program**, also when you only open it with a double-click: `.clearpipe/clearpipe` in the
   project runs every command.
 
@@ -158,6 +160,11 @@ The four largest: **a data overview, all rows with SQL, a comparison of an old a
   into a `double` column of a database.
   `PERCENTILE_CONT` of a `decimal` keeps the decimal places of its input and cuts off the rest without rounding: between
   16.52 and 16.53 it gives `16.52`. For the full value, use `PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY TO_FLOAT(amount))`.
+- **Fixed: a backfill could leave out days and still say that it succeeded. Version 0.1.0 has this error too.** It concerns
+  schedules with `previous = "required"` that are run by command, without an open ClearPipe. When a day failed, the days
+  after it stayed in the queue, and the next backfill passed over them. Now it does them, and so does `resume` of the day
+  that failed. To find days that were left out, look for "in the queue" in the calendar of the schedule or with
+  `clearpipe schedule status`; opening ClearPipe, or a backfill with this version, does them.
 - **Fixed: one run with a wrong year could delete the history of a dataset. Version 0.1.0 has this error too.** It only
   concerns datasets with `keep` set. The days to delete were counted back from the newest day, so a run for 2099 made all
   earlier days too old. A day in the future does not count as the newest any more.

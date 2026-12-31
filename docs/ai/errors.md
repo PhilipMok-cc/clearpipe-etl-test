@@ -150,6 +150,7 @@ First look at the last few lines of "Caused by", then search for the English wor
 | `SQL error: …` | Check the reason after the colon. `table '…' not found` is mostly due to the Input name being different from the left side of `[inputs]` | Check the `[inputs]` of that `target` node and correct the Input in the SQL |
 | `row 1 mismatch` even though values are the same | Different decimal places | For amounts, write `5.00`, do not write `5` |
 | `column count mismatch (exact mode)` | Expect does not list all columns | Complete the columns, or add `match_mode = "subset"` |
+| `is not a date for this table` | A date in a table of a test is written as in the file | Always write `2026-12-22`, also when the file has `20261222` |
 | `invalid date parameter '${sys.…}'` | Test did not provide a date | Write `biz_date = "2026-12-22"` in the test `[params]` |
 | `say which file the rows are from` | Test format file has no filename | Add `file = "…"` in the test |
 | `row 2 of the input is a bad row: …` | Input has a bad row | If it is supposed to be bad, add Expect `reject`; otherwise, change to `clean` or `type` |

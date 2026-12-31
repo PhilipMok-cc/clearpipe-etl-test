@@ -4875,6 +4875,7 @@
   "{0} is not supported": "{0} はサポートされていません",
   "{0} is outside the dates of Excel (1900-03-01 to 9999-12-31)": "{0} は Excel の日付範囲 (1900-03-01 から 9999-12-31) 外です",
   "{0} is outside the range of {1}": "{0} は {1} の範囲外です",
+  "'{0}' is not a date for this table; write it like {1}": "'{0}' はこの表の日付として使えません。{1} のように書いてください",
   "{0} is running or in the queue": "{0} は実行中またはキューに入っています",
   "{0} is running or in the queue; stop it first": "{0} が実行中またはキューに入っています。先に停止してください",
   "{0} is there more than once, so it is not a single value": "{0} が複数あるため、単一の値ではありません",

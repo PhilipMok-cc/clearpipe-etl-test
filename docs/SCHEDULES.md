@@ -106,7 +106,7 @@ clearpipe schedule start demo_fix --date 2026-12-22
 
 - **Whoever starts it says the business date** (`--date`; on the page, the chosen day). It is never worked out from the time of day. The days to choose from are those of any schedule, by the calendar and `days`; not holidays, and not days to come.
 - A day that nobody started is not a missed run: the calendar does not mark it and nobody gets a message.
-- A backfill is possible and takes the days in their order.
+- A backfill is possible and takes the days in their order. Days that wait in the queue or run already are not started twice, and the backfill only succeeds when they are done.
 - `previous = "required"` only waits for an earlier day **that was started and is not done**, not for days that nobody started.
 - It cannot have a `deadline`, and automatic start cannot be switched on (`schedule enable`).
 - For fixed times and another kind of run by hand in one schedule, write two `when` blocks, one of them with `start = "manual"`, and start that one with `--at <id>`.

@@ -4875,6 +4875,7 @@
   "{0} is not supported": "{0} 不受支援",
   "{0} is outside the dates of Excel (1900-03-01 to 9999-12-31)": "{0} 超出 Excel 的日期範圍 (1900-03-01 至 9999-12-31)",
   "{0} is outside the range of {1}": "{0} 超出 {1} 的範圍",
+  "'{0}' is not a date for this table; write it like {1}": "'{0}' 不是這個表格可用的日期；請寫成 {1} 這個樣子",
   "{0} is running or in the queue": "{0} 正在執行或排隊",
   "{0} is running or in the queue; stop it first": "{0} 正在執行或排隊，先停下它",
   "{0} is there more than once, so it is not a single value": "{0} 出現多過一次，不是單一的值",

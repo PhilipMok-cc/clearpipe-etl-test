@@ -261,8 +261,8 @@ pub fn run(root: &Path, command: Command) -> Result<bool> {
         Command::Backfill { id, from, to, at, params, redo } => {
             let runs = s.backfill(&id, from, to, at.as_deref(), &pairs(&params)?, redo)?;
             println!("{} runs to backfill", runs.len());
-            let ids: Result<Vec<i64>> = runs.iter().map(|r| batch(&s, &id, r.date, Some(&r.slot.key()))).collect();
-            return follow(&s, &ids?, seen);
+            let ids: Vec<i64> = runs.iter().map(|r| batch(&s, &id, r.date, Some(&r.slot.key()))).collect::<Result<_>>()?;
+            return follow(&s, &ids, seen);
         }
         Command::Resume { id, date, at, from_job } => {
             // Jobs of a program that is gone are settled first, or they would look as if they still ran.
@@ -371,6 +371,7 @@ fn settings(s: &Scheduler, d: &Schedule) {
 /// Run the batches here, or watch them when another process is already the master. Log lines up
 /// to `seen` were there before this command and are not shown again.
 fn follow(s: &Scheduler, ids: &[i64], seen: i64) -> Result<bool> {
+    let mut ids = ids.to_vec();
     // The jobs that are scripts run in this program.
     service::reserve::follow(s.project().root.clone(), String::new(), false);
     let mut mine = s.take_over()?;
@@ -399,11 +400,20 @@ fn follow(s: &Scheduler, ids: &[i64], seen: i64) -> Result<bool> {
             }
             shown[i] = log.first().map_or(shown[i], |e| e.id.max(shown[i]));
         }
-        if !s.working(ids)? && (!s.active(ids)? || stuck(s, ids)?) {
-            break;
+        if !s.working(&ids)? && (!s.active(&ids)? || s.stuck(&ids)?) {
+            // A ClearPipe that stays goes on with the days that waited for these; here nobody else would.
+            let next = if mine { s.next_in_line(&ids)? } else { Vec::new() };
+            if next.is_empty() {
+                break;
+            }
+            for id in &next {
+                println!("{} waited, and goes on now", run_text(&state::batch_by_id(&s.db(), *id)?));
+            }
+            shown.resize(ids.len() + next.len(), seen);
+            ids.extend(next);
         }
         if std::io::stderr().is_terminal() {
-            live_line(s, ids)?;
+            live_line(s, &ids)?;
         }
         s.wait(Duration::from_millis(200));
     }
@@ -412,7 +422,7 @@ fn follow(s: &Scheduler, ids: &[i64], seen: i64) -> Result<bool> {
     }
     let db = s.db();
     let mut good = true;
-    for id in ids {
+    for id in &ids {
         let b = state::batch_by_id(&db, *id)?;
         if b.status != "done" {
             good = false;
@@ -438,20 +448,6 @@ fn live_line(s: &Scheduler, ids: &[i64]) -> Result<()> {
 
 fn step_text(p: &state::Step) -> String {
     format!("step {}/{} {}, {} rows", p.step, p.steps, p.stage, p.rows)
-}
-
-/// Only queued dates are left, and the date they wait for has stopped.
-fn stuck(s: &Scheduler, ids: &[i64]) -> Result<bool> {
-    let db = s.db();
-    let mut any_failed = false;
-    for id in ids {
-        match state::batch_by_id(&db, *id)?.status.as_str() {
-            "running" => return Ok(false),
-            "failed" | "paused" => any_failed = true,
-            _ => {}
-        }
-    }
-    Ok(any_failed)
 }
 
 fn status(s: &Scheduler, id: &str, date: Option<NaiveDate>, at: Option<String>) -> Result<()> {

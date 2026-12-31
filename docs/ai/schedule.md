@@ -87,7 +87,7 @@ Add `alert = ["ops@example.com", "ops_chat"]` in the `schedule` section. Entries
 
 1. `clearpipe schedule status <id> --date <date>` to see which job "failed" and the reason.
 2. Fix the reason.
-3. `clearpipe schedule resume <id> --date <date>`. Completed jobs will not be redone; only new records for this instance will be printed.
+3. `clearpipe schedule resume <id> --date <date>`. Completed jobs will not be redone; only new records for this instance will be printed. With `previous = "required"`, the days that waited for this one go on after it; when one of them fails, the command fails too.
 
 | Goal | Command |
 | --- | --- |
@@ -95,7 +95,7 @@ Add `alert = ["ops@example.com", "ops_chat"]` in the `schedule` section. Entries
 | Redo a completed day | `schedule start <id> --date <date> --redo` |
 | Start redoing from a specific job | `schedule resume <id> --date <date> --from-job <job>` |
 | Stop a running day | `schedule stop <id> --date <date>`; to stop only one job, add `--job <job>` |
-| Backfill a range of days | `schedule backfill <id> --from <date> --to <date>` |
+| Backfill a range of days | `schedule backfill <id> --from <date> --to <date>`. Days that wait in the queue or run already are not started twice; the command waits until they are done |
 
 When performing backfill, `transform.scd2` dimension tables can be backfilled in any order and will automatically recalculate up to the latest business day. However, other outputs using the dimension tables will not update automatically: check the dates listed in the records and use backfill with `--redo` to redo them in order. See [nodes-more.md](nodes-more.md) for corrected file rules.
 

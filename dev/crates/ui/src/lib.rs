@@ -732,12 +732,13 @@ mod tests {
         let root = tmp.path();
         std::fs::create_dir_all(root.join("pipelines/risk")).unwrap();
         std::fs::write(root.join("in.csv"), "z_id,amt,a_name,unused\n1,2.50,x,q\n").unwrap();
-        let flow = "# Load\n\n~~~~toml pipeline\nid = \"load\" # its name\n\n[params]\nout_dir = { type = \"string\", default = \"OUT\" }\n~~~~\n\n\
-            ~~~~toml node\nid = \"src\"\ntype = \"source.file\"\nuri = \"IN\"\n~~~~\n\n\
+        let flow = "# Load\n\n~~~~toml pipeline\nid = \"load\" # its name\n\n[params]\nout_dir = { type = \"string\", default = \"@OUT@\" }\n~~~~\n\n\
+            ~~~~toml node\nid = \"src\"\ntype = \"source.file\"\nuri = \"@IN@\"\n~~~~\n\n\
             ~~~~toml node\nid = \"calc\"\ntype = \"transform.sql\"\nsql = \"SELECT z_id, a_name FROM t\"\n[inputs]\nt = \"src\"\n~~~~\n\n\
             ~~~~toml node\nid = \"snk\"\ntype = \"sink.file\"\ninput = \"src\"\nuri = \"${param.out_dir}/in.parquet\"\n~~~~\n"
-            .replace("OUT", &root.join("out").to_str().unwrap().replace('\\', "/"))
-            .replace("IN", &root.join("in.csv").to_str().unwrap().replace('\\', "/"));
+            // The name of a temporary folder may have any letters in it, also IN.
+            .replace("@OUT@", &root.join("out").to_str().unwrap().replace('\\', "/"))
+            .replace("@IN@", &root.join("in.csv").to_str().unwrap().replace('\\', "/"));
         std::fs::write(root.join("pipelines/risk/load.pipe.md"), &flow).unwrap();
         std::fs::write(root.join("pipelines/risk/load.pipe.layout.json"), r#"{"positions":{"src":{"x":7,"y":8}}}"#).unwrap();
         let (addr, handle) = start_ui_server(root.to_path_buf(), "127.0.0.1:0").await.unwrap();
@@ -768,8 +769,8 @@ mod tests {
         assert_eq!(post("/api/pipeline/add-node", json!({ "file": file, "id": "extra", "stage_type": "sink.file", "x": 1.0, "y": 1.0 })).await.0, 200);
         let now = std::fs::read_to_string(root.join(file)).unwrap();
         assert!(now.contains("uri = \"${param.out_dir}/extra.csv\""), "{now}");
-        let read = "# R\n\n~~~~toml pipeline\nid = \"r\"\n~~~~\n\n~~~~toml node\nid = \"src\"\ntype = \"source.file\"\nuri = \"AT\"\n~~~~\n\n~~~~toml node\nid = \"d\"\ntype = \"transform.dedup\"\ninput = \"src\"\nkeys = [\"z_id\"]\nkeep = \"last\"\norder_by = [\"amt\"]\n~~~~\n";
-        std::fs::write(root.join("pipelines/r.pipe.md"), read.replace("AT", &root.join("out/in.parquet").to_str().unwrap().replace('\\', "/"))).unwrap();
+        let read = "# R\n\n~~~~toml pipeline\nid = \"r\"\n~~~~\n\n~~~~toml node\nid = \"src\"\ntype = \"source.file\"\nuri = \"@AT@\"\n~~~~\n\n~~~~toml node\nid = \"d\"\ntype = \"transform.dedup\"\ninput = \"src\"\nkeys = [\"z_id\"]\nkeep = \"last\"\norder_by = [\"amt\"]\n~~~~\n";
+        std::fs::write(root.join("pipelines/r.pipe.md"), read.replace("@AT@", &root.join("out/in.parquet").to_str().unwrap().replace('\\', "/"))).unwrap();
         let (_, g) = http_req(addr, "GET", "/api/pipeline?file=pipelines/r.pipe.md", "").await;
         let g: Value = serde_json::from_str(&g).unwrap();
         let node = |id: &str| g["nodes"].as_array().unwrap().iter().find(|n| n["id"] == id).unwrap().clone();

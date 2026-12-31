@@ -156,7 +156,11 @@ fn build_array(ft: &FieldType, cells: &[Option<&str>]) -> Result<ArrayRef> {
                 match c {
                     None => vals.push(None),
                     Some(s) => {
-                        let d = NaiveDate::parse_from_str(s, "%Y-%m-%d")?;
+                        let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") else {
+                            // The way of the file does not count here: the table has the value, not the text.
+                            let example = ir::dates::parse_day(s).unwrap_or_else(|| NaiveDate::from_ymd_opt(2026, 12, 22).expect("a date"));
+                            bail!("'{s}' is not a date for this table; write it like {example}");
+                        };
                         vals.push(Some((d - epoch_date()).num_days() as i32));
                     }
                 }
@@ -304,5 +308,18 @@ pub fn format_decimal_i128(val: i128, scale: i8) -> String {
         format!("-{body}")
     } else {
         body
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_date_as_in_the_file_says_how_the_table_wants_it() {
+        let why = |s: &str| build_array(&FieldType::Date, &[Some(s)]).unwrap_err().to_string();
+        assert_eq!(why("20261221"), "'20261221' is not a date for this table; write it like 2026-12-21");
+        assert_eq!(why("soon"), "'soon' is not a date for this table; write it like 2026-12-22");
+        assert!(build_array(&FieldType::Date, &[Some("2026-12-21"), None]).is_ok());
     }
 }

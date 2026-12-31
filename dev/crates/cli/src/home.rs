@@ -374,6 +374,8 @@ fn make_project(folder: &Path) -> Result<()> {
         ("data/in/example.csv", include_str!("new_project/example.csv")),
         // So that an assistant can write pipelines here without looking anything up elsewhere.
         ("AGENTS.md", devx::guide::PROJECT),
+        // Claude Code looks for this name.
+        ("CLAUDE.md", "@AGENTS.md\n"),
         (".gitignore", IGNORE),
         ("clearpipe.toml", PROJECT),
     ];
