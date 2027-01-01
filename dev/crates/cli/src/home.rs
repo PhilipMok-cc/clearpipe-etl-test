@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
@@ -384,7 +384,10 @@ fn make_project(folder: &Path) -> Result<()> {
         fs::write(&to, text).with_context(|| format!("cannot write '{}'", to.display()))?;
     }
     // Without git, or inside another repository, the project works just as well.
-    let git = |args: &[&str]| Command::new("git").arg("-C").arg(folder).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    let git = |args: &[&str]| {
+        let Some(mut git) = engine::git::command() else { return false };
+        git.arg("-C").arg(folder).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    };
     if !git(&["rev-parse", "--is-inside-work-tree"]) {
         git(&["init", "-q"]);
     }

@@ -7,6 +7,7 @@ mod moments;
 mod order;
 pub mod convert;
 pub mod dictionary;
+pub mod git;
 pub mod log;
 pub mod progress;
 mod regexp;

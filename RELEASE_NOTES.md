@@ -180,6 +180,9 @@ The four largest: **a data overview, all rows with SQL, a comparison of an old a
 - **Fixed, on Windows:** a pipeline with `transform.scd2`, with a key map that several pipelines share, or that sends its rows to a
   service one by one, stopped with "cannot lock … Access is denied". **Version 0.1.0 has this
   error too.**
+- **Fixed, on a Mac without Apple's developer tools:** a new project, or a run, could open the window that installs these tools.
+  ClearPipe does not need them, and now works without git when they are missing. **Version 0.1.0 has this error too.**
+- **OpenSSL 4.1.1**, the security release of 1 December 2026. ClearPipe uses it for Kafka.
 - **Changed: a source with `*` that finds no file fails at once in a schedule.** Until now it was tried once more after a
   minute, while a missing file with its whole name failed at once. Both now do, on this machine, S3 and SFTP. To wait
   for a file, write `require = { all = [{ file = "in/a_${param.biz_date}.csv" }] }` in the job, with the whole name of the

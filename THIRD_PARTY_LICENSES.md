@@ -17,7 +17,7 @@ crates is updated.
 | reftable, inside libgit2 | | BSD-3-Clause | `libgit2-sys` 0.19.0 | |
 | llhttp, ntlmclient and SHA-1 collision detection, inside libgit2 | | MIT | `libgit2-sys` 0.19.0 | |
 | librdkafka | 2.16.0 | BSD-2-Clause | `rdkafka-sys` 4.11.1 | Kafka |
-| OpenSSL | 4.1.0 | Apache-2.0 | `openssl-src` 400.1.0 | encryption for Kafka |
+| OpenSSL | 4.1.1 | Apache-2.0 | `openssl-src` 400.1.1 | encryption for Kafka |
 | SQLite | 3.55.0 | public domain | `libsqlite3-sys` 0.41.0 | accounts and the state of schedules |
 | Zstandard | 1.6.0 | BSD-3-Clause | `zstd-sys` 2.2.1 | compression |
 | zlib | 1.4 | Zlib | `libz-sys` 1.1.33 | compression |
@@ -8619,7 +8619,7 @@ Used by:
 - object 0.39.1 (https://github.com/gimli-rs/object)
 - once_cell 1.21.4 (https://github.com/matklad/once_cell)
 - openssl-probe 0.2.2 (https://github.com/rustls/openssl-probe)
-- openssl-src 400.1.0+4.1.0 (https://github.com/alexcrichton/openssl-src-rs)
+- openssl-src 400.1.1+4.1.1 (https://github.com/alexcrichton/openssl-src-rs)
 - parking_lot 0.12.5 (https://github.com/Amanieu/parking_lot)
 - parking_lot 0.13.0 (https://github.com/Amanieu/parking_lot)
 - parking_lot_core 0.10.0 (https://github.com/Amanieu/parking_lot)
